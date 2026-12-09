@@ -1044,7 +1044,7 @@ fn falcon9_recovery(ship: &str, downrange_km: Option<f64>) -> BoosterRecovery {
     }
 }
 
-/// A Starlink mission as SpaceX flies them since 2025: SECO-1 at the perigee of a low transfer
+/// A Starlink mission as SpaceX flies them since 2025: SECO-1 into a low transfer
 /// orbit, SES-2 at its apogee about 45 minutes later to circularise, deployment some ten
 /// minutes after that, then a deorbit burn.
 struct Starlink {
@@ -1059,6 +1059,8 @@ struct Starlink {
     northbound: bool,
     /// Perigee SES-2 raises to, km.
     deploy_perigee_km: f64,
+    /// SpaceX's SES-2 ignition, s after liftoff: where the transfer orbit's apogee is.
+    ses2: f64,
     deploy_time: f64,
     /// Deorbit burn time, s after liftoff.
     deorbit_time: f64,
@@ -1094,8 +1096,9 @@ impl Starlink {
                 perigee_km,
                 apogee_km,
                 inclination_deg,
-                insertion_km: Some(perigee_km),
+                insertion_km: None,
                 insertion_before_perigee: false,
+                apogee_at: Some(self.ses2),
                 northbound: self.northbound,
             },
             recovery: Some(falcon9_recovery(self.ship, self.ship_downrange_km)),
@@ -1150,6 +1153,7 @@ impl AtlasLeo {
                 inclination_deg: 51.9,
                 insertion_km: Some(perigee_km),
                 insertion_before_perigee: false,
+                apogee_at: None,
                 northbound: true,
             },
             recovery: None,
@@ -1171,7 +1175,7 @@ impl AtlasLeo {
     }
 }
 
-/// An Amazon Leo flight on Falcon 9 (2025): SECO-1 at the perigee of a transfer orbit up to the
+/// An Amazon Leo flight on Falcon 9 (2025): SECO-1 into a transfer orbit up to the
 /// deployment altitude, a 3 s SES-2 at its apogee some 45 minutes later to raise the perigee,
 /// the 24 satellites released over the next seven and a half minutes, then a deorbit burn.
 struct FalconLeo {
@@ -1180,6 +1184,8 @@ struct FalconLeo {
     launch_time: &'static str,
     /// The second stage's first orbit after SES-2 (perigee, apogee) km, from McDowell's catalog.
     orbit: (f64, f64),
+    /// SpaceX's SES-2 ignition, s after liftoff: where the transfer orbit's apogee is.
+    ses2: f64,
     /// Deployment sequence start and end, s after liftoff.
     deploy: (f64, f64),
     /// Deorbit burn time, s after liftoff: what brings the stage down where McDowell's catalog
@@ -1212,11 +1218,9 @@ impl FalconLeo {
                 perigee_km: 140.0,
                 apogee_km,
                 inclination_deg: 51.88,
-                // SECO-1 570 m above the perigee, some 5° past it, brings the apogee and SES-2 to
-                // within 3 s of the timelines' T+52:43 and T+52:50 (at the perigee they come 70 s
-                // later).
-                insertion_km: Some(140.57),
+                insertion_km: None,
                 insertion_before_perigee: false,
+                apogee_at: Some(self.ses2),
                 northbound: true,
             },
             // The drone ship waited where the booster came down; its position isn't published.
@@ -1278,6 +1282,7 @@ impl ArianeLeo {
                 inclination_deg: 51.88,
                 insertion_km: Some(176.0),
                 insertion_before_perigee: true,
+                apogee_at: None,
                 northbound: true,
             },
             recovery: None,
@@ -1342,6 +1347,7 @@ impl FalconGto {
                 inclination_deg: 28.5,
                 insertion_km: None,
                 insertion_before_perigee: false,
+                apogee_at: None,
                 northbound: true,
             },
             recovery: Some(falcon9_recovery("A Shortfall of Gravitas", None)),
@@ -1542,6 +1548,7 @@ fn cygnus_ng24() -> MissionSpec {
             inclination_deg: 51.66,
             insertion_km: None,
             insertion_before_perigee: false,
+            apogee_at: None,
             northbound: true,
         },
         recovery: Some(falcon9_rtls()),
@@ -1581,6 +1588,7 @@ fn crew_12() -> MissionSpec {
             inclination_deg: 51.63,
             insertion_km: None,
             insertion_before_perigee: false,
+            apogee_at: None,
             northbound: true,
         },
         // What cuts the engines at T+2:24. About 3.2 t is left at touchdown.
@@ -1621,6 +1629,7 @@ fn crs_34() -> MissionSpec {
             inclination_deg: 51.65,
             insertion_km: None,
             insertion_before_perigee: false,
+            apogee_at: None,
             northbound: true,
         },
         // What cuts the engines at T+2:15, two seconds before the published T+2:17: the
@@ -1657,6 +1666,7 @@ pub fn missions() -> Vec<MissionSpec> {
             transfer: (143.0, 251.0, 53.16),
             northbound: true,
             deploy_perigee_km: 240.0,
+            ses2: 3_250.0,
             deploy_time: 3_811.0,
             deorbit_time: 7_200.0,
             ship: "A Shortfall of Gravitas",
@@ -1673,6 +1683,7 @@ pub fn missions() -> Vec<MissionSpec> {
             transfer: (135.0, 277.0, 43.0),
             northbound: false,
             deploy_perigee_km: 253.0,
+            ses2: 3_232.0,
             deploy_time: 3_899.0,
             deorbit_time: 6_600.0,
             ship: "Drone ship",
@@ -1689,6 +1700,7 @@ pub fn missions() -> Vec<MissionSpec> {
             transfer: (135.0, 271.0, 97.29),
             northbound: false,
             deploy_perigee_km: 261.0,
+            ses2: 3_157.0,
             deploy_time: 3_688.0,
             deorbit_time: 5_400.0,
             ship: "Of Course I Still Love You",
@@ -1705,6 +1717,7 @@ pub fn missions() -> Vec<MissionSpec> {
             transfer: (135.0, 266.0, 70.0),
             northbound: false,
             deploy_perigee_km: 251.0,
+            ses2: 3_187.0,
             deploy_time: 3_719.0,
             deorbit_time: 5_400.0,
             ship: "Of Course I Still Love You",
@@ -1751,6 +1764,7 @@ pub fn missions() -> Vec<MissionSpec> {
                 name: "Amazon Leo KF-02",
                 launch_time: "2025-08-11T12:35:00Z",
                 orbit: (456.0, 465.0),
+                ses2: 3_163.0,
                 deploy: (3_378.0, 3_838.0),
                 // Down at 52° S, 113° E about T+4:14.
                 deorbit_time: 13_250.0,
@@ -1760,6 +1774,7 @@ pub fn missions() -> Vec<MissionSpec> {
                 name: "Amazon Leo KF-03",
                 launch_time: "2025-10-14T01:58:00Z",
                 orbit: (460.0, 468.0),
+                ses2: 3_170.0,
                 deploy: (3_385.0, 3_846.0),
                 // Down at 49° S, 99° E about T+2:33.
                 deorbit_time: 7_250.0,
@@ -1863,6 +1878,7 @@ fn vulcan_cert1() -> MissionSpec {
             inclination_deg: 30.03,
             insertion_km: None,
             insertion_before_perigee: false,
+            apogee_at: None,
             northbound: true,
         },
         recovery: None,
@@ -1899,30 +1915,31 @@ fn amazon_leo_lv01() -> MissionSpec {
         name: "Amazon Leo LV-01".into(),
         description: "40 satellites on Vulcan's first six-solid flight, as planned".into(),
         vehicle: vulcan_vc6l(),
-        // ULA: more than 50,000 lb for the 40, which at 495 kg each leaves 2.9 t of dispenser
-        // (Atlas V's for 29 is about 2 t).
+        // ULA: more than 50,000 lb (22.7 t) for the 40. The planned SECO-1 puts it at 23.2 t, so
+        // 3.4 t of dispenser at 495 kg a satellite (Atlas V's for 29 is about 2 t); each 100 kg
+        // is 2 s of Centaur.
         payload: PayloadSpec {
             count: 40,
-            adapter_mass: 2_900.0,
+            adapter_mass: 3_400.0,
             ..amazon_leo()
         },
         site: slc41(),
         launch_time: "2026-11-15T17:40:30Z".into(),
-        // MECO-1 at the perigee of a transfer orbit whose apogee is the first deployment orbit's
+        // MECO-1 into a transfer orbit whose apogee is the first deployment orbit's
         // (228.5 x 238.5 nmi), low enough that raising it takes about as long as ULA's MES-2.
         orbit: TargetOrbit {
             perigee_km: 150.0,
             apogee_km: 441.7,
             inclination_deg: 51.9,
-            insertion_km: Some(150.0),
+            insertion_km: None,
             insertion_before_perigee: false,
+            apogee_at: Some(3_949.5),
             northbound: true,
         },
         recovery: None,
         // ULA lights MES-2 at T+1:05:49.5, 2,931 s after MECO-1 and so longer than half this
-        // orbit's period: its first burn must end short of perigee, on the way down from the
-        // lofted climb, and the 13 s burn comes off apogee. Guidance here inserts at perigee,
-        // so MES-2 comes at apogee about 230 s sooner and takes 11.6 s.
+        // orbit's period: its first burn ends short of perigee, on the way down from the lofted
+        // climb.
         burns: vec![BurnPlan {
             name: "MES-2".into(),
             trigger: BurnTrigger::Apogee,
@@ -1983,6 +2000,7 @@ fn ng2() -> MissionSpec {
             inclination_deg: 29.53,
             insertion_km: None,
             insertion_before_perigee: false,
+            apogee_at: None,
             northbound: false,
         },
         // Blue Origin: Jacklyn 375 miles downrange; a three-engine reentry burn from T+6:48 to
@@ -2081,6 +2099,7 @@ fn ng3() -> MissionSpec {
             inclination_deg: 36.1,
             insertion_km: None,
             insertion_before_perigee: false,
+            apogee_at: None,
             northbound: false,
         },
         // Blue Origin gives no position for Jacklyn this time and lists no boostback: the ship
@@ -2172,8 +2191,9 @@ fn weather(id: &str) -> Option<Sounding> {
 }
 
 /// The launch providers' timelines for the presets, as flown where the provider updated it and as
-/// planned otherwise. Only what the simulation predicts: payload release and burns the mission
-/// schedules by the clock happen when they're told to.
+/// planned otherwise. Only what the simulation predicts: payload release, burns the mission
+/// schedules by the clock and burns at an apogee the mission places (`apogee_at`) happen when
+/// they're told to.
 fn published(id: &str) -> Option<PublishedTimeline> {
     let (source, events): (&str, &[(&str, f64)]) = match id {
         "starlink-10-50" => (
@@ -2189,7 +2209,6 @@ fn published(id: &str) -> Option<PublishedTimeline> {
                 ("landingBurn", 476.0),
                 ("landing", 499.0),
                 ("seco1", 520.0),
-                ("burn", 3_250.0),
                 ("burnEnd", 3_251.0),
             ],
         ),
@@ -2206,7 +2225,6 @@ fn published(id: &str) -> Option<PublishedTimeline> {
                 ("landingBurn", 475.0),
                 ("landing", 500.0),
                 ("seco1", 520.0),
-                ("burn", 3_232.0),
                 ("burnEnd", 3_234.0),
             ],
         ),
@@ -2223,7 +2241,6 @@ fn published(id: &str) -> Option<PublishedTimeline> {
                 ("landingBurn", 477.0),
                 ("landing", 499.0),
                 ("seco1", 520.0),
-                ("burn", 3_157.0),
                 ("burnEnd", 3_158.0),
             ],
         ),
@@ -2240,7 +2257,6 @@ fn published(id: &str) -> Option<PublishedTimeline> {
                 ("landingBurn", 478.0),
                 ("landing", 500.0),
                 ("seco1", 519.0),
-                ("burn", 3_187.0),
                 ("burnEnd", 3_188.0),
             ],
         ),
@@ -2270,7 +2286,6 @@ fn published(id: &str) -> Option<PublishedTimeline> {
                 ("landingBurn", 462.0),
                 ("landing", 493.0),
                 ("seco1", 511.0),
-                ("burn", 3_163.0),
                 ("burnEnd", 3_166.0),
             ],
         ),
@@ -2287,7 +2302,6 @@ fn published(id: &str) -> Option<PublishedTimeline> {
                 ("landingBurn", 468.0),
                 ("landing", 498.0),
                 ("seco1", 510.0),
-                ("burn", 3_170.0),
                 ("burnEnd", 3_173.0),
             ],
         ),
@@ -2402,7 +2416,6 @@ fn published(id: &str) -> Option<PublishedTimeline> {
                 ("ses1", 313.1),
                 ("fairingSep", 321.1),
                 ("seco1", 1_018.4),
-                ("burn", 3_949.5),
                 ("burnEnd", 3_962.5),
                 ("burnEnd", 6_912.8),
             ],
