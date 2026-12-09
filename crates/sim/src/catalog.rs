@@ -588,8 +588,18 @@ pub fn slc41() -> LaunchSite {
     }
 }
 
+pub fn lc36() -> LaunchSite {
+    LaunchSite {
+        id: "lc-36".into(),
+        name: "LC-36, Cape Canaveral".into(),
+        lat: 28.470_6,
+        lon: -80.538_1,
+        alt: 0.0,
+    }
+}
+
 pub fn sites() -> Vec<LaunchSite> {
-    vec![slc40(), lc39a(), slc41(), slc4e()]
+    vec![slc40(), lc39a(), slc41(), lc36(), slc4e()]
 }
 
 /// Vulcan as flown: VC2S on its certification flights, VC4S for the Space Force and VC6L with the
@@ -606,12 +616,103 @@ pub fn vulcan_vc6l() -> VehicleSpec {
     vulcan(6, CentaurV::Leo, true)
 }
 
+/// BE-3U at NG-2's rating: 175,000 lbf in vacuum (Blue Origin). Blue Origin publishes no Isp; the
+/// FAA's New Glenn models pair the uprated engine's 225,000 lbf with 220 kg/s, which is 464 s.
+pub fn be3u() -> EngineSpec {
+    EngineSpec {
+        name: "BE-3U".into(),
+        thrust_vac: 778_400.0,
+        thrust_sl: None,
+        isp_vac: 464.0,
+        // User's guide: 88-100%.
+        throttle_min: 0.88,
+        throttle_max: 1.0,
+    }
+}
+
+/// New Glenn as flown on NG-2 (November 2025): seven 550,000 lbf BE-4s and two 175,000 lbf
+/// BE-3Us. Dimensions from Blue Origin's NG-2 graphics and the payload user's guide.
+pub fn new_glenn() -> VehicleSpec {
+    VehicleSpec {
+        id: "new-glenn".into(),
+        name: "New Glenn".into(),
+        provider: "Blue Origin".into(),
+        description: "Seven BE-4s on a reusable first stage, two BE-3Us above".into(),
+        stages: vec![
+            // Blue Origin publishes no stage masses. Seven BE-4s burn 1,013 t in the 185 s to
+            // MECO, and the booster keeps its landing propellant on top of that. The dry mass is
+            // what gives MECO the energy that GS2's burn times call for.
+            StageSpec {
+                name: "GS1".into(),
+                dry_mass: 70_000.0,
+                propellant: 1_108_000.0,
+                engine: be4(),
+                engine_count: 7,
+                diameter: 7.0,
+                length: 57.4,
+            },
+            // At the BE-3Us' 342 kg/s the burn times fix the stage: SES-2's 104 s to C3 -0.20 km²/s²
+            // needs 70 t at ignition, and the 576 s from SES-1 to SECO-1 burns 197 t before it.
+            StageSpec {
+                name: "GS2".into(),
+                dry_mass: 30_000.0,
+                propellant: 238_000.0,
+                engine: be3u(),
+                engine_count: 2,
+                diameter: 7.0,
+                // What shows between the booster and the fairing of the 98 m stack.
+                length: 18.7,
+            },
+        ],
+        side_boosters: None,
+        fairing: FairingSpec {
+            mass: 4_800.0,
+            diameter: 7.0,
+            length: 21.9,
+            encloses_upper_stage: false,
+            recovered: false,
+        },
+        ascent_drag: falcon9().ascent_drag,
+        booster_descent_drag: falcon9().booster_descent_drag,
+        booster_lift_to_drag: 0.2,
+        flight_profile: FlightProfile {
+            pitch_kick_time: 12.0,
+            pitch_kick_duration: 8.0,
+            // Solved for the MECO altitude. Blue Origin calls max-Q at T+1:35; at full throttle the
+            // model passes it at T+1:20, and a throttle bucket only moves it to the throttle-down.
+            pitch_kick_deg: None,
+            booster_guidance_after: None,
+            throttle_schedule: Vec::new(),
+            // User's guide: payload axial loads held under 6 g by throttling.
+            max_accel_g: 6.0,
+            max_accel_g_with_fairing: None,
+            upper_max_accel_g: 6.0,
+            // Brings SECO-1 and the fairing (on the heating limit) to NG-2's T+12:53 and T+3:50.
+            meco_altitude_km: 75.0,
+            // NG-2 timeline: separation 4 s after MECO, GS2 ignition 8 s after that.
+            separation_delay: 4.0,
+            ignition_delay: 8.0,
+            // User's guide: 3-sigma free-molecular heating on the payload under 1,009 W/m².
+            fairing_heating_limit: 1_009.0,
+            fairing_after_ignition: None,
+            separation_dv: 1.0,
+        },
+    }
+}
+
 pub fn vehicles() -> Vec<VehicleSpec> {
-    vec![falcon9(), atlas_v_551(), vulcan_vc2s(), vulcan_vc4s(), vulcan_vc6l()]
+    vec![
+        falcon9(),
+        atlas_v_551(),
+        vulcan_vc2s(),
+        vulcan_vc4s(),
+        vulcan_vc6l(),
+        new_glenn(),
+    ]
 }
 
 pub fn payloads() -> Vec<PayloadSpec> {
-    vec![starlink_v2_mini(), amazon_leo(), peregrine()]
+    vec![starlink_v2_mini(), amazon_leo(), peregrine(), escapade()]
 }
 
 /// Drone-ship recovery as flown on Starlink missions: no boostback, a three-engine entry burn and
@@ -860,7 +961,7 @@ pub fn missions() -> Vec<MissionSpec> {
         .into_iter()
         .map(AtlasLeo::mission),
     )
-    .chain([vulcan_cert1(), amazon_leo_lv01()])
+    .chain([vulcan_cert1(), amazon_leo_lv01(), ng2()])
     .collect()
 }
 
@@ -983,6 +1084,90 @@ fn amazon_leo_lv01() -> MissionSpec {
             throttle: 1.0,
         }),
         duration: 2.5 * 3600.0,
+    }
+}
+
+/// NASA's twin ESCAPADE Mars probes, built by Rocket Lab: 535 kg each, fuelled (GCAT).
+pub fn escapade() -> PayloadSpec {
+    PayloadSpec {
+        id: "escapade".into(),
+        name: "ESCAPADE".into(),
+        operator: "NASA".into(),
+        mass: 535.0,
+        count: 2,
+        adapter_mass: 0.0,
+        size: [0.9, 0.9, 0.5],
+        drag_area: 2.0,
+        drag_cd: 2.2,
+        separation_speed: 0.3,
+        propulsion: None,
+        operational_altitude_km: None,
+    }
+}
+
+/// New Glenn's second flight (13 November 2025): ESCAPADE onto a loiter orbit that swings out
+/// past the Sun-Earth L2 point until the Mars window, and the first booster landing, on Jacklyn.
+fn ng2() -> MissionSpec {
+    MissionSpec {
+        id: "ng-2".into(),
+        name: "New Glenn NG-2".into(),
+        description: "NASA's ESCAPADE toward Mars, booster landing on Jacklyn".into(),
+        vehicle: new_glenn(),
+        payload: escapade(),
+        site: lc36(),
+        launch_time: "2025-11-13T20:55:01Z".into(),
+        // Unpublished parking orbit; the injection leaves the probes at GCAT's 199 km perigee.
+        // Blue Origin's ground track runs a little south of east: the southbound side of 29.53°.
+        orbit: TargetOrbit {
+            perigee_km: 198.0,
+            apogee_km: 198.0,
+            inclination_deg: 29.53,
+            insertion_km: None,
+            northbound: false,
+        },
+        // Blue Origin: Jacklyn 375 miles downrange; a three-engine reentry burn from T+6:48 to
+        // T+7:18, then a one-engine landing burn from T+8:27 to touchdown at T+9:09. Blue Origin
+        // lists no boostback, but from the MECO that GS2's burn times require the booster coasts
+        // about 80 km past Jacklyn, more than its entry-burn tilt and glide can take back, so here
+        // it boosts back for 11 s. That also leaves the entry burn 17 s of the flown 30.
+        recovery: Some(BoosterRecovery {
+            target: LandingTarget::DroneShip {
+                name: "Jacklyn".into(),
+                downrange_km: Some(603.5),
+            },
+            reserve_kg: 95_000.0,
+            boostback_engines: 3,
+            entry_burn: Some(EntryBurn {
+                engines: 3,
+                // Lights it at T+6:51.
+                start_km: 76.0,
+                end_speed: 1_000.0,
+            }),
+            landing_engines: 1,
+            // A 36 s landing burn; NG-2's took 42 s.
+            landing_throttle: 0.5,
+        }),
+        // SES-2 at T+25:00, SECO-2 at T+26:44: GCAT's elements for both probes, 199 x 3,971,603 km
+        // at 29.53°, are a C3 of -0.20 km²/s².
+        burns: vec![BurnPlan {
+            name: "SES-2".into(),
+            trigger: BurnTrigger::At { t: 1_500.0 },
+            goal: BurnGoal::RaiseEnergy { c3: -0.20 },
+            throttle: 1.0,
+        }],
+        // ESCAPADE Blue at T+33:18, Gold 30 s later.
+        deploy_time: Some(1_998.0),
+        deploy_duration: 30.0,
+        // GCAT has GS2 leaving Earth afterwards with a 263 km perigee and a C3 of +0.21 km²/s². A
+        // prograde burn to that C3 raises the perigee more the farther out it fires; it reaches
+        // 263 km at T+1:30:50.
+        disposal: Some(BurnPlan {
+            name: "Disposal burn".into(),
+            trigger: BurnTrigger::At { t: 5_450.0 },
+            goal: BurnGoal::RaiseEnergy { c3: 0.21 },
+            throttle: 1.0,
+        }),
+        duration: 6_120.0,
     }
 }
 

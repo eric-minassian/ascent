@@ -67,3 +67,22 @@ test('sends Peregrine toward the Moon on Vulcan', async ({ page }) => {
   await expect(page.getByTestId('clock')).toHaveText(/T\+00:50:\d\d/);
   expect(errors).toEqual([]);
 });
+
+test('lands New Glenn on Jacklyn and sends ESCAPADE out', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto('/');
+  await expect(page.getByText('Success', { exact: true })).toBeVisible({ timeout: 60_000 });
+  await page.getByRole('tab', { name: 'Mission' }).click();
+  await page.getByLabel('Preset').selectOption('ng-2');
+  await page.getByRole('button', { name: 'Simulate' }).click();
+  await page.getByRole('tab', { name: 'Events' }).click();
+  const deployment = page.getByRole('button', { name: /Payload deployment/ });
+  await expect(deployment).toBeVisible({ timeout: 60_000 });
+  await expect(deployment).toContainText('C3 -0.20');
+  await page.getByRole('button', { name: /Booster landing/ }).click();
+  await expect(page.getByTestId('clock')).toHaveText(/T\+00:09:\d\d/);
+  await page.getByRole('tab', { name: 'Summary' }).click();
+  await expect(page.getByText('Jacklyn')).toBeVisible();
+  expect(errors).toEqual([]);
+});
