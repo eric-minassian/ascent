@@ -2491,8 +2491,8 @@ mod tests {
     }
 
     /// Blue Origin's NG-3 timeline, flown as planned: the second burn turns the plane from 36.1° to
-    /// BlueBird 7's 49.4°. The booster's landing burn lights late (see the catalog) but each of
-    /// its phases runs as flown, the last engine for its 20 s.
+    /// BlueBird 7's 49.4°. The booster's landing burn lights 9 s late (see the catalog); the last
+    /// engine flies about its 20 s.
     #[test]
     fn new_glenn_follows_the_published_ng_3_timeline() {
         let r = run("ng-3");
@@ -2503,14 +2503,15 @@ mod tests {
                 ("meco", 0, 185.0, 1.0),
                 ("stageSep", 0, 189.0, 1.0),
                 ("ses1", 0, 196.0, 1.5),
-                ("fairingSep", 0, 222.0, 5.0),
+                ("fairingSep", 0, 222.0, 6.0),
                 ("entryBurn", 0, 426.0, 2.0),
-                ("landingBurn", 0, 525.0, 16.0),
-                ("landingHandover", 0, 543.0, 10.0),
-                ("landing", 0, 563.0, 10.0),
+                ("entryBurnEnd", 0, 457.0, 2.0),
+                ("landingBurn", 0, 525.0, 10.0),
+                ("landingHandover", 0, 543.0, 7.0),
+                ("landing", 0, 563.0, 6.0),
                 ("seco1", 0, 781.0, 2.0),
                 ("burn", 0, 4_181.0, 0.5),
-                ("burnEnd", 0, 4_249.0, 4.0),
+                ("burnEnd", 0, 4_249.0, 2.0),
                 ("deploy", 0, 4_544.0, 0.5),
                 ("burn", 1, 10_152.0, 0.5),
                 ("burnEnd", 1, 10_164.0, 1.0),

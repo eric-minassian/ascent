@@ -677,29 +677,32 @@ pub fn new_glenn(block: NewGlenn) -> VehicleSpec {
         provider: "Blue Origin".into(),
         description: description.into(),
         stages: vec![
-            // Blue Origin publishes no stage masses. Seven BE-4s burn 1,013 t in the 185 s to
-            // MECO, and the booster keeps its landing propellant on top of that. The dry mass is
-            // what gives MECO the energy that GS2's burn times call for.
+            // Blue Origin publishes no stage masses. Seven BE-4s burn 1,013 t (1,178 t uprated) in
+            // the 185 s to MECO, and the booster keeps its landing propellant on top of that. What
+            // it carries out of MECO, 175 t on NG-2 and 215 t on NG-3, is what leaves GS2 the
+            // energy its first burn's length calls for; the three-engine entry burns, 30 s and
+            // 31 s, take about that much booster to stretch so long.
             StageSpec {
                 name: "GS1".into(),
                 dry_mass: 70_000.0,
                 propellant: match block {
-                    NewGlenn::Initial => 1_108_000.0,
-                    NewGlenn::Uprated => 1_298_000.0,
+                    NewGlenn::Initial => 1_118_000.0,
+                    NewGlenn::Uprated => 1_323_000.0,
                 },
                 engine: be4,
                 engine_count: 7,
                 diameter: 7.0,
                 length: 57.4,
             },
-            // At the BE-3Us' 342 kg/s the burn times fix the stage: SES-2's 104 s to C3 -0.20 km²/s²
-            // needs 70 t at ignition, and the 576 s from SES-1 to SECO-1 burns 197 t before it.
+            // At the BE-3Us' mass flow the burn times fix the stage: SES-2's length to its goal
+            // (NG-2's 104 s to C3 -0.20 km²/s², NG-3's planned 68 s turning 13° of plane) sets
+            // what GS2 carries into it, and the burn from SES-1 to SECO-1 what it burns before.
             StageSpec {
                 name: "GS2".into(),
                 dry_mass: 30_000.0,
                 propellant: match block {
-                    NewGlenn::Initial => 238_000.0,
-                    NewGlenn::Uprated => 276_000.0,
+                    NewGlenn::Initial => 236_500.0,
+                    NewGlenn::Uprated => 271_000.0,
                 },
                 engine: be3u(block),
                 engine_count: 2,
@@ -723,7 +726,7 @@ pub fn new_glenn(block: NewGlenn) -> VehicleSpec {
             pitch_kick_time: 12.0,
             pitch_kick_duration: 8.0,
             // Solved for the MECO altitude. Blue Origin calls max-Q at T+1:35; at full throttle the
-            // model passes it at T+1:20, and a throttle bucket only moves it to the throttle-down.
+            // model passes it at T+1:21, and a throttle bucket only moves it to the throttle-down.
             pitch_kick_deg: None,
             booster_guidance_after: None,
             throttle_schedule: Vec::new(),
@@ -735,7 +738,7 @@ pub fn new_glenn(block: NewGlenn) -> VehicleSpec {
             // NG-2's T+12:53, T+3:50 and T+6:48, and NG-3's T+13:01, T+3:42 and T+7:06.
             meco_altitude_km: match block {
                 NewGlenn::Initial => 75.0,
-                NewGlenn::Uprated => 80.0,
+                NewGlenn::Uprated => 79.5,
             },
             // NG-2 timeline: separation 4 s after MECO, GS2 ignition 8 s after that.
             separation_delay: 4.0,
@@ -1185,13 +1188,13 @@ fn ng2() -> MissionSpec {
         // T+7:18, then a one-engine landing burn from T+8:27 to touchdown at T+9:09. Blue Origin
         // lists no boostback, but from the MECO that GS2's burn times require the booster coasts
         // about 80 km past Jacklyn, more than its entry-burn tilt and glide can take back, so here
-        // it boosts back for 11 s. That also leaves the entry burn 17 s of the flown 30.
+        // it boosts back for 10 s. That also leaves the entry burn 20 s of the flown 30.
         recovery: Some(BoosterRecovery {
             target: LandingTarget::DroneShip {
                 name: "Jacklyn".into(),
                 downrange_km: Some(603.5),
             },
-            reserve_kg: 95_000.0,
+            reserve_kg: 105_000.0,
             boostback_engines: 3,
             entry_burn: Some(EntryBurn {
                 engines: 3,
@@ -1200,7 +1203,7 @@ fn ng2() -> MissionSpec {
                 end_speed: 1_000.0,
             }),
             landing_engines: 1,
-            // A 36 s landing burn; NG-2's took 42 s.
+            // A 45 s landing burn; NG-2's took 42 s.
             landing_throttle: 0.5,
             landing_ignition: None,
         }),
@@ -1274,26 +1277,28 @@ fn ng3() -> MissionSpec {
         // waits where the booster comes down on its own. The landing burn lit three engines at
         // T+8:45, shut the outer two at T+9:03, and the last one hovered the booster down to
         // touchdown at T+9:23. Here the three brake at their lowest setting and hand over at
-        // 45 m/s, which gives the last engine the flown 20 s. The model's booster gets there
-        // 15 s late (NG-2's does by 9 s) and its three engines need only 12 s of the 18.
+        // 60 m/s, and the last engine flies 19 s of the 20. The entry burn matches the flight's
+        // but the booster falls more slowly after it, lighting the landing burn 9 s late, so its
+        // three engines need only 15 s of the 18.
         recovery: Some(BoosterRecovery {
             target: LandingTarget::DroneShip {
                 name: "Jacklyn".into(),
                 downrange_km: None,
             },
-            reserve_kg: 120_000.0,
+            reserve_kg: 145_000.0,
             boostback_engines: 3,
             entry_burn: Some(EntryBurn {
                 engines: 3,
                 start_km: 76.0,
-                end_speed: 1_000.0,
+                // Down to 950 m/s takes the flown 31 s.
+                end_speed: 950.0,
             }),
             landing_engines: 1,
-            landing_throttle: 0.45,
+            landing_throttle: 0.54,
             landing_ignition: Some(LandingIgnition {
                 engines: 3,
                 throttle: 0.344,
-                handover_speed: 45.0,
+                handover_speed: 60.0,
             }),
         }),
         // Blue Origin's timeline: SES-2 at T+1:09:41 for 68 s, onto 460 km circular at 49.4°.
