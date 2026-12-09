@@ -222,6 +222,8 @@ export interface Elements {
   perigeeKm: number;
   apogeeKm: number;
   periodMin: number;
+  /** Mean elements, as satellite catalogues list them, rather than osculating ones. */
+  mean: boolean;
 }
 
 export interface Snapshot {

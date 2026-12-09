@@ -24,6 +24,7 @@ function Item({ label, children }: { label: string; children: ReactNode }) {
 }
 
 const orbit = (e: Elements) => `${number(e.perigeeKm)} × ${number(e.apogeeKm)} km, ${number(e.inclination, 2)}°`;
+const orbitLabel = (e: Elements) => (e.mean ? 'Mean orbit' : 'Orbit');
 
 /** Bound for the Moon or beyond: the osculating apogee near Earth says little, the C3 says it all. */
 const departure = (e: Elements) => e.eccentricity >= 1 || e.apogeeKm > 100_000;
@@ -102,7 +103,7 @@ export function Summary() {
           <Item label="Time">{shortTime(s.seco.t)}</Item>
           <Item label="Altitude">{number(s.seco.altKm, 1)} km</Item>
           <Item label="Inertial speed">{number(s.seco.inertialSpeed)} m/s</Item>
-          {s.insertion && <Item label="Orbit">{orbit(s.insertion)}</Item>}
+          {s.insertion && <Item label={orbitLabel(s.insertion)}>{orbit(s.insertion)}</Item>}
           {s.upperPropAtSeco !== null && <Item label="Propellant left">{mass(s.upperPropAtSeco)}</Item>}
         </Section>
       )}
@@ -120,7 +121,7 @@ export function Summary() {
             </>
           ) : (
             <>
-              <Item label="Orbit">{orbit(s.deploy)}</Item>
+              <Item label={orbitLabel(s.deploy)}>{orbit(s.deploy)}</Item>
               <Item label="Period">{number(s.deploy.periodMin, 1)} min</Item>
             </>
           )}

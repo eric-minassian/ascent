@@ -10,3 +10,4 @@ description = "Rocket launch and satellite deployment simulation: physics, guida
 glam.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sgp4.workspace = true
