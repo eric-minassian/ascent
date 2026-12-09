@@ -254,6 +254,7 @@ export interface Summary {
   seco: Snapshot | null;
   insertion: Elements | null;
   deploy: Elements | null;
+  deployC3: number | null;
   deployTime: number | null;
   landing: Landing | null;
   upperPropAtSeco: number | null;

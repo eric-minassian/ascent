@@ -25,6 +25,9 @@ function Item({ label, children }: { label: string; children: ReactNode }) {
 
 const orbit = (e: Elements) => `${number(e.perigeeKm)} × ${number(e.apogeeKm)} km, ${number(e.inclination, 2)}°`;
 
+/** Bound for the Moon or beyond: the osculating apogee near Earth says little, the C3 says it all. */
+const departure = (e: Elements) => e.eccentricity >= 1 || e.apogeeKm > 100_000;
+
 const OUTCOME = {
   success: { label: 'Success', variant: 'success' },
   partial: { label: 'Partial success', variant: 'warning' },
@@ -92,8 +95,19 @@ export function Summary() {
           <Item label="Time">
             {shortTime(s.deployTime)} ({duration(s.deployTime)})
           </Item>
-          <Item label="Orbit">{orbit(s.deploy)}</Item>
-          <Item label="Period">{number(s.deploy.periodMin, 1)} min</Item>
+          {s.deployC3 !== null && departure(s.deploy) ? (
+            <>
+              <Item label="Orbit">
+                {number(s.deploy.perigeeKm)} km perigee, {number(s.deploy.inclination, 2)}°
+              </Item>
+              <Item label="C3">{number(s.deployC3, 2)} km²/s²</Item>
+            </>
+          ) : (
+            <>
+              <Item label="Orbit">{orbit(s.deploy)}</Item>
+              <Item label="Period">{number(s.deploy.periodMin, 1)} min</Item>
+            </>
+          )}
         </Section>
       )}
       {s.landing && (

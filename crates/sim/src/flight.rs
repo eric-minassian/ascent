@@ -8,6 +8,7 @@ use crate::frames::{
     Geodetic, OMEGA_VEC, ecef_to_eci, ecef_to_geodetic, eci_to_ecef, enu_basis, geodetic_to_ecef, relative_velocity,
     surface_distance,
 };
+use crate::gravity::GravityModel;
 use crate::guidance::{self, Frame, InsertionTarget, UpperStage};
 use crate::mission::{BoosterRecovery, BurnGoal, BurnPlan, BurnTrigger, LandingTarget, MissionSpec};
 use crate::orbit::{self, Elements};
@@ -132,9 +133,14 @@ fn altitude(r: DVec3) -> f64 {
     ecef_to_geodetic(r).alt
 }
 
-/// Characteristic energy, km²/s².
-fn c3(s: &State) -> f64 {
-    2.0 * guidance::energy(s, MU_EARTH) / 1e6
+/// Above this apogee an orbit is a departure, described by its C3: J2 alone moves the osculating
+/// apogee of a near-escape orbit by hundreds of thousands of kilometres between perigee and 1,000 km.
+const DEPARTURE_APOGEE_KM: f64 = 100_000.0;
+
+/// Characteristic energy, km²/s²: the square of the speed left far from Earth, so with the zonal
+/// terms in the potential. Leaving them out would misjudge it by up to 0.06 km²/s² in low orbit.
+fn c3(g: &GravityModel, r: DVec3, v: DVec3) -> f64 {
+    (v.length_squared() - 2.0 * g.potential(r)) / 1e6
 }
 
 fn schedule(points: &[[f64; 2]], t: f64) -> f64 {
@@ -1004,18 +1010,25 @@ impl<'m> Plan<'m> {
             } else {
                 0.0
             };
+            let c3 = c3(&self.env.gravity, s.r, s.v);
+            let orbit = if el.apogee_km > DEPARTURE_APOGEE_KM || el.eccentricity >= 1.0 {
+                format!("{:.0} km perigee, C3 {:.2} km²/s²", el.perigee_km, c3)
+            } else {
+                format!("{:.0} × {:.0} km", el.perigee_km, el.apogee_km)
+            };
             out.event(
                 t,
                 upper,
                 "deploy",
                 "Payload deployment",
                 format!(
-                    "{} × {} · {:.0} × {:.0} km, {:.2}°",
-                    m.payload.count, m.payload.name, el.perigee_km, el.apogee_km, el.inclination
+                    "{} × {} · {orbit}, {:.2}°",
+                    m.payload.count, m.payload.name, el.inclination
                 ),
             );
             record(&self.env, &mut out.tracks[upper], &leg.cfg, &after, t, &s);
             out.summary.deploy = Some(el);
+            out.summary.deploy_c3 = Some(c3);
             out.summary.deploy_time = Some(t);
             // One at a time over the release window, the stage coasting and lightening between.
             let mut releases = Vec::new();
@@ -1162,7 +1175,11 @@ impl<'m> Plan<'m> {
                 Box::new(move |s: &State| km - Elements::from_state(s.r, s.v).perigee_km),
             ),
             BurnGoal::RaiseEnergy { c3: target } => {
-                (Steering::InertialPrograde, Box::new(move |s: &State| c3(s) - target))
+                let g = self.env.gravity;
+                (
+                    Steering::InertialPrograde,
+                    Box::new(move |s: &State| c3(&g, s.r, s.v) - target),
+                )
             }
         };
         if metric(s) >= 0.0 {
@@ -1232,7 +1249,11 @@ impl<'m> Plan<'m> {
             format!("{} cutoff", plan.name),
             match plan.goal {
                 BurnGoal::RaiseEnergy { .. } => {
-                    format!("{:.0} km perigee, C3 {:.2} km²/s²", el.perigee_km, c3(s))
+                    format!(
+                        "{:.0} km perigee, C3 {:.2} km²/s²",
+                        el.perigee_km,
+                        c3(&self.env.gravity, s.r, s.v)
+                    )
                 }
                 _ => format!("{:.0} × {:.0} km", el.perigee_km, el.apogee_km),
             },
@@ -2335,7 +2356,7 @@ mod tests {
             ],
         );
         let el = r.summary.deploy.as_ref().expect("deploys Peregrine");
-        let c3 = -MU_EARTH / el.semi_major_axis / 1e6;
+        let c3 = r.summary.deploy_c3.expect("deploys");
         assert!((el.perigee_km - 490.09).abs() < 1.0, "perigee {}", el.perigee_km);
         assert!((c3 + 2.01).abs() < 0.02, "C3 {c3}");
         assert!((el.inclination - 30.03).abs() < 0.05, "inclination {}", el.inclination);
@@ -2367,6 +2388,45 @@ mod tests {
             .collect();
         assert!((lengths[0] - 13.0).abs() < 2.0, "MES-2 lasts {:.1} s", lengths[0]);
         assert!((lengths[1] - 8.5).abs() < 0.5, "MES-3 lasts {:.1} s", lengths[1]);
+    }
+
+    /// Blue Origin's NG-2 timeline and GCAT's elements for the probes and for GS2 after its
+    /// disposal burn. Max-Q comes 15 s early (see the vehicle) and the booster's entry burn is
+    /// short of the flown 30 s after a boostback NG-2's booster didn't need (see the mission).
+    #[test]
+    fn new_glenn_follows_the_published_ng_2_timeline() {
+        let r = run("ng-2");
+        check(
+            "ng-2",
+            &r,
+            &[
+                ("meco", 0, 185.0, 1.0),
+                ("stageSep", 0, 189.0, 1.0),
+                ("ses1", 0, 197.0, 1.0),
+                ("fairingSep", 0, 230.0, 3.0),
+                ("entryBurn", 0, 408.0, 5.0),
+                ("landingBurn", 0, 507.0, 10.0),
+                ("landing", 0, 549.0, 5.0),
+                ("seco1", 0, 773.0, 3.0),
+                ("burn", 0, 1_500.0, 0.5),
+                ("burnEnd", 0, 1_604.0, 4.0),
+            ],
+        );
+        let landing = r.summary.landing.as_ref().expect("recovers the booster");
+        assert!(landing.success, "booster missed Jacklyn by {:.0} m", landing.miss_m);
+        let el = r.summary.deploy.as_ref().expect("deploys ESCAPADE");
+        let c3 = r.summary.deploy_c3.expect("deploys");
+        assert!((el.perigee_km - 199.0).abs() < 1.5, "perigee {}", el.perigee_km);
+        assert!((c3 + 0.20).abs() < 0.02, "C3 {c3}");
+        assert!((el.inclination - 29.53).abs() < 0.05, "inclination {}", el.inclination);
+        let disposal = r.events.iter().rfind(|e| e.kind == "burnEnd").expect("disposal burn");
+        let perigee: f64 = disposal
+            .detail
+            .split(' ')
+            .next()
+            .and_then(|p| p.parse().ok())
+            .expect("perigee");
+        assert!((perigee - 263.0).abs() < 5.0, "GS2 perigee {perigee} km");
     }
 
     /// The user's guide's ISS figures (407 km circular at 51.6°, one Centaur burn): 16.3 t on a

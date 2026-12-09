@@ -244,6 +244,9 @@ pub struct Summary {
     pub seco: Option<Snapshot>,
     pub insertion: Option<Elements>,
     pub deploy: Option<Elements>,
+    /// The deployed payload's C3, km²/s²: what describes an orbit that leaves for the Moon or
+    /// beyond, whose osculating apogee near Earth is far off the one it reaches.
+    pub deploy_c3: Option<f64>,
     pub deploy_time: Option<f64>,
     pub landing: Option<Landing>,
     pub upper_prop_at_seco: Option<f64>,
