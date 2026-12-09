@@ -132,6 +132,35 @@ test('turns NG-3 onto BlueBird 7’s plane and lands on one engine', async ({ pa
   expect(errors).toEqual([]);
 });
 
+test('flies HTV-X1 on H3 into the station’s plane against JAXA’s timeline', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto('/');
+  await expect(page.getByText('Success', { exact: true })).toBeVisible({ timeout: 60_000 });
+  await page.getByRole('tab', { name: 'Mission' }).click();
+  await page.getByLabel('Preset').selectOption('htv-x1');
+  await page.getByRole('button', { name: 'Simulate' }).click();
+  await page.getByRole('tab', { name: 'Events' }).click();
+  const seco = page.getByRole('button', { name: /Second-stage cutoff .*JAXA T\+13:46 · [\d.]+ s (late|early)$/ });
+  await expect(seco).toContainText('51.65°', { timeout: 60_000 });
+  await expect(page.getByRole('button', { name: /Strap-on separation/ })).toContainText('4 × SRB-3');
+  await page.getByRole('button', { name: /Payload deployment/ }).click();
+  await expect(page.getByTestId('clock')).toHaveText(/T\+00:14:\d\d/);
+  await page.getByRole('tab', { name: 'Summary' }).click();
+  await expect(page.getByText('Against JAXA’s timeline')).toBeVisible();
+
+  // An hour later the station's plane is far from the pad: the edited flight takes the plane
+  // through it instead of a dogleg it couldn't fly.
+  await page.getByRole('tab', { name: 'Mission' }).click();
+  await page.getByLabel(/^Time/).fill('2025-10-26T01:00');
+  await page.getByRole('button', { name: 'Simulate' }).click();
+  await page.getByRole('tab', { name: 'Summary' }).click();
+  await expect(page.getByText('Against JAXA’s timeline')).toHaveCount(0, { timeout: 60_000 });
+  await expect(page.getByText('Success', { exact: true })).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByText('200 × 300 km, 51.65°').first()).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
 test('takes SXM-11 to a transfer orbit and brings the stage down from apogee', async ({ page }) => {
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(e.message));

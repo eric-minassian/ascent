@@ -646,8 +646,19 @@ pub fn ela4() -> LaunchSite {
     }
 }
 
+/// H3's pad at Tanegashima's Yoshinobu complex (McDowell's launch-site list).
+pub fn tnsc_lp2() -> LaunchSite {
+    LaunchSite {
+        id: "tnsc-lp2".into(),
+        name: "LP-2, Tanegashima".into(),
+        lat: 30.4009,
+        lon: 130.9754,
+        alt: 0.0,
+    }
+}
+
 pub fn sites() -> Vec<LaunchSite> {
-    vec![slc40(), lc39a(), slc41(), lc36(), slc4e(), ela4()]
+    vec![slc40(), lc39a(), slc41(), lc36(), slc4e(), ela4(), tnsc_lp2()]
 }
 
 /// Vulcan as flown: VC2S on its certification flights, VC4S for the Space Force and VC6L with the
@@ -987,6 +998,147 @@ pub fn ariane64() -> VehicleSpec {
     }
 }
 
+/// JAXA and MHI's LE-9 (Type 1A), H3's first-stage engine.
+pub fn le9() -> EngineSpec {
+    EngineSpec {
+        name: "LE-9".into(),
+        // 150 tf and 422 s in vacuum (JAXA's H3 pages).
+        thrust_vac: 1_471_000.0,
+        isp_vac: 422.0,
+        // Unpublished. An ideal nozzle at its 10.0 MPa chamber pressure and 37:1 area ratio has a
+        // 1.9 m exit, which loses 294 kN to the air at sea level.
+        thrust_sl: Some(1_177_000.0),
+        // Throttles to about 66% near burnout on H3-2x flights; HTV-X1's flew it at full thrust.
+        throttle_min: 0.63,
+        throttle_max: 1.0,
+    }
+}
+
+/// LE-5B-3, H3's second-stage engine (JAXA's H3 pages and the F10 press kit).
+pub fn le5b3() -> EngineSpec {
+    EngineSpec {
+        name: "LE-5B-3".into(),
+        thrust_vac: 137_000.0,
+        isp_vac: 448.0,
+        thrust_sl: None,
+        throttle_min: 1.0,
+        throttle_max: 1.0,
+    }
+}
+
+/// IHI's SRB-3, H3's strap-on (JAXA's H3 pages and launch plans).
+pub fn srb3(count: u32) -> SideBoosterSpec {
+    // JAXA gives a 2,300 kN maximum, a burn of about 110 s and separation at T+116 s, and no
+    // curve. This regressive shape is an assumption that holds those with the total impulse of
+    // the 67.2 t of propellant at 283.6 s, kN against s.
+    const CURVE: [[f64; 2]; 10] = [
+        [0.0, 2_050.0],
+        [1.5, 2_300.0],
+        [15.0, 2_200.0],
+        [40.0, 1_900.0],
+        [70.0, 1_600.0],
+        [95.0, 1_350.0],
+        [102.0, 1_100.0],
+        [106.0, 700.0],
+        [110.0, 180.0],
+        [116.0, 0.0],
+    ];
+    SideBoosterSpec {
+        name: "SRB-3".into(),
+        count,
+        // 76.1 t loaded.
+        dry_mass: 8_900.0,
+        propellant: 67_200.0,
+        engine: EngineSpec {
+            name: "SRB-3".into(),
+            thrust_vac: 2_300_000.0,
+            // JAXA's 2020 firing of a flight-spec qualification motor at Tanegashima peaked at
+            // 2,173 kN: against the 2,300 kN maximum in vacuum, a 1.25 m² nozzle exit.
+            thrust_sl: Some(2_173_000.0),
+            isp_vac: 283.6,
+            throttle_min: 1.0,
+            throttle_max: 1.0,
+        },
+        diameter: 2.5,
+        length: 15.0,
+        thrust_curve: CURVE.iter().map(|[t, kn]| [t / 116.0, kn / 2_300.0]).collect(),
+        cant_deg: 0.0,
+    }
+}
+
+/// H3-24W: two LE-9s, four SRB-3s and the wide fairing. Figures from JAXA's launch plan for
+/// F7 (HTV-X1) and its H3 pages unless noted.
+pub fn h3_24w() -> VehicleSpec {
+    VehicleSpec {
+        id: "h3-24w".into(),
+        name: "H3-24W".into(),
+        provider: "JAXA / Mitsubishi Heavy Industries".into(),
+        description: "Two LE-9s, four SRB-3 solids, wide fairing".into(),
+        stages: vec![
+            StageSpec {
+                name: "H3 first stage".into(),
+                // About 240 t loaded, and the engines burn 4.5 t in the 6.3 s before liftoff. F7
+                // ran them at full thrust throughout, 208 t by MECO at T+4:53; the 28.7 t left
+                // aboard (241.5 t loaded) brings MECO to the plan's 5.7 km/s.
+                dry_mass: 28_700.0,
+                propellant: 208_300.0,
+                engine: le9(),
+                engine_count: 2,
+                diameter: 5.2,
+                length: 37.0,
+            },
+            StageSpec {
+                name: "H3 second stage".into(),
+                // About 28 t with the most it holds, 24.6 t. F7's plan gives it about 686 s of
+                // burn, 21.4 t at the LE-5B-3's 31.2 kg/s, and only that lighter load fits the
+                // plan: with 24.6 t aboard, adding the energy between its SELI1 and SECO1 states
+                // in 513 s would take steering with no loss at all.
+                dry_mass: 3_400.0,
+                propellant: 21_400.0,
+                engine: le5b3(),
+                engine_count: 1,
+                diameter: 5.2,
+                length: 12.0,
+            },
+        ],
+        side_boosters: Some(srb3(4)),
+        fairing: Some(FairingSpec {
+            mass: 2_400.0,
+            diameter: 5.4,
+            length: 16.6,
+            encloses_upper_stage: false,
+            // The halves float and are picked up at sea, without parafoils.
+            recovered: false,
+        }),
+        // No published curve: the same generic shape as Falcon 9's.
+        ascent_drag: falcon9().ascent_drag,
+        booster_descent_drag: None,
+        booster_lift_to_drag: 0.0,
+        flight_profile: FlightProfile {
+            pitch_kick_time: 8.0,
+            pitch_kick_duration: 8.0,
+            // F7's plan puts the vehicle at 127 km at fairing separation, 216 km at MECO and 228 km
+            // at second-stage ignition; this pitch-over flies through all three within 2 km.
+            pitch_kick_deg: Some(15.0),
+            booster_guidance_after: Some(4.0),
+            throttle_schedule: Vec::new(),
+            max_accel_g: 6.0,
+            max_accel_g_with_fairing: None,
+            max_q_kpa: None,
+            upper_max_accel_g: 6.0,
+            meco_altitude_km: 216.0,
+            // F7: MECO T+4:53, separation T+5:00, second-stage ignition T+5:13.
+            separation_delay: 7.0,
+            ignition_delay: 13.0,
+            // JAXA drops the fairing at T+2:55 and 127 km, by which point the free-molecular
+            // heating is down to about 85 W/m², far under the 1,135 W/m² most user's guides allow.
+            fairing_heating_limit: 85.0,
+            fairing_after_ignition: None,
+            separation_dv: 1.0,
+        },
+    }
+}
+
 pub fn vehicles() -> Vec<VehicleSpec> {
     vec![
         falcon9(),
@@ -999,6 +1151,7 @@ pub fn vehicles() -> Vec<VehicleSpec> {
         new_glenn(NewGlenn::Initial),
         new_glenn(NewGlenn::Uprated),
         ariane64(),
+        h3_24w(),
     ]
 }
 
@@ -1014,6 +1167,7 @@ pub fn payloads() -> Vec<PayloadSpec> {
         cygnus_xl(),
         crew_dragon(),
         cargo_dragon(),
+        htv_x1(),
     ]
 }
 
@@ -1099,6 +1253,8 @@ impl Starlink {
                 insertion_km: None,
                 insertion_before_perigee: false,
                 apogee_at: Some(self.ses2),
+                raan_deg: None,
+                launch_azimuth_deg: None,
                 northbound: self.northbound,
             },
             recovery: Some(falcon9_recovery(self.ship, self.ship_downrange_km)),
@@ -1154,6 +1310,8 @@ impl AtlasLeo {
                 insertion_km: Some(perigee_km),
                 insertion_before_perigee: false,
                 apogee_at: None,
+                raan_deg: None,
+                launch_azimuth_deg: None,
                 northbound: true,
             },
             recovery: None,
@@ -1221,6 +1379,8 @@ impl FalconLeo {
                 insertion_km: None,
                 insertion_before_perigee: false,
                 apogee_at: Some(self.ses2),
+                raan_deg: None,
+                launch_azimuth_deg: None,
                 northbound: true,
             },
             // The drone ship waited where the booster came down; its position isn't published.
@@ -1283,6 +1443,8 @@ impl ArianeLeo {
                 insertion_km: Some(176.0),
                 insertion_before_perigee: true,
                 apogee_at: None,
+                raan_deg: None,
+                launch_azimuth_deg: None,
                 northbound: true,
             },
             recovery: None,
@@ -1348,6 +1510,8 @@ impl FalconGto {
                 insertion_km: None,
                 insertion_before_perigee: false,
                 apogee_at: None,
+                raan_deg: None,
+                launch_azimuth_deg: None,
                 northbound: true,
             },
             recovery: Some(falcon9_recovery("A Shortfall of Gravitas", None)),
@@ -1432,6 +1596,27 @@ pub fn cygnus_xl() -> PayloadSpec {
         adapter_mass: 0.0,
         size: [3.07, 3.07, 7.9],
         drag_area: 24.0,
+        drag_cd: 2.2,
+        separation_speed: 0.3,
+        propulsion: None,
+        operational_altitude_km: None,
+        shape: PayloadShape::Satellite,
+    }
+}
+
+/// JAXA's HTV-X cargo ship as launched on its first flight.
+pub fn htv_x1() -> PayloadSpec {
+    PayloadSpec {
+        id: "htv-x1".into(),
+        name: "HTV-X1".into(),
+        operator: "JAXA".into(),
+        // "Just under 14.5 t" at JAXA's pre-launch briefing; the design allows 16 t.
+        mass: 14_500.0,
+        count: 1,
+        adapter_mass: 0.0,
+        // 4.4 m across and 8.0 m long with the arrays stowed; 18.2 m across them.
+        size: [4.4, 4.4, 8.0],
+        drag_area: 35.0,
         drag_cd: 2.2,
         separation_speed: 0.3,
         propulsion: None,
@@ -1549,6 +1734,8 @@ fn cygnus_ng24() -> MissionSpec {
             insertion_km: None,
             insertion_before_perigee: false,
             apogee_at: None,
+            raan_deg: None,
+            launch_azimuth_deg: None,
             northbound: true,
         },
         recovery: Some(falcon9_rtls()),
@@ -1565,6 +1752,55 @@ fn cygnus_ng24() -> MissionSpec {
         duration: deorbit_time + 3_600.0,
         weather: weather("cygnus-ng-24"),
         published: published("cygnus-ng-24"),
+    }
+}
+
+/// HTV-X1 on H3 F7 from Tanegashima, the stage brought down in the South Pacific. Times from
+/// JAXA's launch plan and its launch-day sequence.
+fn htv_x1_mission() -> MissionSpec {
+    // JAXA: deorbit burn from T+1:37:42 to T+1:39:04, 7.7 km/s down to 7.6, into the South
+    // Pacific between 45° and 53° S and 105° and 165° W. It opens in the LE-5B-3's low-thrust idle
+    // mode, whose thrust JAXA doesn't publish, so this one lowers the perigee at full thrust
+    // instead: about 80 m/s in 5 s, entering the atmosphere at the zone's western edge.
+    let deorbit_time = 5_862.0;
+    MissionSpec {
+        id: "htv-x1".into(),
+        name: "HTV-X1".into(),
+        description: "JAXA's new cargo ship to the space station's orbit on H3, with a dogleg".into(),
+        vehicle: h3_24w(),
+        payload: htv_x1(),
+        site: tnsc_lp2(),
+        launch_time: "2025-10-26T00:00:15Z".into(),
+        orbit: TargetOrbit {
+            // JAXA: about 200 x 300 km at 51.65°, released at 288 km just past apogee.
+            perigee_km: 200.0,
+            apogee_km: 300.0,
+            inclination_deg: 51.65,
+            insertion_km: Some(289.0),
+            insertion_before_perigee: true,
+            apogee_at: None,
+            // JAXA's map puts SECO-1 at 6.76° N 155.74° E and the release 18 s later at 5.81° N
+            // 156.42° E, both on the plane with this node.
+            raan_deg: Some(19.21),
+            // JAXA: pitch plane turned to 105.5° soon after liftoff, away from the islands;
+            // guidance yaws into the station's plane on the way.
+            launch_azimuth_deg: Some(105.5),
+            northbound: false,
+        },
+        recovery: None,
+        burns: Vec::new(),
+        // JAXA: HTV-X1 away at T+14:04.
+        deploy_time: Some(844.0),
+        deploy_duration: 0.0,
+        disposal: Some(BurnPlan {
+            name: "Deorbit burn".into(),
+            trigger: BurnTrigger::At { t: deorbit_time },
+            goal: BurnGoal::LowerPerigee { km: -50.0 },
+            throttle: 1.0,
+        }),
+        duration: deorbit_time + 3_600.0,
+        weather: weather("htv-x1"),
+        published: published("htv-x1"),
     }
 }
 
@@ -1589,6 +1825,8 @@ fn crew_12() -> MissionSpec {
             insertion_km: None,
             insertion_before_perigee: false,
             apogee_at: None,
+            raan_deg: None,
+            launch_azimuth_deg: None,
             northbound: true,
         },
         // What cuts the engines at T+2:24. About 3.2 t is left at touchdown.
@@ -1630,6 +1868,8 @@ fn crs_34() -> MissionSpec {
             insertion_km: None,
             insertion_before_perigee: false,
             apogee_at: None,
+            raan_deg: None,
+            launch_azimuth_deg: None,
             northbound: true,
         },
         // What cuts the engines at T+2:15, two seconds before the published T+2:17: the
@@ -1827,7 +2067,16 @@ pub fn missions() -> Vec<MissionSpec> {
         .into_iter()
         .map(FalconGto::mission),
     )
-    .chain([cygnus_ng24(), crew_12(), crs_34(), vulcan_cert1(), amazon_leo_lv01(), ng2(), ng3()])
+    .chain([
+        cygnus_ng24(),
+        crew_12(),
+        crs_34(),
+        htv_x1_mission(),
+        vulcan_cert1(),
+        amazon_leo_lv01(),
+        ng2(),
+        ng3(),
+    ])
     .collect()
 }
 
@@ -1879,6 +2128,8 @@ fn vulcan_cert1() -> MissionSpec {
             insertion_km: None,
             insertion_before_perigee: false,
             apogee_at: None,
+            raan_deg: None,
+            launch_azimuth_deg: None,
             northbound: true,
         },
         recovery: None,
@@ -1934,6 +2185,8 @@ fn amazon_leo_lv01() -> MissionSpec {
             insertion_km: None,
             insertion_before_perigee: false,
             apogee_at: Some(3_949.5),
+            raan_deg: None,
+            launch_azimuth_deg: None,
             northbound: true,
         },
         recovery: None,
@@ -2001,6 +2254,8 @@ fn ng2() -> MissionSpec {
             insertion_km: None,
             insertion_before_perigee: false,
             apogee_at: None,
+            raan_deg: None,
+            launch_azimuth_deg: None,
             northbound: false,
         },
         // Blue Origin: Jacklyn 375 miles downrange; a three-engine reentry burn from T+6:48 to
@@ -2100,6 +2355,8 @@ fn ng3() -> MissionSpec {
             insertion_km: None,
             insertion_before_perigee: false,
             apogee_at: None,
+            raan_deg: None,
+            launch_azimuth_deg: None,
             northbound: false,
         },
         // Blue Origin gives no position for Jacklyn this time and lists no boostback: the ship
@@ -2185,6 +2442,7 @@ fn weather(id: &str) -> Option<Sounding> {
         "cygnus-ng-24" => include_str!("../data/weather/cygnus-ng-24.json"),
         "crew-12" => include_str!("../data/weather/crew-12.json"),
         "crs-34" => include_str!("../data/weather/crs-34.json"),
+        "htv-x1" => include_str!("../data/weather/htv-x1.json"),
         _ => return None,
     };
     Some(serde_json::from_str(json).expect("weather data is valid"))
@@ -2389,6 +2647,19 @@ fn published(id: &str) -> Option<PublishedTimeline> {
                 ("landingBurn", 452.0),
                 ("landing", 462.0),
                 ("seco1", 510.0),
+            ],
+        ),
+        // JAXA's launch-day sequence (quick-look), and its 19 October plan for the deorbit burn.
+        "htv-x1" => (
+            "JAXA",
+            &[
+                ("sideBoosterSep", 117.0),
+                ("fairingSep", 176.0),
+                ("meco", 293.0),
+                ("stageSep", 300.0),
+                ("ses1", 313.0),
+                ("seco1", 826.0),
+                // Not the deorbit burn's cutoff: it opens in idle mode, which isn't simulated.
             ],
         ),
         "vulcan-cert-1" => (
