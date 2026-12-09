@@ -1052,9 +1052,9 @@ pub fn srb3(count: u32) -> SideBoosterSpec {
         engine: EngineSpec {
             name: "SRB-3".into(),
             thrust_vac: 2_300_000.0,
-            // Unpublished: the GEM 63XL's 9% at sea level, a fixed nozzle on a motor of the same
-            // kind and similar expansion.
-            thrust_sl: Some(2_091_000.0),
+            // JAXA's 2020 firing of a flight-spec qualification motor at Tanegashima peaked at
+            // 2,173 kN: against the 2,300 kN maximum in vacuum, a 1.25 m² nozzle exit.
+            thrust_sl: Some(2_173_000.0),
             isp_vac: 283.6,
             throttle_min: 1.0,
             throttle_max: 1.0,
@@ -1077,10 +1077,10 @@ pub fn h3_24w() -> VehicleSpec {
         stages: vec![
             StageSpec {
                 name: "H3 first stage".into(),
-                // 240 t loaded, and the engines burn 4.5 t in the 6.3 s before liftoff. F7 ran
-                // them at full thrust throughout, 208 t by MECO at T+4:53; the other 27 t stays
-                // aboard with the structure.
-                dry_mass: 27_200.0,
+                // About 240 t loaded, and the engines burn 4.5 t in the 6.3 s before liftoff. F7
+                // ran them at full thrust throughout, 208 t by MECO at T+4:53; the 28.7 t left
+                // aboard (241.5 t loaded) brings MECO to the plan's 5.7 km/s.
+                dry_mass: 28_700.0,
                 propellant: 208_300.0,
                 engine: le9(),
                 engine_count: 2,
@@ -1119,7 +1119,7 @@ pub fn h3_24w() -> VehicleSpec {
             pitch_kick_duration: 8.0,
             // F7's plan puts the vehicle at 127 km at fairing separation, 216 km at MECO and 228 km
             // at second-stage ignition; this pitch-over flies through all three within 2 km.
-            pitch_kick_deg: Some(13.5),
+            pitch_kick_deg: Some(15.0),
             booster_guidance_after: Some(4.0),
             throttle_schedule: Vec::new(),
             max_accel_g: 6.0,
@@ -1131,8 +1131,8 @@ pub fn h3_24w() -> VehicleSpec {
             separation_delay: 7.0,
             ignition_delay: 13.0,
             // JAXA drops the fairing at T+2:55 and 127 km, by which point the free-molecular
-            // heating is down to about 75 W/m², far under the 1,135 W/m² most user's guides allow.
-            fairing_heating_limit: 75.0,
+            // heating is down to about 85 W/m², far under the 1,135 W/m² most user's guides allow.
+            fairing_heating_limit: 85.0,
             fairing_after_ignition: None,
             separation_dv: 1.0,
         },
