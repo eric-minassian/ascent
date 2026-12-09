@@ -18,7 +18,7 @@ use crate::record::{
     Weather, field,
 };
 use crate::time::Epoch;
-use crate::vehicle::DragCurve;
+use crate::vehicle::{DragCurve, FairingSpec, PayloadShape, PayloadSpec};
 use glam::DVec3;
 use std::cell::Cell;
 use std::f64::consts::PI;
@@ -351,6 +351,22 @@ impl<'m> Plan<'m> {
         if m.recovery.is_some() && v.booster_descent_drag.is_none() {
             return Err(format!("{}'s first stage isn't built to land", v.name));
         }
+        let p = &m.payload;
+        match (&v.fairing, p.shape) {
+            (Some(_), PayloadShape::Capsule) => {
+                return Err(format!(
+                    "{} flies uncovered on top of the upper stage, and {} carries a payload fairing",
+                    p.name, v.name
+                ));
+            }
+            (None, PayloadShape::Satellite) => {
+                return Err(format!("{} has no payload fairing to carry {} in", v.name, p.name));
+            }
+            (None, PayloadShape::Capsule) if p.count > 1 => {
+                return Err(format!("Only one {} fits on top of the upper stage", p.name));
+            }
+            _ => {}
+        }
         let epoch = Epoch::parse_iso(&m.launch_time)
             .ok_or_else(|| format!("Launch time {:?} isn't an ISO 8601 UTC time", m.launch_time))?;
         let mut env = Environment::new(epoch);
@@ -399,7 +415,7 @@ impl<'m> Plan<'m> {
         BodyConfig {
             fixed_mass: s1.dry_mass
                 + s2.wet_mass()
-                + v.fairing.mass
+                + v.fairing_mass()
                 + self.m.payload.total_mass()
                 + sb.map_or(0.0, |b| b.dry_mass * b.count as f64),
             engine: Some(s1.engine.clone()),
@@ -414,17 +430,17 @@ impl<'m> Plan<'m> {
                 area: b.count as f64 * PI * b.diameter * b.diameter / 4.0,
             }),
             drag: v.ascent_drag.clone(),
-            ref_area: v.reference_area(),
+            ref_area: v.reference_area(&self.m.payload),
         }
     }
 
     fn upper_stage(&self) -> UpperStage {
         let v = &self.m.vehicle;
         let s2 = &v.stages[1];
-        let d = s2.diameter.max(v.fairing.diameter);
+        let d = s2.diameter.max(v.nose_diameter(&self.m.payload));
         UpperStage {
             cfg: BodyConfig {
-                fixed_mass: s2.dry_mass + v.fairing.mass + self.m.payload.total_mass(),
+                fixed_mass: s2.dry_mass + v.fairing_mass() + self.m.payload.total_mass(),
                 engine: Some(s2.engine.clone()),
                 strap_ons: None,
                 drag: v.ascent_drag.clone(),
@@ -436,8 +452,8 @@ impl<'m> Plan<'m> {
             accel_limit: v.flight_profile.upper_max_accel_g * G0,
             accel_limit_with_fairing: None,
             // run() sets when it may go, once it knows when the upper stage lights.
-            fairing: Some(guidance::Fairing {
-                mass: v.fairing.mass,
+            fairing: v.fairing.as_ref().map(|f| guidance::Fairing {
+                mass: f.mass,
                 heating_limit: v.flight_profile.fairing_heating_limit,
                 not_before: f64::NEG_INFINITY,
             }),
@@ -465,8 +481,12 @@ impl<'m> Plan<'m> {
             _ => p.max_accel_g,
         };
         let limit = (max_g * G0 * mass - strap) / s1.thrust_vac();
+        let q_limit = p
+            .max_q_kpa
+            .map_or(f64::INFINITY, |kpa| self.q_hold_throttle(kpa * 1000.0, cfg, t, s));
         let throttle = schedule(&p.throttle_schedule, t)
             .min(limit)
+            .min(q_limit)
             .clamp(s1.engine.throttle_min, s1.engine.throttle_max);
         let kick_end = p.pitch_kick_time + p.pitch_kick_duration;
         let steering = if t < p.pitch_kick_time {
@@ -499,6 +519,39 @@ impl<'m> Plan<'m> {
         Command::burn(s1.engine_count, throttle, steering)
     }
 
+    /// The first-stage throttle that holds dynamic pressure at `q_max`, Pa. Along the flight path
+    /// the vehicle may gain speed only as fast as the air thins (dq/dt = 0 gives
+    /// dv/dt = v·v_up / 2H for density scale height H), plus a correction that closes on the
+    /// limit over a couple of seconds; well below it, that asks for more than full thrust.
+    fn q_hold_throttle(&self, q_max: f64, cfg: &BodyConfig, t: f64, s: &State) -> f64 {
+        let s1 = &self.m.vehicle.stages[0];
+        let probe = Command::burn(s1.engine_count, 1.0, Steering::Prograde);
+        let (_, d) = evaluate(&self.env, cfg, &probe, t, s);
+        let rho = d.atm.density;
+        if rho <= 0.0 || d.q <= 0.0 {
+            return f64::INFINITY;
+        }
+        let air_speed = (2.0 * d.q / rho).sqrt();
+        let above = self.env.atmosphere.at(d.alt.max(0.0) + 100.0).density;
+        if above <= 0.0 || above >= rho {
+            return f64::INFINITY;
+        }
+        let scale_height = 100.0 / (rho / above).ln();
+        let (_, _, _, _, _, up) = local_frame(s.r);
+        let v_up = d.v_rel.dot(up);
+        let sin_gamma = v_up / d.v_rel.length().max(1.0);
+        const CLOSE: f64 = 2.0;
+        let want = air_speed * v_up / (2.0 * scale_height) + (q_max - d.q) / (rho * air_speed * CLOSE);
+        let drag = d.q * cfg.drag.cd(d.mach) * cfg.drag_area();
+        let strap = cfg.strap_ons.as_ref().map_or(0.0, |so| {
+            so.engine.thrust(so.level(s.aux), d.atm.pressure) * so.count as f64 * so.axial
+        });
+        let gravity = d.gravity.length();
+        let thrust = d.mass * (want + gravity * sin_gamma) + drag - strap;
+        let per_engine = thrust / s1.engine_count as f64;
+        (per_engine + d.atm.pressure * s1.engine.exit_area()) / s1.engine.thrust_vac
+    }
+
     /// The first stage's remaining burn for guidance that starts before staging.
     fn booster_leg(&self, cfg: &BodyConfig, fairing_on: bool) -> guidance::BoosterLeg {
         let v = &self.m.vehicle;
@@ -515,8 +568,8 @@ impl<'m> Plan<'m> {
                 throttle_min: s1.engine.throttle_min,
                 accel_limit: p.max_accel_g * G0,
                 accel_limit_with_fairing: p.max_accel_g_with_fairing.map(|g| g * G0),
-                fairing: fairing_on.then_some(guidance::Fairing {
-                    mass: v.fairing.mass,
+                fairing: v.fairing.as_ref().filter(|_| fairing_on).map(|f| guidance::Fairing {
+                    mass: f.mass,
                     heating_limit: p.fairing_heating_limit,
                     not_before: if p.fairing_after_ignition.is_some() {
                         f64::INFINITY
@@ -617,6 +670,7 @@ impl<'m> Plan<'m> {
             };
         }
         let limit = v.flight_profile.fairing_heating_limit;
+        let fairing_on = |sep: Option<(f64, State)>| v.fairing.is_some() && sep.is_none();
         loop {
             let start = guidance_after.map(|after| match (&v.side_boosters, side_sep) {
                 (None, _) => after,
@@ -628,10 +682,10 @@ impl<'m> Plan<'m> {
                 // Hold the last plan through the final seconds before cutoff.
                 let left = (s.prop - self.reserve) / (s1.engine.mass_flow() * s1.engine_count as f64);
                 if law.is_none() || left > GUIDANCE_FREEZE {
-                    law = Some(self.guide_booster(&cfg, fairing_sep.is_none(), (t, s), law));
+                    law = Some(self.guide_booster(&cfg, fairing_on(fairing_sep), (t, s), law));
                 }
             }
-            let mut cmd = self.stage1_command(t, &s, &cfg, kick, &mut turning, fairing_sep.is_none());
+            let mut cmd = self.stage1_command(t, &s, &cfg, kick, &mut turning, fairing_on(fairing_sep));
             if let Some((frame, x)) = &law {
                 cmd.steering = frame.steering(*x);
             }
@@ -653,11 +707,14 @@ impl<'m> Plan<'m> {
                 s.aux = 0.0;
                 side_sep = Some((t, s));
             }
-            if fairing_sep.is_none() && v.flight_profile.fairing_after_ignition.is_none() {
+            if let Some(f) = &v.fairing
+                && fairing_sep.is_none()
+                && v.flight_profile.fairing_after_ignition.is_none()
+            {
                 let heating = guidance::fairing_heating(&self.env, &s);
                 heating_peaked |= heating > limit;
                 if heating_peaked && heating <= limit {
-                    cfg.fixed_mass -= v.fairing.mass;
+                    cfg.fixed_mass -= f.mass;
                     fairing_sep = Some((t, s));
                 }
             }
@@ -740,19 +797,22 @@ impl<'m> Plan<'m> {
                 engines: 1,
             });
         }
-        let enclosed = with_fairing && v.fairing.encloses_upper_stage;
+        let enclosed = with_fairing && v.fairing.as_ref().is_some_and(|f| f.encloses_upper_stage);
         let shown = if enclosed { 1 } else { v.stages.len() };
         parts.extend((0..shown).map(|i| self.stage_part(i)));
-        parts.push(if with_fairing {
-            self.fairing_part()
-        } else {
-            self.payload_stack_part(self.m.payload.count)
-        });
+        parts.push(self.nose_part(with_fairing));
         parts
     }
 
-    fn fairing_part(&self) -> Part {
-        let f = &self.m.vehicle.fairing;
+    /// What sits on top of the upper stage: the fairing while it's on, the payload after.
+    fn nose_part(&self, with_fairing: bool) -> Part {
+        match &self.m.vehicle.fairing {
+            Some(f) if with_fairing => Self::fairing_part(f),
+            _ => self.payload_stack_part(self.m.payload.count),
+        }
+    }
+
+    fn fairing_part(f: &FairingSpec) -> Part {
         Part {
             kind: "fairing",
             label: "Fairing".into(),
@@ -778,15 +838,33 @@ impl<'m> Plan<'m> {
     /// The satellites still on the stage.
     fn payload_stack_part(&self, count: u32) -> Part {
         let p = &self.m.payload;
-        let f = &self.m.vehicle.fairing;
+        let Some(f) = &self.m.vehicle.fairing else {
+            return Self::payload_part(p);
+        };
         // Flat-panel satellites stack face to face; anything else sits in the fairing's volume.
         let height = (p.size[2] * count as f64).min(f.length * 0.8);
         Part {
             kind: "payload",
             label: p.name.clone(),
-            diameter: p.size[0].max(p.size[1]).min(f.diameter * 0.9),
+            diameter: p.diameter().min(f.diameter * 0.9),
             length: height,
             count,
+            engines: 0,
+        }
+    }
+
+    /// One payload on its own: in the stack when it flies uncovered, or after release.
+    fn payload_part(p: &PayloadSpec) -> Part {
+        let (kind, diameter, length) = match p.shape {
+            PayloadShape::Satellite => ("satellite", p.size[1], p.size[0]),
+            PayloadShape::Capsule => ("capsule", p.diameter(), p.size[2]),
+        };
+        Part {
+            kind,
+            label: p.name.clone(),
+            diameter,
+            length,
+            count: 1,
             engines: 0,
         }
     }
@@ -856,7 +934,7 @@ impl<'m> Plan<'m> {
         let mut drops: Vec<(f64, State, bool)> = st1.side_sep.map(|(t, s)| (t, s, true)).into_iter().collect();
         drops.extend(st1.fairing_sep.map(|(t, s)| (t, s, false)));
         drops.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let (mut side_on, mut fairing_on) = (v.side_boosters.is_some(), true);
+        let (mut side_on, mut fairing_on) = (v.side_boosters.is_some(), v.fairing.is_some());
         for (t, s, side) in drops {
             if side {
                 side_on = false;
@@ -941,18 +1019,7 @@ impl<'m> Plan<'m> {
             aux: 0.0,
         };
         out.event(t, upper, "stageSep", "Stage separation", "");
-        out.reshape(
-            upper,
-            t,
-            vec![
-                self.stage_part(1),
-                if fairing_on {
-                    self.fairing_part()
-                } else {
-                    self.payload_stack_part(self.m.payload.count)
-                },
-            ],
-        );
+        out.reshape(upper, t, vec![self.stage_part(1), self.nose_part(fairing_on)]);
         spawns.push(Spawn::Booster { t, s: booster_state });
 
         // Upper-stage ignition after the booster has cleared.
@@ -2242,7 +2309,9 @@ impl<'m> Plan<'m> {
     }
 
     fn fly_fairings(&self, out: &mut Output, upper: usize, t0: f64, s0: State) {
-        let f = &self.m.vehicle.fairing;
+        let Some(f) = &self.m.vehicle.fairing else {
+            return;
+        };
         let r_hat = s0.r.normalize();
         let side = s0.v.normalize().cross(r_hat).normalize_or(DVec3::X);
         for (i, sign) in [1.0, -1.0].into_iter().enumerate() {
@@ -2342,14 +2411,7 @@ impl<'m> Plan<'m> {
                 Some(upper),
                 t0,
                 Track::new(self.site, SAMPLE_PAYLOAD),
-                vec![Part {
-                    kind: "satellite",
-                    label: p.name.clone(),
-                    diameter: p.size[1],
-                    length: p.size[0],
-                    count: 1,
-                    engines: 0,
-                }],
+                vec![Self::payload_part(p)],
             );
             let cfg = BodyConfig::coasting(p.mass, DragCurve::constant(p.drag_cd), p.drag_area);
             let t = t0;
@@ -2716,13 +2778,106 @@ mod tests {
         assert!((el.perigee_km - 242.0).abs() < 1.0, "{el:?}");
         assert!((el.apogee_km - 251.0).abs() < 1.0, "{el:?}");
         assert!((el.inclination - 51.66).abs() < 0.02, "{el:?}");
-        let down = r
-            .events
+        let down = stage_down(&r);
+        assert!((down - 4_359.0).abs() < 60.0, "stage down at T+{down:.0}");
+    }
+
+    /// Where the second stage re-enters, T+ s.
+    fn stage_down(r: &SimResult) -> f64 {
+        r.events
             .iter()
             .find(|e| e.kind == "reentry" && e.body == 0)
             .expect("the stage comes down")
-            .t;
-        assert!((down - 4_359.0).abs() < 60.0, "stage down at T+{down:.0}");
+            .t
+    }
+
+    /// SpaceX's Crew-12 timeline, flown to Demo-1's loads: the engines throttle back through
+    /// max-Q (so the published T+1:12 falls inside a plateau rather than at a peak), cut off at
+    /// 4 g, and the second stage holds 3.6 g.
+    #[test]
+    fn falcon_9_flies_crew_12_as_published() {
+        let r = run("crew-12");
+        check(
+            "crew-12",
+            &r,
+            &[
+                ("meco", 0, 144.0, 1.0),
+                ("stageSep", 0, 147.0, 1.0),
+                ("ses1", 0, 155.0, 1.0),
+                ("boostback", 0, 161.0, 1.0),
+                ("boostbackEnd", 0, 207.0, 1.0),
+                ("entryBurn", 0, 380.0, 1.0),
+                ("entryBurnEnd", 0, 393.0, 1.5),
+                ("landingBurn", 0, 437.0, 7.5),
+                ("landing", 0, 462.0, 5.0),
+                ("seco1", 0, 527.0, 1.5),
+                ("deploy", 0, 577.0, 0.5),
+            ],
+        );
+        // Demo-1 held 20.3-20.7 kPa from T+48 to T+78.
+        let field = |name: &str| FIELDS.iter().position(|f| *f == name).expect("field");
+        let (tf, qf) = (field("t"), field("q"));
+        for x in r.tracks[0].chunks(FIELDS.len()) {
+            if (48.0..=78.0).contains(&x[tf]) {
+                assert!((x[qf] - 20_500.0).abs() < 400.0, "q {:.0} Pa at T+{:.0}", x[qf], x[tf]);
+            }
+        }
+        let max_g = r.summary.max_accel_g.as_ref().expect("max acceleration").value;
+        assert!(max_g < 4.01, "{max_g:.2} g");
+        let landing = r.summary.landing.as_ref().expect("recovers the booster");
+        assert!(landing.success && landing.miss_m < 10.0, "{landing:?}");
+        let el = r.summary.deploy.as_ref().expect("deploys Dragon");
+        assert!((el.perigee_km - 208.0).abs() < 1.0, "{el:?}");
+        assert!((el.apogee_km - 241.0).abs() < 1.0, "{el:?}");
+        assert!((el.inclination - 51.63).abs() < 0.02, "{el:?}");
+        let down = stage_down(&r);
+        assert!((down - 4_445.0).abs() < 60.0, "stage down at T+{down:.0}");
+    }
+
+    /// SpaceX's CRS-34 timeline, on Falcon 9's usual profile. Its landing burn is given as 10 s,
+    /// where Crew-12's and NG-24's took 25-27 s: one engine at full thrust needs some 14 s to stop
+    /// a booster falling at the 300 m/s webcast telemetry shows when it lights, so that time is
+    /// left out. Second-stage cutoff comes late by about as much as NG-24's comes early.
+    #[test]
+    fn falcon_9_flies_crs_34_as_published() {
+        let r = run("crs-34");
+        check(
+            "crs-34",
+            &r,
+            &[
+                ("maxq", 0, 68.0, 2.5),
+                ("meco", 0, 137.0, 2.5),
+                ("stageSep", 0, 138.0, 1.0),
+                ("ses1", 0, 146.0, 1.5),
+                ("boostback", 0, 151.0, 1.0),
+                ("entryBurn", 0, 379.0, 3.5),
+                ("entryBurnEnd", 0, 391.0, 2.0),
+                ("landing", 0, 462.0, 1.0),
+                ("seco1", 0, 510.0, 9.0),
+                ("deploy", 0, 562.0, 0.5),
+            ],
+        );
+        let landing = r.summary.landing.as_ref().expect("recovers the booster");
+        assert!(landing.success && landing.miss_m < 10.0, "{landing:?}");
+        let el = r.summary.deploy.as_ref().expect("deploys Dragon");
+        assert!((el.perigee_km - 207.0).abs() < 1.0, "{el:?}");
+        assert!((el.apogee_km - 305.0).abs() < 1.0, "{el:?}");
+        assert!((el.inclination - 51.65).abs() < 0.02, "{el:?}");
+        let down = stage_down(&r);
+        assert!((down - 4_339.0).abs() < 75.0, "stage down at T+{down:.0}");
+    }
+
+    #[test]
+    fn capsules_fly_uncovered_and_satellites_in_a_fairing() {
+        let mut m = catalog::mission("crs-34").expect("preset exists");
+        m.vehicle = catalog::falcon9();
+        assert!(simulate(&m).is_err(), "Dragon inside a fairing");
+        let mut m = catalog::mission("crs-34").expect("preset exists");
+        m.payload = catalog::starlink_v2_mini();
+        assert!(simulate(&m).is_err(), "Starlink without a fairing");
+        let mut m = catalog::mission("crs-34").expect("preset exists");
+        m.payload.count = 2;
+        assert!(simulate(&m).is_err(), "two Dragons");
     }
 
     /// Arianespace's launch kits for the first two Ariane 64s, which give the second burn only to
@@ -2983,8 +3138,9 @@ mod tests {
         m.payload.count = 1;
         m.payload.adapter_mass = 0.0;
         // The 5-m short fairing (3,524 kg) with the Centaur forward load reactor.
-        m.vehicle.fairing.mass = 3_799.0;
-        m.vehicle.fairing.length = 20.7;
+        let fairing = m.vehicle.fairing.as_mut().expect("Vulcan has a fairing");
+        fairing.mass = 3_799.0;
+        fairing.length = 20.7;
         m.orbit = TargetOrbit {
             perigee_km: 400.0,
             apogee_km: 400.0,

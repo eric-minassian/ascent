@@ -43,6 +43,7 @@ export interface FlightProfile {
   throttleSchedule: [number, number][];
   maxAccelG: number;
   maxAccelGWithFairing?: number | null;
+  maxQKpa?: number | null;
   upperMaxAccelG: number;
   mecoAltitudeKm: number;
   separationDelay: number;
@@ -59,13 +60,14 @@ export interface VehicleSpec {
   description: string;
   stages: StageSpec[];
   sideBoosters?: SideBoosterSpec | null;
+  /** Null when the payload rides uncovered on top of the upper stage. */
   fairing: {
     mass: number;
     diameter: number;
     length: number;
     enclosesUpperStage?: boolean;
     recovered?: boolean;
-  };
+  } | null;
   ascentDrag: DragCurve;
   boosterDescentDrag?: DragCurve | null;
   boosterLiftToDrag: number;
@@ -85,6 +87,8 @@ export interface PayloadSpec {
   separationSpeed: number;
   propulsion?: { name: string; thrust: number; isp: number; propellant: number } | null;
   operationalAltitudeKm?: number | null;
+  /** A capsule rides uncovered on top of the upper stage; a satellite needs a fairing. */
+  shape?: 'satellite' | 'capsule';
 }
 
 export interface LaunchSite {
@@ -182,7 +186,7 @@ export interface RunInfo {
   duration: number;
 }
 
-export type PartKind = 'stage' | 'fairing' | 'payload' | 'sideBoosters' | 'fairingHalf' | 'satellite';
+export type PartKind = 'stage' | 'fairing' | 'payload' | 'sideBoosters' | 'fairingHalf' | 'satellite' | 'capsule';
 
 export interface Part {
   kind: PartKind;
