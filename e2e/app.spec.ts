@@ -51,6 +51,24 @@ test('flies Atlas V with its strap-ons and expends the booster', async ({ page }
   expect(errors).toEqual([]);
 });
 
+test('flies Ariane 64 to a transfer orbit, circularizes at H0+1:11 and deorbits the stage', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto('/');
+  await expect(page.getByText('Success', { exact: true })).toBeVisible({ timeout: 60_000 });
+  await page.getByRole('tab', { name: 'Mission' }).click();
+  await page.getByLabel('Preset').selectOption('amazon-leo-le-01');
+  await page.getByRole('button', { name: 'Simulate' }).click();
+  await page.getByRole('tab', { name: 'Events' }).click();
+  const circularization = page.getByRole('button', { name: /Vinci 2nd burn\b(?! cutoff)/ });
+  await expect(circularization).toBeVisible({ timeout: 60_000 });
+  await circularization.click();
+  await expect(page.getByTestId('clock')).toHaveText(/T\+01:1[01]:\d\d/);
+  await expect(page.getByRole('button', { name: /Strap-on separation/ })).toContainText('4 × P120C');
+  await expect(page.getByRole('button', { name: /Ariane 64 re-entry/ })).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
 test('sends Peregrine toward the Moon on Vulcan', async ({ page }) => {
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(e.message));

@@ -248,8 +248,9 @@ impl<'m> Plan<'m> {
         let rp = R_EQ + o.perigee_km * 1000.0;
         let ra = R_EQ + o.apogee_km * 1000.0;
         let r_ins = (R_EQ + o.insertion_km.unwrap_or(o.perigee_km) * 1000.0).clamp(rp, ra);
-        let (v_ins, fpa) = orbit::conditions_at_radius(rp, ra, r_ins, MU_EARTH)
+        let (v_ins, climb) = orbit::conditions_at_radius(rp, ra, r_ins, MU_EARTH)
             .ok_or("The insertion height isn't on the target orbit")?;
+        let fpa = if o.insertion_before_perigee { -climb } else { climb };
 
         // The plane through the pad at liftoff with the target inclination (spherical Earth,
         // geocentric latitude): sin β = cos i / cos φ.
@@ -2469,6 +2470,88 @@ mod tests {
         }
     }
 
+    /// Arianespace's launch kits for the first two Ariane 64s, which give the second burn only to
+    /// the minute. The core stage separates 4 s later than LE-01's did and 1 s later than LE-02's.
+    #[test]
+    fn ariane_64_follows_the_published_amazon_leo_timelines() {
+        struct Flight {
+            id: &'static str,
+            times: [f64; 5],
+            /// McDowell's 150 km perigee before the second burn and the stage's catalogued
+            /// apogee.
+            transfer: (f64, f64),
+            /// McDowell's re-entry time.
+            down: f64,
+        }
+        let published = [
+            Flight {
+                id: "amazon-leo-le-01",
+                times: [145.0, 191.0, 463.0, 472.0, 4_260.0],
+                transfer: (150.0, 461.0),
+                down: 11_310.0,
+            },
+            Flight {
+                id: "amazon-leo-le-02",
+                times: [143.0, 194.0, 466.0, 474.0, 4_260.0],
+                transfer: (150.0, 470.0),
+                down: 11_265.0,
+            },
+        ];
+        const KINDS: [(&str, f64); 5] = [
+            ("sideBoosterSep", 1.5),
+            ("fairingSep", 2.5),
+            ("stageSep", 4.5),
+            ("ses1", 4.0),
+            ("burn", 30.0),
+        ];
+        let field = |name: &str| FIELDS.iter().position(|f| *f == name).expect("field");
+        let (lat, lon) = (field("lat"), field("lon"));
+        for Flight {
+            id,
+            times,
+            transfer: (perigee, apogee),
+            down,
+        } in published
+        {
+            let r = run(id);
+            let rows: Vec<(&str, usize, f64, f64)> = KINDS
+                .iter()
+                .zip(times)
+                .map(|(&(kind, tol), want)| (kind, 0, want, tol))
+                .collect();
+            check(id, &r, &rows);
+            let sats = r.bodies.iter().filter(|b| b.kind == BodyKind::Payload).count();
+            assert_eq!(sats, 32, "{id}");
+            let el = r.summary.insertion.as_ref().expect("reaches orbit");
+            assert!((el.perigee_km - perigee).abs() < 1.0, "{id}: transfer {el:?}");
+            assert!((el.apogee_km - apogee).abs() < 1.0, "{id}: transfer {el:?}");
+            assert!((el.inclination - 51.88).abs() < 0.05, "{id}: transfer {el:?}");
+            // McDowell has the stage coming down near 6°S 107°W: it passes 80 km a few minutes
+            // before and some way uprange of where its debris falls.
+            let reentry = r
+                .events
+                .iter()
+                .find(|e| e.kind == "reentry" && e.body == 0)
+                .expect("the stage re-enters");
+            assert!(
+                (down - 300.0..down).contains(&reentry.t),
+                "{id}: re-entry at T+{:.0}",
+                reentry.t
+            );
+            let track = &r.tracks[0];
+            let end = &track[track.len() - FIELDS.len()..];
+            let unit = |lat: f64, lon: f64| {
+                let (lat, lon) = (lat.to_radians(), lon.to_radians());
+                DVec3::new(lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin())
+            };
+            let km = unit(end[lat], end[lon]).angle_between(unit(-6.0, -107.0)) * 6_371.0;
+            assert!(
+                (500.0..1_500.0).contains(&km),
+                "{id}: re-entry {km:.0} km from McDowell's"
+            );
+        }
+    }
+
     /// ULA's timeline for Vulcan's first flight and the orbit it left Peregrine in. Its two
     /// solids were held to T+110.3, well past burnout; here they go at burnout.
     #[test]
@@ -2621,6 +2704,7 @@ mod tests {
                 apogee_km: 407.0,
                 inclination_deg: 51.6,
                 insertion_km: None,
+                insertion_before_perigee: false,
                 northbound: true,
             };
             m.burns.clear();
@@ -2651,6 +2735,7 @@ mod tests {
             apogee_km: 400.0,
             inclination_deg: 28.5,
             insertion_km: None,
+            insertion_before_perigee: false,
             northbound: true,
         };
         m.disposal = None;

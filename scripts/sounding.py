@@ -17,6 +17,7 @@ STATIONS = {
     "USM00074794": "Cape Canaveral",
     "USM00072210": "Tampa Bay",
     "USM00072393": "Vandenberg",
+    "FGM00081405": "Cayenne",
 }
 # Geopotential to geometric height, with the radius the US Standard Atmosphere uses.
 R0 = 6_356_766.0

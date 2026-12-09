@@ -100,6 +100,7 @@ export interface TargetOrbit {
   apogeeKm: number;
   inclinationDeg: number;
   insertionKm?: number | null;
+  insertionBeforePerigee?: boolean;
   northbound: boolean;
 }
 

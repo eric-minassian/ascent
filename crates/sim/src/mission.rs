@@ -26,6 +26,10 @@ pub struct TargetOrbit {
     /// Height of upper-stage cutoff, km. Defaults to the perigee (insertion at perigee).
     #[serde(default)]
     pub insertion_km: Option<f64>,
+    /// Cut off at that height on the way down to perigee rather than climbing away from it, as a
+    /// low-thrust upper stage that lofted its ascent does.
+    #[serde(default)]
+    pub insertion_before_perigee: bool,
     /// Fly the northbound (ascending node) side of the plane rather than the southbound one.
     #[serde(default = "yes")]
     pub northbound: bool,

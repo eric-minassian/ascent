@@ -600,8 +600,19 @@ pub fn lc36() -> LaunchSite {
     }
 }
 
+/// Ariane 6's pad at Europe's Spaceport, Kourou.
+pub fn ela4() -> LaunchSite {
+    LaunchSite {
+        id: "ela-4".into(),
+        name: "ELA-4, Kourou".into(),
+        lat: 5.262_58,
+        lon: -52.790_74,
+        alt: 0.0,
+    }
+}
+
 pub fn sites() -> Vec<LaunchSite> {
-    vec![slc40(), lc39a(), slc41(), lc36(), slc4e()]
+    vec![slc40(), lc39a(), slc41(), lc36(), slc4e(), ela4()]
 }
 
 /// Vulcan as flown: VC2S on its certification flights, VC4S for the Space Force and VC6L with the
@@ -755,6 +766,190 @@ pub fn new_glenn(block: NewGlenn) -> VehicleSpec {
     }
 }
 
+pub fn vulcain_2_1() -> EngineSpec {
+    EngineSpec {
+        name: "Vulcain 2.1".into(),
+        // ESA: 1,371 kN, burning 154 t of LOX and LH2 in 468 s (329 kg/s), which is 424.8 s.
+        // Sea-level thrust isn't published. Vulcain 2's nozzle loses 399 kN at sea level (960
+        // against 1,359 kN); with four P120Cs at ESA's 3,500 kN that makes the launch kits'
+        // 15,000 kN at liftoff.
+        thrust_vac: 1_371_000.0,
+        thrust_sl: Some(972_000.0),
+        isp_vac: 424.8,
+        throttle_min: 1.0,
+        throttle_max: 1.0,
+    }
+}
+
+pub fn vinci() -> EngineSpec {
+    EngineSpec {
+        name: "Vinci".into(),
+        // The launch kits: 180 kN.
+        thrust_vac: 180_000.0,
+        thrust_sl: None,
+        isp_vac: 457.2,
+        throttle_min: 1.0,
+        throttle_max: 1.0,
+    }
+}
+
+/// Europropulsion's P120C, Ariane 6's strap-on and Vega C's first stage.
+pub fn p120c(count: u32) -> SideBoosterSpec {
+    // The high-performance grain's vacuum thrust, kN, read off the curve in EUCASS2023-096
+    // (fig. 6, on its 0-5,000 kN and 0-160 s grid): 4,714 kN at 5 s, a trough at 40-45 s, a
+    // progressive rise to 93 s, then a tail-off that runs past 140 s. It holds 389 MN·s, which
+    // with Vega C's 141,634 kg of propellant is 280 s, the published Isp.
+    // The half-second ignition transient comes before liftoff.
+    const CURVE: [[f64; 2]; 56] = [
+        [0.0, 3_900.0],
+        [1.0, 4_108.0],
+        [2.0, 4_310.0],
+        [3.0, 4_450.0],
+        [4.0, 4_596.0],
+        [5.0, 4_714.0],
+        [6.0, 4_690.0],
+        [8.0, 4_673.0],
+        [10.0, 4_697.0],
+        [12.0, 4_646.0],
+        [14.0, 4_535.0],
+        [16.0, 4_367.0],
+        [18.0, 4_165.0],
+        [20.0, 3_939.0],
+        [22.0, 3_704.0],
+        [25.0, 3_397.0],
+        [28.0, 3_168.0],
+        [31.0, 2_998.0],
+        [34.0, 2_906.0],
+        [37.0, 2_852.0],
+        [40.0, 2_811.0],
+        [45.0, 2_795.0],
+        [50.0, 2_865.0],
+        [55.0, 2_960.0],
+        [60.0, 3_061.0],
+        [65.0, 3_155.0],
+        [70.0, 3_234.0],
+        [75.0, 3_300.0],
+        [80.0, 3_350.0],
+        [85.0, 3_391.0],
+        [90.0, 3_424.0],
+        [93.0, 3_453.0],
+        [95.0, 3_434.0],
+        [96.0, 3_389.0],
+        [97.0, 3_316.0],
+        [98.0, 3_229.0],
+        [100.0, 3_045.0],
+        [102.0, 2_928.0],
+        [104.0, 2_869.0],
+        [106.0, 2_842.0],
+        [108.0, 2_828.0],
+        [109.0, 2_818.0],
+        [110.0, 2_744.0],
+        [111.0, 2_428.0],
+        [112.0, 2_042.0],
+        [113.0, 1_732.0],
+        [114.0, 1_438.0],
+        [116.0, 1_118.0],
+        [118.0, 872.0],
+        [120.0, 677.0],
+        [123.0, 451.0],
+        [126.0, 286.0],
+        [130.0, 152.0],
+        [135.0, 77.0],
+        [140.0, 40.0],
+        [143.6, 27.0],
+    ];
+    SideBoosterSpec {
+        name: "P120C".into(),
+        count,
+        // EUCASS2023-096: 153 t in all.
+        dry_mass: 153_000.0 - 141_634.0,
+        propellant: 141_634.0,
+        engine: EngineSpec {
+            name: "P120C".into(),
+            thrust_vac: 4_714_000.0,
+            // ESA's 3,500 kN at liftoff, where the curve starts near 4,000 kN in vacuum: a nozzle
+            // exit of about 4.9 m².
+            thrust_sl: Some(4_214_000.0),
+            isp_vac: 280.1,
+            throttle_min: 1.0,
+            throttle_max: 1.0,
+        },
+        diameter: 3.4,
+        // With its nose cone, as Arianespace's launch kits give it.
+        length: 22.0,
+        thrust_curve: CURVE.iter().map(|[t, kn]| [t / 143.6, kn / 4_714.0]).collect(),
+        cant_deg: 0.0,
+    }
+}
+
+/// Ariane 64: four P120Cs, the Vulcain 2.1 core (LLPM), the Vinci upper stage (ULPM) and the
+/// 20 m fairing. Figures from ESA, Arianespace's launch kits and Ariane 6 user's manual (issue 2)
+/// unless noted.
+pub fn ariane64() -> VehicleSpec {
+    VehicleSpec {
+        id: "ariane-64".into(),
+        name: "Ariane 64".into(),
+        provider: "Arianespace".into(),
+        description: "4 P120C solids, Vinci upper stage, long fairing".into(),
+        stages: vec![
+            StageSpec {
+                name: "Ariane 6 core stage".into(),
+                // ESA: 23 t without propellant.
+                dry_mass: 23_000.0,
+                // The Vulcain lights 7 s before liftoff: ESA's 154 t less what it burns by then.
+                propellant: 151_700.0,
+                engine: vulcain_2_1(),
+                engine_count: 1,
+                diameter: 5.4,
+                length: 32.0,
+            },
+            StageSpec {
+                name: "Ariane 6 upper stage".into(),
+                // McDowell's catalog: 6 t in orbit. ESA: 30 t of propellant.
+                dry_mass: 6_000.0,
+                propellant: 30_000.0,
+                engine: vinci(),
+                engine_count: 1,
+                diameter: 5.4,
+                length: 9.0,
+            },
+        ],
+        side_boosters: Some(p120c(4)),
+        // Beyond Gravity builds it as well as Atlas V's and Vulcan's; scaled as Vulcan's are.
+        fairing: FairingSpec {
+            mass: 3_420.0,
+            diameter: 5.4,
+            length: 20.0,
+            encloses_upper_stage: false,
+            recovered: false,
+        },
+        ascent_drag: falcon9().ascent_drag,
+        booster_descent_drag: None,
+        booster_lift_to_drag: 0.0,
+        flight_profile: FlightProfile {
+            pitch_kick_time: 7.0,
+            pitch_kick_duration: 8.0,
+            // Fits the launch kits' fairing separations (T+3:11 and 3:14), which come when
+            // heating falls to the manual's 1,135 W/m² and so date the climb.
+            pitch_kick_deg: Some(22.0),
+            booster_guidance_after: Some(5.0),
+            throttle_schedule: Vec::new(),
+            max_accel_g: 6.0,
+            max_accel_g_with_fairing: None,
+            upper_max_accel_g: 6.0,
+            // Unused: the pitch-over is given.
+            meco_altitude_km: 120.0,
+            // User's manual: separation 6 s after the core stage's cutoff. The launch kits have
+            // Vinci lighting 8-9 s after that.
+            separation_delay: 6.0,
+            ignition_delay: 8.5,
+            fairing_heating_limit: 1_135.0,
+            fairing_after_ignition: None,
+            separation_dv: 1.0,
+        },
+    }
+}
+
 pub fn vehicles() -> Vec<VehicleSpec> {
     vec![
         falcon9(),
@@ -764,6 +959,7 @@ pub fn vehicles() -> Vec<VehicleSpec> {
         vulcan_vc6l(),
         new_glenn(NewGlenn::Initial),
         new_glenn(NewGlenn::Uprated),
+        ariane64(),
     ]
 }
 
@@ -852,6 +1048,7 @@ impl Starlink {
                 apogee_km,
                 inclination_deg,
                 insertion_km: Some(perigee_km),
+                insertion_before_perigee: false,
                 northbound: self.northbound,
             },
             recovery: Some(falcon9_recovery(self.ship, self.ship_downrange_km)),
@@ -904,6 +1101,7 @@ impl AtlasLeo {
                 apogee_km,
                 inclination_deg: 51.9,
                 insertion_km: Some(perigee_km),
+                insertion_before_perigee: false,
                 northbound: true,
             },
             recovery: None,
@@ -968,6 +1166,7 @@ impl FalconLeo {
                 // SECO-1 200 m above the perigee, some 3° past it, brings the apogee and SES-2 to
                 // the timelines' T+52:43 and T+52:50 (at the perigee they come 40 s later).
                 insertion_km: Some(140.2),
+                insertion_before_perigee: false,
                 northbound: true,
             },
             // The drone ship waited where the booster came down; its position isn't published.
@@ -987,6 +1186,68 @@ impl FalconLeo {
                 throttle: 1.0,
             }),
             duration: self.deorbit_time + 3_600.0,
+            weather: weather(self.id),
+        }
+    }
+}
+
+/// An Amazon Leo flight on Ariane 64: Vinci's first burn into a transfer orbit up to the
+/// deployment altitude, its second near the apogee to raise the perigee, the 32 satellites
+/// released over 25 minutes, then a third burn to bring the stage down.
+struct ArianeLeo {
+    id: &'static str,
+    name: &'static str,
+    launch_time: &'static str,
+    /// The upper stage's first catalogued orbit (perigee, apogee) km, after the second burn.
+    orbit: (f64, f64),
+}
+
+impl ArianeLeo {
+    fn mission(self) -> MissionSpec {
+        let (perigee_km, apogee_km) = self.orbit;
+        MissionSpec {
+            id: self.id.into(),
+            name: self.name.into(),
+            description: "32 satellites from Kourou to 51.9° on the first four-booster Ariane 6s".into(),
+            vehicle: ariane64(),
+            payload: PayloadSpec {
+                count: 32,
+                // Arianespace: "a total payload of approximately 20 tons".
+                adapter_mass: 20_000.0 - 32.0 * amazon_leo().mass,
+                ..amazon_leo()
+            },
+            site: ela4(),
+            launch_time: self.launch_time.into(),
+            // McDowell's launch log: 150 km perigee before the second burn. Vinci cuts off on the
+            // way down to it, some 35° short of perigee, which puts apogee and so the second burn
+            // at the launch kits' H0+1:11.
+            orbit: TargetOrbit {
+                perigee_km: 150.0,
+                apogee_km,
+                inclination_deg: 51.88,
+                insertion_km: Some(176.0),
+                insertion_before_perigee: true,
+                northbound: true,
+            },
+            recovery: None,
+            burns: vec![BurnPlan {
+                name: "Vinci 2nd burn".into(),
+                trigger: BurnTrigger::Apogee,
+                goal: BurnGoal::RaisePerigee { km: perigee_km },
+                throttle: 1.0,
+            }],
+            // The launch kits: separations from H0+1:29 to H0+1:54, the third burn at H0+2:42.
+            deploy_time: Some(5_340.0),
+            deploy_duration: 6_840.0 - 5_340.0,
+            // McDowell's catalog has the stage down about 3h08 after launch near 6°S 107°W, which
+            // a perigee this deep reaches from a burn at H0+2:42.
+            disposal: Some(BurnPlan {
+                name: "Vinci 3rd burn".into(),
+                trigger: BurnTrigger::At { t: 9_720.0 },
+                goal: BurnGoal::LowerPerigee { km: -300.0 },
+                throttle: 1.0,
+            }),
+            duration: 4.0 * 3600.0,
             weather: weather(self.id),
         }
     }
@@ -1118,6 +1379,24 @@ pub fn missions() -> Vec<MissionSpec> {
         .into_iter()
         .map(FalconLeo::mission),
     )
+    .chain(
+        [
+            ArianeLeo {
+                id: "amazon-leo-le-01",
+                name: "Amazon Leo LE-01",
+                launch_time: "2026-02-12T16:45:30Z",
+                orbit: (459.0, 461.0),
+            },
+            ArianeLeo {
+                id: "amazon-leo-le-02",
+                name: "Amazon Leo LE-02",
+                launch_time: "2026-04-30T08:57:15Z",
+                orbit: (457.0, 470.0),
+            },
+        ]
+        .into_iter()
+        .map(ArianeLeo::mission),
+    )
     .chain([vulcan_cert1(), amazon_leo_lv01(), ng2(), ng3()])
     .collect()
 }
@@ -1167,6 +1446,7 @@ fn vulcan_cert1() -> MissionSpec {
             apogee_km: 482.0,
             inclination_deg: 30.03,
             insertion_km: None,
+            insertion_before_perigee: false,
             northbound: true,
         },
         recovery: None,
@@ -1218,6 +1498,7 @@ fn amazon_leo_lv01() -> MissionSpec {
             apogee_km: 441.7,
             inclination_deg: 51.9,
             insertion_km: Some(150.0),
+            insertion_before_perigee: false,
             northbound: true,
         },
         recovery: None,
@@ -1282,6 +1563,7 @@ fn ng2() -> MissionSpec {
             apogee_km: 198.0,
             inclination_deg: 29.53,
             insertion_km: None,
+            insertion_before_perigee: false,
             northbound: false,
         },
         // Blue Origin: Jacklyn 375 miles downrange; a three-engine reentry burn from T+6:48 to
@@ -1373,6 +1655,7 @@ fn ng3() -> MissionSpec {
             apogee_km: 494.0,
             inclination_deg: 36.1,
             insertion_km: None,
+            insertion_before_perigee: false,
             northbound: false,
         },
         // Blue Origin gives no position for Jacklyn this time and lists no boostback: the ship
@@ -1443,6 +1726,8 @@ fn weather(id: &str) -> Option<Sounding> {
         "amazon-leo-la-08" => include_str!("../data/weather/amazon-leo-la-08.json"),
         "amazon-leo-kf-02" => include_str!("../data/weather/amazon-leo-kf-02.json"),
         "amazon-leo-kf-03" => include_str!("../data/weather/amazon-leo-kf-03.json"),
+        "amazon-leo-le-01" => include_str!("../data/weather/amazon-leo-le-01.json"),
+        "amazon-leo-le-02" => include_str!("../data/weather/amazon-leo-le-02.json"),
         "vulcan-cert-1" => include_str!("../data/weather/vulcan-cert-1.json"),
         "amazon-leo-lv-01" => include_str!("../data/weather/amazon-leo-lv-01.json"),
         "ng-2" => include_str!("../data/weather/ng-2.json"),
