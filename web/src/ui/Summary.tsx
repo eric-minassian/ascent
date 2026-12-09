@@ -32,9 +32,9 @@ const departure = (e: Elements) => e.eccentricity >= 1 || e.apogeeKm > 100_000;
 /** How closely the simulated events keep to the provider's published times. */
 function Timeline({ comparison }: { comparison: Comparison }) {
   const reached = comparison.events.flatMap((c) =>
-    c.simulated === null ? [] : [{ label: c.label, delta: c.simulated - c.published }],
+    c.difference === null ? [] : [{ label: c.label, delta: c.difference }],
   );
-  const missed = comparison.events.filter((c) => c.simulated === null);
+  const missed = comparison.events.filter((c) => c.difference === null);
   const largest = reached.reduce<(typeof reached)[number] | null>(
     (worst, c) => (worst && Math.abs(worst.delta) >= Math.abs(c.delta) ? worst : c),
     null,

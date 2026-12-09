@@ -245,6 +245,8 @@ pub fn gem63(count: u32) -> SideBoosterSpec {
         length: 20.1,
         thrust_curve: CURVE.iter().map(|[t, lbf]| [t / 108.0, lbf / 376.0]).collect(),
         cant_deg: 3.0,
+        // ULA lights them at T-0; the Amazon Leo timelines have liftoff at T+1.0.
+        lit_before_liftoff: 1.0,
     }
 }
 
@@ -298,10 +300,13 @@ pub fn atlas_v_551() -> VehicleSpec {
         // ULA doesn't publish the 551's pitch program or RD-180 throttle profile. These are
         // solved together so Amazon Leo 7, carrying ULA's payload figure, separates its fairing
         // at T+3:05, cuts off the booster at T+4:22 and the Centaur at T+18:21, with dynamic
-        // pressure on its broad peak at ULA's max-Q, T+0:53. With them the model also matches the fact sheet's capacity:
-        // 18,510 kg to a 400 km circular orbit at 28.5° leaves the Centaur about its 2.33-sigma
-        // reserve. Holding the core at full thrust beside the solids instead overshoots both by
-        // about 1.5 t, and reaches max-Q 15 s early.
+        // pressure on its broad peak at ULA's max-Q, T+0:53. With them the model also matches
+        // the fact sheet's capacity: 18,510 kg to a 400 km circular orbit at 28.5° leaves the
+        // Centaur about its 2.33-sigma reserve. Holding the core at full thrust beside the solids
+        // instead overshoots both by about 1.5 t, and reaches max-Q 15 s early. The cost is
+        // Mach 1, 10 s after ULA's T+34.9: starting from ULA's pitch-over at T+4.1, every kick
+        // and three-step throttle tried that passes Mach 1 within 4 s of it has dynamic
+        // pressure more than 4% below its peak by T+0:53.
         flight_profile: FlightProfile {
             pitch_kick_time: 6.0,
             pitch_kick_duration: 8.0,
@@ -423,6 +428,13 @@ pub fn gem63xl(count: u32) -> SideBoosterSpec {
         length: 21.98,
         thrust_curve: CURVE.iter().map(|[t, klbf]| [t / 95.0, klbf / 463.249]).collect(),
         cant_deg: 3.0,
+        // ULA lights them at T-0, and the more there are the sooner the vehicle rises: liftoff
+        // at T+1.1 on Cert-1 (two), T+1.0 on USSF-87 and USSF-106 (four), T+0.9 on LV-01 (six).
+        lit_before_liftoff: match count {
+            0..=2 => 1.1,
+            3..=4 => 1.0,
+            _ => 0.9,
+        },
     }
 }
 
@@ -498,23 +510,25 @@ pub fn vulcan(solids: u32, centaur: CentaurV, long_fairing: bool) -> VehicleSpec
         booster_descent_drag: None,
         booster_lift_to_drag: 0.0,
         flight_profile: FlightProfile {
-            // ULA's timelines: the pitch-over starts sooner the more solids there are.
+            // ULA's timelines (Cert-1, USSF-106 and LV-01), less where liftoff falls on its
+            // clock: the pitch-over starts sooner the more solids there are.
             pitch_kick_time: match solids {
-                0..=2 => 7.9,
-                3..=4 => 6.0,
-                _ => 5.3,
+                0..=2 => 7.9 - 1.1,
+                3..=4 => 6.0 - 1.0,
+                _ => 5.3 - 0.9,
             },
             pitch_kick_duration: 8.0,
-            // Fitted per configuration to the flights' Mach 1 and max-Q times. With two solids
-            // the vehicle is slow off the pad and turns over almost on its own. LV-01 is fitted
-            // on its later events instead: its published max-Q (T+54.7) would take a 16° kick,
-            // which lays the booster so flat that MECO-1 comes almost two minutes early. The
-            // user's guide's 25.6 t to the ISS orbit takes 6°, which brings LV-01's MECO-1 39 s
-            // early, so the six-solid figures are the least certain.
+            // Fitted per configuration: two solids to Cert-1's max-Q and MECO-1, four to USSF-87
+            // and USSF-106's max-Q. With two the vehicle is slow off the pad and turns over almost
+            // on its own; with two or four it reaches Mach 1 2-3 s after ULA's times whatever the
+            // kick. LV-01 is fitted on its later events instead: its published max-Q (T+54.7)
+            // would take a 14.5° kick, which lays the booster so flat that MECO-1 comes almost
+            // two minutes early. The user's guide's 25.6 t to the ISS orbit takes 5.5°, which
+            // brings LV-01's MECO-1 34 s early, so the six-solid figures are the least certain.
             pitch_kick_deg: Some(match solids {
-                0..=2 => 0.2,
-                3..=4 => 5.0,
-                _ => 4.0,
+                0..=2 => 0.16,
+                3..=4 => 4.0,
+                _ => 3.75,
             }),
             // User's guide: closed-loop steering from at least 80,000 ft and 5 s after the solids
             // are jettisoned.
@@ -926,6 +940,7 @@ pub fn p120c(count: u32) -> SideBoosterSpec {
         length: 22.0,
         thrust_curve: CURVE.iter().map(|[t, kn]| [t / 143.6, kn / 4_714.0]).collect(),
         cant_deg: 0.0,
+        lit_before_liftoff: 0.0,
     }
 }
 
@@ -1063,6 +1078,7 @@ pub fn srb3(count: u32) -> SideBoosterSpec {
         length: 15.0,
         thrust_curve: CURVE.iter().map(|[t, kn]| [t / 116.0, kn / 2_300.0]).collect(),
         cant_deg: 0.0,
+        lit_before_liftoff: 0.0,
     }
 }
 
@@ -1350,6 +1366,7 @@ struct AtlasLeo {
 impl AtlasLeo {
     fn mission(self) -> MissionSpec {
         let (perigee_km, apogee_km) = self.orbit;
+        let ula = |t: f64| t - liftoff_on_clock(self.id);
         MissionSpec {
             id: self.id.into(),
             name: self.name.into(),
@@ -1372,13 +1389,14 @@ impl AtlasLeo {
             },
             recovery: None,
             burns: Vec::new(),
-            // Amazon Leo 7: deployment from T+21:10 to T+37:41, the Centaur's second burn at
-            // T+54:53 for 9 s, which is about what it takes to bring the perigee down to -140 km.
-            deploy_time: Some(1_270.0),
+            // ULA's plan for these flights: deployment from T+21:10 to T+37:41, the Centaur's
+            // second burn at T+54:52.6 for 9.7 s, which is about what it takes to bring the
+            // perigee down to -140 km.
+            deploy_time: Some(ula(1_270.0)),
             deploy_duration: 2_261.0 - 1_270.0,
             disposal: Some(BurnPlan {
                 name: "Disposal burn".into(),
-                trigger: BurnTrigger::At { t: 3_293.0 },
+                trigger: BurnTrigger::At { t: ula(3_292.6) },
                 goal: BurnGoal::LowerPerigee { km: -140.0 },
                 throttle: 1.0,
             }),
@@ -2251,6 +2269,7 @@ pub fn peregrine() -> PayloadSpec {
 /// Vulcan's first flight (8 January 2024): two Centaur burns to send Peregrine toward the Moon,
 /// then a third that took the Centaur into solar orbit.
 fn vulcan_cert1() -> MissionSpec {
+    let ula = |t: f64| t - liftoff_on_clock("vulcan-cert-1");
     MissionSpec {
         id: "vulcan-cert-1".into(),
         name: "Vulcan Cert-1".into(),
@@ -2287,17 +2306,18 @@ fn vulcan_cert1() -> MissionSpec {
         // distance.
         burns: vec![BurnPlan {
             name: "MES-2".into(),
-            trigger: BurnTrigger::At { t: 2_615.7 },
+            trigger: BurnTrigger::At { t: ula(2_615.7) },
             goal: BurnGoal::RaiseEnergy { c3: -2.01 },
             throttle: 1.0,
         }],
-        deploy_time: Some(3_026.0),
+        // Peregrine away at T+50:26.
+        deploy_time: Some(ula(3_026.0)),
         deploy_duration: 0.0,
         // MES-3 at T+1:18:23.9 into solar orbit; the escape energy is what makes it last ULA's
         // 19.9 s.
         disposal: Some(BurnPlan {
             name: "Disposal burn".into(),
-            trigger: BurnTrigger::At { t: 4_703.9 },
+            trigger: BurnTrigger::At { t: ula(4_703.9) },
             goal: BurnGoal::RaiseEnergy { c3: 4.3 },
             throttle: 1.0,
         }),
@@ -2311,6 +2331,7 @@ fn vulcan_cert1() -> MissionSpec {
 /// its apogee, 40 satellites released over 26 minutes, then disposal. On the day (15 November
 /// 2026) the booster underperformed, starved of fuel, and the Centaur couldn't make orbit.
 fn amazon_leo_lv01() -> MissionSpec {
+    let ula = |t: f64| t - liftoff_on_clock("amazon-leo-lv-01");
     MissionSpec {
         id: "amazon-leo-lv-01".into(),
         name: "Amazon Leo LV-01".into(),
@@ -2334,7 +2355,7 @@ fn amazon_leo_lv01() -> MissionSpec {
             inclination_deg: 51.9,
             insertion_km: None,
             insertion_before_perigee: false,
-            apogee_at: Some(3_949.5),
+            apogee_at: Some(ula(3_949.5)),
             raan_deg: None,
             launch_azimuth_deg: None,
             first_stage_drop: None,
@@ -2352,11 +2373,11 @@ fn amazon_leo_lv01() -> MissionSpec {
         }],
         // ULA: deployment from T+1:09:41.5 to T+1:35:21.5; MES-3 at T+1:55:04.3 for 8.5 s, which
         // takes the perigee about 160 km under the surface for a steep entry.
-        deploy_time: Some(4_181.5),
+        deploy_time: Some(ula(4_181.5)),
         deploy_duration: 5_721.5 - 4_181.5,
         disposal: Some(BurnPlan {
             name: "Disposal burn".into(),
-            trigger: BurnTrigger::At { t: 6_904.3 },
+            trigger: BurnTrigger::At { t: ula(6_904.3) },
             goal: BurnGoal::LowerPerigee { km: -160.0 },
             throttle: 1.0,
         }),
@@ -2672,17 +2693,19 @@ fn published(id: &str) -> Option<PublishedTimeline> {
                 ("burnEnd", 3_188.0),
             ],
         ),
-        "amazon-leo-la-07" => (
+        // ULA gave the same plan for all four.
+        "amazon-leo-la-05" | "amazon-leo-la-06" | "amazon-leo-la-07" | "amazon-leo-la-08" => (
             "ULA",
             &[
-                ("maxq", 53.0),
-                ("sideBoosterSep", 107.0),
-                ("fairingSep", 185.0),
-                ("meco", 262.0),
-                ("stageSep", 268.0),
-                ("ses1", 278.0),
+                ("mach1", 34.9),
+                ("maxq", 52.8),
+                ("sideBoosterSep", 106.6),
+                ("fairingSep", 185.2),
+                ("meco", 261.9),
+                ("stageSep", 267.9),
+                ("ses1", 277.9),
                 ("seco1", 1_101.0),
-                ("burnEnd", 3_302.0),
+                ("burnEnd", 3_302.3),
             ],
         ),
         "amazon-leo-kf-02" => (
@@ -2893,7 +2916,19 @@ fn published(id: &str) -> Option<PublishedTimeline> {
         ),
         _ => return None,
     };
-    Some(PublishedTimeline::new(source, events))
+    Some(PublishedTimeline::new(source, liftoff_on_clock(id), events))
+}
+
+/// Where liftoff falls on the provider's clock, s. ULA's starts when the solids light and its
+/// timelines give liftoff (thrust past weight) about a second later, flight by flight; the others
+/// count from liftoff.
+fn liftoff_on_clock(id: &str) -> f64 {
+    match id {
+        "vulcan-cert-1" => 1.1,
+        "amazon-leo-lv-01" => 0.9,
+        id if id.starts_with("amazon-leo-la-") => 1.0,
+        _ => 0.0,
+    }
 }
 
 pub fn mission(id: &str) -> Option<MissionSpec> {

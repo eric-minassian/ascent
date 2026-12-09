@@ -234,6 +234,9 @@ pub struct MissionSpec {
 pub struct PublishedTimeline {
     /// Whose timeline it is: "SpaceX", "ULA".
     pub source: String,
+    /// The provider's clock at liftoff, s: 0 where it counts from liftoff, as most do.
+    #[serde(default)]
+    pub liftoff: f64,
     pub events: Vec<PublishedEvent>,
 }
 
@@ -245,14 +248,14 @@ pub struct PublishedEvent {
     /// Which of the events of that kind, in time order from 0.
     #[serde(default)]
     pub nth: usize,
-    /// s after liftoff.
+    /// On the provider's clock, s.
     pub t: f64,
 }
 
 impl PublishedTimeline {
     /// A timeline from (kind, time) pairs in any order; a kind given more than once counts its
     /// occurrences in the order they're given.
-    pub fn new(source: &str, events: &[(&str, f64)]) -> Self {
+    pub fn new(source: &str, liftoff: f64, events: &[(&str, f64)]) -> Self {
         let events = events
             .iter()
             .enumerate()
@@ -264,6 +267,7 @@ impl PublishedTimeline {
             .collect();
         Self {
             source: source.into(),
+            liftoff,
             events,
         }
     }

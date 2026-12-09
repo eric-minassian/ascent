@@ -29,6 +29,8 @@ export interface SideBoosterSpec {
   length: number;
   thrustCurve: [number, number][];
   cantDeg?: number;
+  /** How long they burn on the pad before the vehicle rises, s. */
+  litBeforeLiftoff?: number;
 }
 
 export interface DragCurve {
@@ -184,6 +186,8 @@ export interface MissionSpec {
 
 export interface PublishedTimeline {
   source: string;
+  /** The provider's clock at liftoff, s. */
+  liftoff?: number;
   /** By the simulator's event kind; `nth` counts events of that kind in time order. */
   events: { kind: string; nth: number; t: number }[];
 }
@@ -192,8 +196,11 @@ export interface Compared {
   kind: string;
   nth: number;
   label: string;
+  /** On the provider's clock. */
   published: number;
   simulated: number | null;
+  /** Simulated minus published, both counted from liftoff. */
+  difference: number | null;
 }
 
 export interface Comparison {

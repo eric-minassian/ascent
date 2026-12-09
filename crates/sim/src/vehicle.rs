@@ -102,11 +102,26 @@ pub struct SideBoosterSpec {
     /// Nozzles canted outward from the core's axis, deg (the thrust lost is the cosine).
     #[serde(default)]
     pub cant_deg: f64,
+    /// How long they burn on the pad before the vehicle rises, s.
+    #[serde(default)]
+    pub lit_before_liftoff: f64,
 }
 
 impl SideBoosterSpec {
     pub fn burn_curve(&self) -> BurnCurve {
         BurnCurve::new(&self.thrust_curve)
+    }
+
+    /// Propellant each has burnt by liftoff, kg.
+    pub fn burnt_by_liftoff(&self) -> f64 {
+        let curve = self.burn_curve();
+        let rate = |burnt: f64| self.engine.mass_flow() * curve.level(burnt / self.propellant);
+        let dt = 0.01;
+        let mut burnt = 0.0;
+        for _ in 0..(self.lit_before_liftoff / dt).round() as usize {
+            burnt += rate(burnt + 0.5 * dt * rate(burnt)) * dt;
+        }
+        burnt
     }
 }
 
@@ -248,10 +263,9 @@ pub struct VehicleSpec {
 impl VehicleSpec {
     pub fn liftoff_mass(&self, payload: f64) -> f64 {
         self.stages.iter().map(StageSpec::wet_mass).sum::<f64>()
-            + self
-                .side_boosters
-                .as_ref()
-                .map_or(0.0, |b| (b.dry_mass + b.propellant) * b.count as f64)
+            + self.side_boosters.as_ref().map_or(0.0, |b| {
+                (b.dry_mass + b.propellant - b.burnt_by_liftoff()) * b.count as f64
+            })
             + self.fairing_mass()
             + payload
     }
@@ -464,5 +478,32 @@ mod tests {
         assert!((t - 0.99917).abs() < 2e-4, "burnt out at {t}");
         assert_eq!(BurnCurve::default().level(0.5), 1.0);
         assert_eq!(curve.level(1.5), 0.0);
+    }
+
+    #[test]
+    fn solids_lit_on_the_pad_rise_lighter() {
+        let mut b = SideBoosterSpec {
+            name: "test".into(),
+            count: 2,
+            dry_mass: 5_000.0,
+            propellant: 40_000.0,
+            engine: EngineSpec {
+                name: "test".into(),
+                thrust_vac: 1_000_000.0,
+                isp_vac: 250.0,
+                thrust_sl: None,
+                throttle_min: 1.0,
+                throttle_max: 1.0,
+            },
+            diameter: 1.6,
+            length: 20.0,
+            thrust_curve: vec![[0.0, 0.5], [1.0, 0.5]],
+            cant_deg: 0.0,
+            lit_before_liftoff: 0.0,
+        };
+        assert_eq!(b.burnt_by_liftoff(), 0.0);
+        b.lit_before_liftoff = 1.2;
+        let flow = 0.5 * b.engine.mass_flow();
+        assert!((b.burnt_by_liftoff() - 1.2 * flow).abs() < 1e-6);
     }
 }
