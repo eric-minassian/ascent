@@ -59,8 +59,9 @@ struct Output {
     summary: Summary,
 }
 
-/// How far a burn still has to go (it ends when this reaches zero).
-type Metric = Box<dyn Fn(&State) -> f64>;
+/// How far a burn is from its goal: negative until it's met, given the step's steering.
+type Metric = Box<dyn Fn(&State, &Steering) -> f64>;
+type Steer = Box<dyn Fn(&State) -> Steering>;
 
 /// A body flown through a phase of its own: the output body it records into, its configuration,
 /// and its time and state, which the phase advances.
@@ -143,6 +144,11 @@ fn c3(g: &GravityModel, r: DVec3, v: DVec3) -> f64 {
     (v.length_squared() - 2.0 * g.potential(r)) / 1e6
 }
 
+/// "1 engine", "3 engines".
+fn engines(n: u32) -> String {
+    format!("{n} engine{}", if n == 1 { "" } else { "s" })
+}
+
 fn schedule(points: &[[f64; 2]], t: f64) -> f64 {
     points.iter().rfind(|p| t >= p[0]).map_or(1.0, |p| p[1])
 }
@@ -205,7 +211,8 @@ enum Stage {
     /// In the entry burn, holding this tilt off retrograde for the rest of it.
     Entry(DVec3),
     Glide,
-    Landing,
+    /// In the landing burn on this many engines.
+    Landing(u32),
 }
 
 impl<'m> Plan<'m> {
@@ -1161,28 +1168,50 @@ impl<'m> Plan<'m> {
         let Leg { id, cfg, t, s } = leg;
         let (id, cfg): (usize, &BodyConfig) = (*id, cfg);
         let engine = cfg.engine.as_ref().expect("upper stage has an engine");
-        let (steering, metric): (Steering, Metric) = match plan.goal {
-            BurnGoal::RaisePerigee { km } => (
+        let fixed = |steering: Steering, metric: Box<dyn Fn(&State) -> f64>| -> (Steer, Metric) {
+            (
+                Box::new(move |_: &State| steering),
+                Box::new(move |s: &State, _: &Steering| metric(s)),
+            )
+        };
+        let (steer, metric): (Steer, Metric) = match plan.goal {
+            BurnGoal::RaisePerigee { km } => fixed(
                 Steering::InertialPrograde,
-                Box::new(move |s: &State| Elements::from_state(s.r, s.v).perigee_km - km),
+                Box::new(move |s| Elements::from_state(s.r, s.v).perigee_km - km),
             ),
-            BurnGoal::RaiseApogee { km } => (
+            BurnGoal::RaiseApogee { km } => fixed(
                 Steering::InertialPrograde,
-                Box::new(move |s: &State| Elements::from_state(s.r, s.v).apogee_km - km),
+                Box::new(move |s| Elements::from_state(s.r, s.v).apogee_km - km),
             ),
-            BurnGoal::LowerPerigee { km } => (
+            BurnGoal::LowerPerigee { km } => fixed(
                 Steering::InertialRetrograde,
-                Box::new(move |s: &State| km - Elements::from_state(s.r, s.v).perigee_km),
+                Box::new(move |s| km - Elements::from_state(s.r, s.v).perigee_km),
             ),
             BurnGoal::RaiseEnergy { c3: target } => {
                 let g = self.env.gravity;
+                fixed(Steering::InertialPrograde, Box::new(move |s| c3(&g, s.r, s.v) - target))
+            }
+            BurnGoal::Orbit {
+                perigee_km,
+                apogee_km,
+                inclination_deg,
+            } => {
+                // Velocity-to-be-gained steering: thrust along what's still missing from the
+                // velocity the target orbit has here, and cut off once a step has gained all of
+                // it along the way it pointed.
+                let (rp, ra) = (R_EQ + perigee_km * 1000.0, R_EQ + apogee_km * 1000.0);
+                let inc = inclination_deg.to_radians();
+                let to_gain = move |s: &State| orbit::required_velocity(s.r, s.v, rp, ra, inc, MU_EARTH) - s.v;
                 (
-                    Steering::InertialPrograde,
-                    Box::new(move |s: &State| c3(&g, s.r, s.v) - target),
+                    Box::new(move |s: &State| Steering::Inertial(to_gain(s).normalize_or(s.v.normalize()))),
+                    Box::new(move |s: &State, steering: &Steering| match steering {
+                        Steering::Inertial(dir) => -to_gain(s).dot(*dir),
+                        _ => 0.0,
+                    }),
                 )
             }
         };
-        if metric(s) >= 0.0 {
+        if metric(s, &steer(s)) >= 0.0 {
             return;
         }
         if s.prop <= 0.0 {
@@ -1190,16 +1219,21 @@ impl<'m> Plan<'m> {
             return;
         }
         let engines = self.m.vehicle.stages[1].engine_count;
-        let cmd = Command::burn(
-            engines,
-            plan.throttle.clamp(engine.throttle_min, engine.throttle_max),
-            steering,
-        );
+        let throttle = plan.throttle.clamp(engine.throttle_min, engine.throttle_max);
         out.tracks[id].interval = SAMPLE_FINE;
         let start = *t;
         let prop0 = s.prop;
-        record(&self.env, &mut out.tracks[id], cfg, &cmd, *t, s);
+        record(
+            &self.env,
+            &mut out.tracks[id],
+            cfg,
+            &Command::burn(engines, throttle, steer(s)),
+            *t,
+            s,
+        );
         loop {
+            let steering = steer(s);
+            let cmd = Command::burn(engines, throttle, steering);
             record_if_due(&self.env, Some(&mut out.tracks[id]), cfg, &cmd, *t, s);
             let (h, depleted) = dynamics::step_to_depletion(cfg, &cmd, s, 0.1, 0.0);
             if h <= 1e-9 {
@@ -1209,12 +1243,12 @@ impl<'m> Plan<'m> {
                 break;
             }
             let next = rk4(&self.env, cfg, &cmd, *t, s, h);
-            let (m0, m1) = (metric(s), metric(&next));
+            let (m0, m1) = (metric(s, &steering), metric(&next, &steering));
             if m1 >= 0.0 {
                 let mut step = h * (-m0 / (m1 - m0)).clamp(0.0, 1.0);
                 let mut st = rk4(&self.env, cfg, &cmd, *t, s, step);
                 // One more secant refinement: element changes are close to linear here.
-                let ms = metric(&st);
+                let ms = metric(&st, &steering);
                 if ms.abs() > 1e-3 && ms < 0.0 && m1 > ms {
                     step += (h - step) * (-ms / (m1 - ms)).clamp(0.0, 1.0);
                     st = rk4(&self.env, cfg, &cmd, *t, s, step);
@@ -1241,7 +1275,7 @@ impl<'m> Plan<'m> {
             plan.name.clone(),
             format!("{:.1} s, {:.0} m/s", *t - start, dv),
         );
-        record(&self.env, &mut out.tracks[id], cfg, &Command::coast(steering), *t, s);
+        record(&self.env, &mut out.tracks[id], cfg, &Command::coast(steer(s)), *t, s);
         out.event(
             *t,
             id,
@@ -1254,6 +1288,9 @@ impl<'m> Plan<'m> {
                         el.perigee_km,
                         c3(&self.env.gravity, s.r, s.v)
                     )
+                }
+                BurnGoal::Orbit { .. } => {
+                    format!("{:.0} × {:.0} km, {:.2}°", el.perigee_km, el.apogee_km, el.inclination)
                 }
                 _ => format!("{:.0} × {:.0} km", el.perigee_km, el.apogee_km),
             },
@@ -1499,16 +1536,21 @@ impl<'m> Plan<'m> {
         );
     }
 
-    /// Height at which a landing burn lit now, at the planned throttle and pointing retrograde,
-    /// would bring the descent to a stop (below `ground`, by the height it would still need, when
+    /// Height at which a landing burn lit now, on its planned engines and throttles and pointing
+    /// retrograde, would bring the descent to a stop (below `ground`, by the height it would still need, when
     /// it can't stop in time).
     fn predict_stop_altitude(&self, cfg: &BodyConfig, rec: &BoosterRecovery, t0: f64, s0: State, ground: f64) -> f64 {
-        let cmd = Command::burn(rec.landing_engines, rec.landing_throttle, Steering::Retrograde);
+        let (mut lit, mut throttle) = rec.landing_start();
         let mut t = t0;
         let mut s = s0;
         for _ in 0..20_000 {
             let (_, _, alt, _, _, up) = local_frame(s.r);
-            let v_down = -relative_velocity(s.r, s.v).dot(up);
+            let v_rel = relative_velocity(s.r, s.v);
+            if rec.hands_over(lit, v_rel.length()) {
+                (lit, throttle) = (rec.landing_engines, rec.landing_throttle);
+            }
+            let cmd = Command::burn(lit, throttle, Steering::Retrograde);
+            let v_down = -v_rel.dot(up);
             if v_down <= 0.0 {
                 return alt;
             }
@@ -1524,16 +1566,17 @@ impl<'m> Plan<'m> {
         ground
     }
 
-    /// The landing-burn command: a constant-deceleration (hoverslam) profile down to the ground,
-    /// with zero-effort-miss/velocity steering onto the target (or just killing drift without one).
+    /// The landing-burn command on `lit` engines: a constant-deceleration (hoverslam) profile down
+    /// to the ground, with zero-effort-miss/velocity steering onto the target (or just killing
+    /// drift without one). Extra engines lit at ignition hold their throttle until the handover.
     fn landing_command(
         &self,
         rec: &BoosterRecovery,
         cfg: &BodyConfig,
         target: Option<&Target>,
-        t: f64,
-        s: &State,
+        (t, s): (f64, &State),
         ground: f64,
+        lit: u32,
     ) -> Command {
         let engine = cfg.engine.as_ref().expect("booster has engines");
         let (_, _, alt, _, _, up) = local_frame(s.r);
@@ -1566,10 +1609,16 @@ impl<'m> Plan<'m> {
         }
         let a = a_h + up * a_vert;
         let atm = crate::atmosphere::ussa76(alt.max(0.0));
-        let n = rec.landing_engines as f64;
-        let throttle = ((a.length() * cfg.mass(s) / n + atm.pressure * engine.exit_area()) / engine.thrust_vac)
-            .clamp(engine.throttle_min, engine.throttle_max);
-        Command::burn(rec.landing_engines, throttle, Steering::Inertial(a.normalize()))
+        let throttle = if lit > rec.landing_engines {
+            rec.landing_start().1
+        } else {
+            (a.length() * cfg.mass(s) / lit as f64 + atm.pressure * engine.exit_area()) / engine.thrust_vac
+        };
+        Command::burn(
+            lit,
+            throttle.clamp(engine.throttle_min, engine.throttle_max),
+            Steering::Inertial(a.normalize()),
+        )
     }
 
     /// Where the booster lands if it flies the rest of its recovery unsteered from `stage` on:
@@ -1613,21 +1662,27 @@ impl<'m> Plan<'m> {
                 }
                 Stage::Glide => {
                     if v_down > 0.0 && alt - ground <= ignite_agl {
-                        stage = Stage::Landing;
+                        stage = Stage::Landing(rec.landing_start().0);
                     }
                     Command::coast(Steering::Retrograde)
                 }
-                Stage::Landing => {
+                Stage::Landing(lit) => {
                     if v_down < 0.3 {
                         return (t, s.r);
                     }
-                    self.landing_command(rec, cfg, None, t, &s, ground)
+                    let lit = if rec.hands_over(lit, v_rel.length()) {
+                        rec.landing_engines
+                    } else {
+                        lit
+                    };
+                    stage = Stage::Landing(lit);
+                    self.landing_command(rec, cfg, None, (t, &s), ground, lit)
                 }
             };
             let h = match stage {
                 Stage::BeforeEntry if alt > 40_000.0 => 1.0,
                 Stage::BeforeEntry | Stage::Glide => 0.25,
-                Stage::Entry(_) | Stage::Landing => 0.1,
+                Stage::Entry(_) | Stage::Landing(_) => 0.1,
             };
             let (step, _) = dynamics::step_to_depletion(cfg, &cmd, &s, h, 0.0);
             let step = if step <= 1e-9 { h } else { step };
@@ -1721,6 +1776,7 @@ impl<'m> Plan<'m> {
         let mut engines_cut = false;
         let mut next_stop_check = f64::NEG_INFINITY;
         let mut landing_armed = false;
+        let mut landing_lit = rec.landing_start().0;
         let mut ignition_agl = None;
         let mut entry_tilt = DVec3::ZERO;
 
@@ -1880,16 +1936,12 @@ impl<'m> Plan<'m> {
                     if ignite {
                         phase = Phase::Landing;
                         ignition_agl = Some(alt - ground);
+                        landing_lit = rec.landing_start().0;
                         events.push((
                             t,
                             "landingBurn",
                             "Landing burn".into(),
-                            format!(
-                                "{} engine{} at {:.1} km",
-                                rec.landing_engines,
-                                if rec.landing_engines == 1 { "" } else { "s" },
-                                (alt - ground) / 1000.0
-                            ),
+                            format!("{} at {:.1} km", engines(landing_lit), (alt - ground) / 1000.0),
                         ));
                     } else if target.is_some() && ld > 0.0 {
                         // Grid fins: trim for lift toward the target, up to the vehicle's L/D.
@@ -1915,10 +1967,19 @@ impl<'m> Plan<'m> {
                         // Stopped just above the deck: the engine shuts down and the legs take it.
                         engines_cut = true;
                     }
+                    if rec.hands_over(landing_lit, v_rel.length()) {
+                        landing_lit = rec.landing_engines;
+                        events.push((
+                            t,
+                            "landingHandover",
+                            format!("Landing burn on {}", engines(landing_lit)),
+                            format!("at {:.1} km", h_agl / 1000.0),
+                        ));
+                    }
                     cmd = if engines_cut || prop_out {
                         Command::coast(Steering::Inertial(up))
                     } else {
-                        self.landing_command(rec, &cfg, target.as_ref(), t, &s, ground)
+                        self.landing_command(rec, &cfg, target.as_ref(), (t, &s), ground, landing_lit)
                     };
                     h = if h_agl < 50.0 { 0.01 } else { 0.02 };
                 }
@@ -2427,6 +2488,41 @@ mod tests {
             .and_then(|p| p.parse().ok())
             .expect("perigee");
         assert!((perigee - 263.0).abs() < 5.0, "GS2 perigee {perigee} km");
+    }
+
+    /// Blue Origin's NG-3 timeline, flown as planned: the second burn turns the plane from 36.1° to
+    /// BlueBird 7's 49.4°. The booster's landing burn lights late (see the catalog) but each of
+    /// its phases runs as flown, the last engine for its 20 s.
+    #[test]
+    fn new_glenn_follows_the_published_ng_3_timeline() {
+        let r = run("ng-3");
+        check(
+            "ng-3",
+            &r,
+            &[
+                ("meco", 0, 185.0, 1.0),
+                ("stageSep", 0, 189.0, 1.0),
+                ("ses1", 0, 196.0, 1.5),
+                ("fairingSep", 0, 222.0, 5.0),
+                ("entryBurn", 0, 426.0, 2.0),
+                ("landingBurn", 0, 525.0, 16.0),
+                ("landingHandover", 0, 543.0, 10.0),
+                ("landing", 0, 563.0, 10.0),
+                ("seco1", 0, 781.0, 2.0),
+                ("burn", 0, 4_181.0, 0.5),
+                ("burnEnd", 0, 4_249.0, 4.0),
+                ("deploy", 0, 4_544.0, 0.5),
+                ("burn", 1, 10_152.0, 0.5),
+                ("burnEnd", 1, 10_164.0, 1.0),
+            ],
+        );
+        let last_engine = times(&r, "landing")[0] - times(&r, "landingHandover")[0];
+        assert!((last_engine - 20.0).abs() < 1.5, "one engine for {last_engine:.1} s");
+        let landing = r.summary.landing.as_ref().expect("recovers the booster");
+        assert!(landing.success, "booster missed Jacklyn by {:.0} m", landing.miss_m);
+        let el = r.summary.deploy.as_ref().expect("deploys BlueBird 7");
+        assert!((el.inclination - 49.4).abs() < 0.05, "inclination {}", el.inclination);
+        assert!(el.perigee_km > 400.0, "perigee {}", el.perigee_km);
     }
 
     /// The user's guide's ISS figures (407 km circular at 51.6°, one Centaur burn): 16.3 t on a

@@ -59,6 +59,36 @@ pub struct BoosterRecovery {
     pub landing_engines: u32,
     /// Throttle the landing burn is planned at; the margin above it absorbs dispersions.
     pub landing_throttle: f64,
+    /// A landing burn that lights more engines than it lands on.
+    #[serde(default)]
+    pub landing_ignition: Option<LandingIgnition>,
+}
+
+/// The first part of a landing burn on more engines: they brake at a fixed throttle down to
+/// `handover_speed`, then the extra ones shut down and `landing_engines` fly the rest under
+/// guidance. Lit at the last moment that plan still stops at the ground.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LandingIgnition {
+    pub engines: u32,
+    pub throttle: f64,
+    /// Speed relative to the ground (m/s).
+    pub handover_speed: f64,
+}
+
+impl BoosterRecovery {
+    /// Engines and throttle the landing burn starts on.
+    pub fn landing_start(&self) -> (u32, f64) {
+        match &self.landing_ignition {
+            Some(li) if li.engines > self.landing_engines => (li.engines, li.throttle),
+            _ => (self.landing_engines, self.landing_throttle),
+        }
+    }
+
+    /// Whether a landing burn on `lit` engines, slowed to `speed`, drops to `landing_engines`.
+    pub fn hands_over(&self, lit: u32, speed: f64) -> bool {
+        matches!(&self.landing_ignition, Some(li) if lit > self.landing_engines && speed <= li.handover_speed)
+    }
 }
 
 fn three() -> u32 {
@@ -97,6 +127,13 @@ pub enum BurnGoal {
     /// while bound and positive on an escape) reaches this, km²/s²: how departure orbits are
     /// specified.
     RaiseEnergy { c3: f64 },
+    /// Steer onto an orbit with this perigee, apogee (km) and inclination (deg), plane change
+    /// included: the plane turns about the burn's position, so the burn belongs at a node.
+    Orbit {
+        perigee_km: f64,
+        apogee_km: f64,
+        inclination_deg: f64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

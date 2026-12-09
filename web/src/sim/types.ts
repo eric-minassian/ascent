@@ -114,6 +114,7 @@ export interface BoosterRecovery {
   entryBurn?: { engines: number; startKm: number; endSpeed: number } | null;
   landingEngines: number;
   landingThrottle: number;
+  landingIgnition?: { engines: number; throttle: number; handoverSpeed: number } | null;
 }
 
 export type BurnTrigger = { kind: 'at'; t: number } | { kind: 'apogee' } | { kind: 'perigee' };
@@ -122,7 +123,8 @@ export type BurnGoal =
   | { kind: 'raisePerigee'; km: number }
   | { kind: 'raiseApogee'; km: number }
   | { kind: 'lowerPerigee'; km: number }
-  | { kind: 'raiseEnergy'; c3: number };
+  | { kind: 'raiseEnergy'; c3: number }
+  | { kind: 'orbit'; perigeeKm: number; apogeeKm: number; inclinationDeg: number };
 
 export interface BurnPlan {
   name: string;
