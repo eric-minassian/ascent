@@ -43,7 +43,7 @@ export interface FlightProfile {
   mecoAltitudeKm: number;
   separationDelay: number;
   ignitionDelay: number;
-  fairingSeparationKm: number;
+  fairingHeatingLimit: number;
   separationDv: number;
 }
 

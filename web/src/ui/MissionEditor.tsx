@@ -103,7 +103,10 @@ export function MissionEditor() {
   const preset = catalog.missions.find((m) => m.id === draft.id);
 
   return (
+    // NumberInput commits only valid values itself; the browser's step check would refuse to
+    // submit a preset whose value isn't on the step grid (an inclination of 53.16°).
     <form
+      noValidate
       className="flex flex-col gap-5"
       onSubmit={(e) => {
         e.preventDefault();
@@ -254,7 +257,7 @@ export function MissionEditor() {
               value={draft.orbit.inclinationDeg}
               min={0}
               max={180}
-              step={0.1}
+              step={0.01}
               onChange={(inclinationDeg) => update({ orbit: { ...draft.orbit, inclinationDeg } })}
             />
             <Field>
