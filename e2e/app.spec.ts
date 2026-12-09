@@ -51,6 +51,24 @@ test('flies Atlas V with its strap-ons and expends the booster', async ({ page }
   expect(errors).toEqual([]);
 });
 
+test('flies Ariane 64 to a transfer orbit, circularizes at H0+1:11 and deorbits the stage', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto('/');
+  await expect(page.getByText('Success', { exact: true })).toBeVisible({ timeout: 60_000 });
+  await page.getByRole('tab', { name: 'Mission' }).click();
+  await page.getByLabel('Preset').selectOption('amazon-leo-le-01');
+  await page.getByRole('button', { name: 'Simulate' }).click();
+  await page.getByRole('tab', { name: 'Events' }).click();
+  const circularization = page.getByRole('button', { name: /Vinci 2nd burn\b(?! cutoff)/ });
+  await expect(circularization).toBeVisible({ timeout: 60_000 });
+  await circularization.click();
+  await expect(page.getByTestId('clock')).toHaveText(/T\+01:1[01]:\d\d/);
+  await expect(page.getByRole('button', { name: /Strap-on separation/ })).toContainText('4 × P120C');
+  await expect(page.getByRole('button', { name: /Ariane 64 re-entry/ })).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
 test('sends Peregrine toward the Moon on Vulcan', async ({ page }) => {
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(e.message));
@@ -77,9 +95,9 @@ test('lands New Glenn on Jacklyn and sends ESCAPADE out', async ({ page }) => {
   await page.getByLabel('Preset').selectOption('ng-2');
   await page.getByRole('button', { name: 'Simulate' }).click();
   await page.getByRole('tab', { name: 'Events' }).click();
+  // The default mission's deployment is listed until NG-2's results replace it.
   const deployment = page.getByRole('button', { name: /Payload deployment/ });
-  await expect(deployment).toBeVisible({ timeout: 60_000 });
-  await expect(deployment).toContainText('C3 -0.20');
+  await expect(deployment).toContainText('C3 -0.20', { timeout: 60_000 });
   await page.getByRole('button', { name: /Booster landing/ }).click();
   await expect(page.getByTestId('clock')).toHaveText(/T\+00:09:\d\d/);
   await page.getByRole('tab', { name: 'Summary' }).click();
@@ -96,9 +114,9 @@ test('turns NG-3 onto BlueBird 7’s plane and lands on one engine', async ({ pa
   await page.getByLabel('Preset').selectOption('ng-3');
   await page.getByRole('button', { name: 'Simulate' }).click();
   await page.getByRole('tab', { name: 'Events' }).click();
+  // Wait for NG-3's own SES-2: the default mission lists one too until it's replaced.
   const ses2 = page.getByRole('button', { name: /SES-2 cutoff/ });
-  await expect(ses2).toBeVisible({ timeout: 60_000 });
-  await expect(ses2).toContainText('49.40°');
+  await expect(ses2).toContainText('49.40°', { timeout: 60_000 });
   await expect(page.getByRole('button', { name: /Landing burn on 1 engine/ })).toBeVisible();
   await page.getByRole('button', { name: /Booster landing/ }).click();
   await expect(page.getByTestId('clock')).toHaveText(/T\+00:09:\d\d/);
