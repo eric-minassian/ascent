@@ -103,6 +103,24 @@ fn main() {
             );
         }
     }
+    // Where everything but the payloads comes down or the run ends, for comparing with the
+    // catalogued re-entries.
+    let (lat, lon) = (field("lat"), field("lon"));
+    for (b, body) in result.bodies.iter().enumerate() {
+        let track = &result.tracks[b];
+        if body.kind == BodyKind::Payload || track.len() < stride {
+            continue;
+        }
+        let x = &track[track.len() - stride..];
+        println!(
+            "{} ends T+{:.0} at {:.1} km, {:.1}°, {:.1}°",
+            body.name,
+            x[0],
+            x[alt] / 1000.0,
+            x[lat],
+            x[lon]
+        );
+    }
     println!(
         "\n{}",
         serde_json::to_string_pretty(&result.summary).expect("serializes")

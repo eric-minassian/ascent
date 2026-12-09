@@ -538,7 +538,7 @@ pub fn amazon_leo() -> PayloadSpec {
         operator: "Amazon".into(),
         mass: 495.0,
         count: 29,
-        // The dispenser stays on the Centaur.
+        // The dispenser stays on the upper stage. Falcon 9 flies its own, of unpublished mass.
         adapter_mass: 2_000.0,
         size: [1.8, 0.7, 0.4],
         drag_area: 4.0,
@@ -924,7 +924,75 @@ impl AtlasLeo {
     }
 }
 
-/// Missions flown in 2026. Times, orbits and recovery positions are from SpaceX's mission pages,
+/// An Amazon Leo flight on Falcon 9 (2025): SECO-1 at the perigee of a transfer orbit up to the
+/// deployment altitude, a 3 s SES-2 at its apogee some 45 minutes later to raise the perigee,
+/// the 24 satellites released over the next seven and a half minutes, then a deorbit burn.
+struct FalconLeo {
+    id: &'static str,
+    name: &'static str,
+    launch_time: &'static str,
+    /// The second stage's first orbit after SES-2 (perigee, apogee) km, from McDowell's catalog.
+    orbit: (f64, f64),
+    /// Deployment sequence start and end, s after liftoff.
+    deploy: (f64, f64),
+    /// Deorbit burn time, s after liftoff: what brings the stage down where McDowell's catalog
+    /// has it re-enter.
+    deorbit_time: f64,
+}
+
+impl FalconLeo {
+    fn mission(self) -> MissionSpec {
+        let (perigee_km, apogee_km) = self.orbit;
+        MissionSpec {
+            id: self.id.into(),
+            name: self.name.into(),
+            description: "24 satellites from Cape Canaveral to 51.9°, booster on A Shortfall of Gravitas".into(),
+            // A customer payload: the fairing goes at the user's guide's 1,135 W/m², not at the
+            // Starlink flights' 13 kW/m², which the timelines' T+3:25-3:30 bear out.
+            vehicle: falcon9(),
+            // With the Atlas dispenser's 2,000 kg SECO-1 comes within a second of the timelines;
+            // each extra tonne would bring it 3.4 s later.
+            payload: PayloadSpec {
+                count: 24,
+                ..amazon_leo()
+            },
+            site: slc40(),
+            launch_time: self.launch_time.into(),
+            orbit: TargetOrbit {
+                // The transfer orbit isn't published. A Starlink-like 140 km perigee takes a 2.1 s
+                // SES-2 at full thrust, against the timelines' 3 s from ignition to cutoff (a
+                // Starlink SES-2 published as 1 s takes 0.7 s here).
+                perigee_km: 140.0,
+                apogee_km,
+                inclination_deg: 51.88,
+                // SECO-1 200 m above the perigee, some 3° past it, brings the apogee and SES-2 to
+                // the timelines' T+52:43 and T+52:50 (at the perigee they come 40 s later).
+                insertion_km: Some(140.2),
+                northbound: true,
+            },
+            // The drone ship waited where the booster came down; its position isn't published.
+            recovery: Some(falcon9_recovery("A Shortfall of Gravitas", None)),
+            burns: vec![BurnPlan {
+                name: "SES-2".into(),
+                trigger: BurnTrigger::Apogee,
+                goal: BurnGoal::RaisePerigee { km: perigee_km },
+                throttle: 1.0,
+            }],
+            deploy_time: Some(self.deploy.0),
+            deploy_duration: self.deploy.1 - self.deploy.0,
+            disposal: Some(BurnPlan {
+                name: "Deorbit burn".into(),
+                trigger: BurnTrigger::At { t: self.deorbit_time },
+                goal: BurnGoal::LowerPerigee { km: -50.0 },
+                throttle: 1.0,
+            }),
+            duration: self.deorbit_time + 3_600.0,
+            weather: weather(self.id),
+        }
+    }
+}
+
+/// The presets. Times, orbits and recovery positions are from the launch providers' mission pages,
 /// Jonathan McDowell's catalog (first orbital elements of the stage and satellites) and the
 /// navigational warnings and AIS positions for the drone ships.
 pub fn missions() -> Vec<MissionSpec> {
@@ -1025,6 +1093,30 @@ pub fn missions() -> Vec<MissionSpec> {
         ]
         .into_iter()
         .map(AtlasLeo::mission),
+    )
+    .chain(
+        [
+            FalconLeo {
+                id: "amazon-leo-kf-02",
+                name: "Amazon Leo KF-02",
+                launch_time: "2025-08-11T12:35:00Z",
+                orbit: (456.0, 465.0),
+                deploy: (3_378.0, 3_838.0),
+                // Down at 52° S, 113° E about T+4:14.
+                deorbit_time: 13_250.0,
+            },
+            FalconLeo {
+                id: "amazon-leo-kf-03",
+                name: "Amazon Leo KF-03",
+                launch_time: "2025-10-14T01:58:00Z",
+                orbit: (460.0, 468.0),
+                deploy: (3_385.0, 3_846.0),
+                // Down at 49° S, 99° E about T+2:33.
+                deorbit_time: 7_250.0,
+            },
+        ]
+        .into_iter()
+        .map(FalconLeo::mission),
     )
     .chain([vulcan_cert1(), amazon_leo_lv01(), ng2(), ng3()])
     .collect()
@@ -1349,6 +1441,8 @@ fn weather(id: &str) -> Option<Sounding> {
         "amazon-leo-la-06" => include_str!("../data/weather/amazon-leo-la-06.json"),
         "amazon-leo-la-07" => include_str!("../data/weather/amazon-leo-la-07.json"),
         "amazon-leo-la-08" => include_str!("../data/weather/amazon-leo-la-08.json"),
+        "amazon-leo-kf-02" => include_str!("../data/weather/amazon-leo-kf-02.json"),
+        "amazon-leo-kf-03" => include_str!("../data/weather/amazon-leo-kf-03.json"),
         "vulcan-cert-1" => include_str!("../data/weather/vulcan-cert-1.json"),
         "amazon-leo-lv-01" => include_str!("../data/weather/amazon-leo-lv-01.json"),
         "ng-2" => include_str!("../data/weather/ng-2.json"),
