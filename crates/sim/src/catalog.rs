@@ -261,19 +261,20 @@ pub fn atlas_v_551() -> VehicleSpec {
         ascent_drag: falcon9().ascent_drag,
         booster_descent_drag: None,
         booster_lift_to_drag: 0.0,
-        // ULA doesn't publish the 551's pitch program or RD-180 throttle profile. These two are
-        // solved together so Amazon Leo 7, carrying ULA's payload figure, separates its fairing
-        // at T+3:05, cuts off the booster at T+4:22 and the Centaur at T+18:21. With them the
-        // model also matches the fact sheet's capacity: 18,510 kg to a 400 km circular orbit at
-        // 28.5° leaves the Centaur about its 2.33-sigma reserve. Holding the core at full thrust
-        // beside the solids instead overshoots both by about 1.5 t.
+        // ULA doesn't publish the 551's pitch program or RD-180 throttle profile. These are
+        // solved together so Amazon Leo 7, carrying ULA's payload figure, reaches max-Q at
+        // T+0:53, separates its fairing at T+3:05, cuts off the booster at T+4:22 and the
+        // Centaur at T+18:21. With them the model also matches the fact sheet's capacity:
+        // 18,510 kg to a 400 km circular orbit at 28.5° leaves the Centaur about its 2.33-sigma
+        // reserve. Holding the core at full thrust beside the solids instead overshoots both by
+        // about 1.5 t, and reaches max-Q 15 s early.
         flight_profile: FlightProfile {
             pitch_kick_time: 6.0,
             pitch_kick_duration: 8.0,
-            pitch_kick_deg: Some(5.5),
+            pitch_kick_deg: Some(5.0),
             // User's guide: closed-loop steering 6 s after the first solids are jettisoned.
             booster_guidance_after: Some(6.0),
-            throttle_schedule: vec![[8.0, 0.6], [80.0, 1.0]],
+            throttle_schedule: vec![[8.0, 0.5], [40.0, 0.75], [80.0, 1.0]],
             // Up to 4.6 g near burnout; 2.5 g while the fairing is still on.
             max_accel_g: 4.6,
             max_accel_g_with_fairing: Some(2.5),

@@ -2149,12 +2149,12 @@ mod tests {
         }
     }
 
-    /// ULA's timeline for Amazon Leo 7. Its max-Q (T+53) is left out: the model's comes at
-    /// T+44, the one event the calibrated throttle and pitch-over don't reproduce.
+    /// ULA's timeline for Amazon Leo 7.
     #[test]
     fn atlas_v_follows_the_published_amazon_leo_timeline() {
         let r = run("amazon-leo-la-07");
         let published = [
+            ("maxq", 53.0, 3.0),
             ("sideBoosterSep", 107.0, 2.0),
             ("fairingSep", 185.0, 4.0),
             ("meco", 262.0, 4.0),
