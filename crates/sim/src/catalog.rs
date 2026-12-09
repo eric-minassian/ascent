@@ -720,6 +720,8 @@ pub fn new_glenn(block: NewGlenn) -> VehicleSpec {
             recovered: false,
         },
         ascent_drag: falcon9().ascent_drag,
+        // Nothing is published for New Glenn's booster. NG-3's falls more slowly after its entry
+        // burn than flown; 25% less drag would fit it but light NG-2's landing burn 22 s early.
         booster_descent_drag: falcon9().booster_descent_drag,
         booster_lift_to_drag: 0.2,
         flight_profile: FlightProfile {
@@ -1188,7 +1190,8 @@ fn ng2() -> MissionSpec {
         // T+7:18, then a one-engine landing burn from T+8:27 to touchdown at T+9:09. Blue Origin
         // lists no boostback, but from the MECO that GS2's burn times require the booster coasts
         // about 80 km past Jacklyn, more than its entry-burn tilt and glide can take back, so here
-        // it boosts back for 10 s. That also leaves the entry burn 20 s of the flown 30.
+        // it boosts back for 10 s. That also leaves the entry burn 20 s of the flown 30. (Were the
+        // 375 nautical miles, 694 km, it would need none; Blue Origin says "several hundred".)
         recovery: Some(BoosterRecovery {
             target: LandingTarget::DroneShip {
                 name: "Jacklyn".into(),
