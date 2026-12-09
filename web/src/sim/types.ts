@@ -48,6 +48,7 @@ export interface FlightProfile {
   separationDelay: number;
   ignitionDelay: number;
   fairingHeatingLimit: number;
+  fairingAfterIgnition?: number;
   separationDv: number;
 }
 
@@ -120,7 +121,8 @@ export type BurnTrigger = { kind: 'at'; t: number } | { kind: 'apogee' } | { kin
 export type BurnGoal =
   | { kind: 'raisePerigee'; km: number }
   | { kind: 'raiseApogee'; km: number }
-  | { kind: 'lowerPerigee'; km: number };
+  | { kind: 'lowerPerigee'; km: number }
+  | { kind: 'raiseEnergy'; c3: number };
 
 export interface BurnPlan {
   name: string;

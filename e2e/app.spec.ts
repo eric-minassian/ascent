@@ -50,3 +50,20 @@ test('flies Atlas V with its strap-ons and expends the booster', async ({ page }
   await expect(page.getByRole('button', { name: /Booster landing/ })).toHaveCount(0);
   expect(errors).toEqual([]);
 });
+
+test('sends Peregrine toward the Moon on Vulcan', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto('/');
+  await expect(page.getByText('Success', { exact: true })).toBeVisible({ timeout: 60_000 });
+  await page.getByRole('tab', { name: 'Mission' }).click();
+  await page.getByLabel('Preset').selectOption('vulcan-cert-1');
+  await page.getByRole('button', { name: 'Simulate' }).click();
+  await page.getByRole('tab', { name: 'Events' }).click();
+  const injection = page.getByRole('button', { name: /MES-2 cutoff/ });
+  await expect(injection).toBeVisible({ timeout: 60_000 });
+  await expect(injection).toContainText('C3 -2.01');
+  await page.getByRole('button', { name: /Payload deployment/ }).click();
+  await expect(page.getByTestId('clock')).toHaveText(/T\+00:50:\d\d/);
+  expect(errors).toEqual([]);
+});

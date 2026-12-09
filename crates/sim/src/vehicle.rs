@@ -263,6 +263,11 @@ pub struct FlightProfile {
     pub ignition_delay: f64,
     /// The fairing is jettisoned once free-molecular heating (½ρv³) falls below this, W/m².
     pub fairing_heating_limit: f64,
+    /// The fairing stays on through the first-stage burn and goes no sooner than this long after
+    /// upper-stage ignition, s (Vulcan drops it 8 s into the Centaur's first burn). Without it the
+    /// fairing goes as soon as heating allows, during either stage's burn.
+    #[serde(default)]
+    pub fairing_after_ignition: Option<f64>,
     /// Separation impulse between stages, m/s (pushers).
     pub separation_dv: f64,
 }
@@ -282,6 +287,7 @@ impl Default for FlightProfile {
             separation_delay: 3.0,
             ignition_delay: 7.0,
             fairing_heating_limit: 1_135.0,
+            fairing_after_ignition: None,
             separation_dv: 1.0,
         }
     }

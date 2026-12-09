@@ -93,6 +93,10 @@ pub enum BurnGoal {
     RaiseApogee { km: f64 },
     /// Burn retrograde until the perigee falls to this height, km.
     LowerPerigee { km: f64 },
+    /// Burn prograde until the characteristic energy C3 (twice the orbital energy, so negative
+    /// while bound and positive on an escape) reaches this, km²/s²: how departure orbits are
+    /// specified.
+    RaiseEnergy { c3: f64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
