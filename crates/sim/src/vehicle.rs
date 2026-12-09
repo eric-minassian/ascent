@@ -2,6 +2,7 @@
 //! a preset or define a custom rocket without code changes.
 
 use crate::constants::{G0, P_SL};
+use crate::nozzle::{Exhaust, Nozzle};
 use serde::{Deserialize, Serialize};
 
 /// What an engine burns, which sets how its exhaust looks.
@@ -23,6 +24,7 @@ pub enum Propellant {
 pub struct EngineSpec {
     pub name: String,
     pub propellant: Propellant,
+    pub nozzle: Nozzle,
     /// Vacuum thrust of one engine, N.
     pub thrust_vac: f64,
     /// Vacuum specific impulse, s.
@@ -57,6 +59,22 @@ impl EngineSpec {
     /// Thrust of one engine at a throttle setting and ambient pressure, N.
     pub fn thrust(&self, throttle: f64, ambient: f64) -> f64 {
         (self.thrust_vac * throttle - ambient * self.exit_area()).max(0.0)
+    }
+
+    /// Throat area, m², from the rated vacuum thrust and an ideal nozzle's thrust coefficient.
+    pub fn throat_area(&self) -> f64 {
+        self.thrust_vac / (self.nozzle.vacuum_thrust_coefficient() * self.nozzle.chamber_pressure)
+    }
+
+    /// Exit diameter of each of the engine's nozzles, m.
+    pub fn exit_diameter(&self) -> f64 {
+        let throat = self.throat_area() / self.nozzle.chambers.max(1) as f64;
+        (4.0 * self.nozzle.expansion * throat / std::f64::consts::PI).sqrt()
+    }
+
+    /// What a renderer needs to draw this engine's exhaust.
+    pub fn exhaust(&self) -> Exhaust {
+        Exhaust::new(&self.nozzle, self.exit_diameter(), self.thrust_vac)
     }
 
     pub fn isp_sl(&self) -> f64 {
@@ -450,6 +468,7 @@ mod tests {
     fn thrust_falls_with_pressure() {
         let e = EngineSpec {
             propellant: Propellant::Kerolox,
+            nozzle: crate::catalog::merlin_1d().nozzle,
             name: "test".into(),
             thrust_vac: 914_000.0,
             isp_vac: 311.0,
@@ -506,6 +525,7 @@ mod tests {
             engine: EngineSpec {
                 name: "test".into(),
                 propellant: Propellant::Solid,
+                nozzle: crate::catalog::gem63(1).engine.nozzle,
                 thrust_vac: 1_000_000.0,
                 isp_vac: 250.0,
                 thrust_sl: None,

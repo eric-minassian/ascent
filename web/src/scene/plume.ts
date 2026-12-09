@@ -1,0 +1,646 @@
+// Rocket exhaust drawn as the gas it is. The simulator's nozzle model (crates/sim/src/nozzle.rs)
+// gives each engine's jet against the air it fires into: how far the boundary turns at the lip,
+// how wide the jet settles, how long its shock cells and supersonic core run. This raymarches that
+// jet as a participating medium: the exhaust's density and temperature through the expansion, the
+// shock diamonds, the mixing and afterburning with the air, and what in it emits, absorbs and
+// scatters light: soot, alumina, water vapour, flame radicals, and the ice that freezes out of it
+// as it expands into near vacuum and catches the sunlight.
+import * as THREE from 'three';
+import type { Exhaust, Propellant, SkyLayout } from '../sim/types.ts';
+import type { Air } from './sky/air.ts';
+import { type DepthUniforms, LAYER_GLOW } from './sky/pipeline.ts';
+
+/** What one propellant's exhaust is made of, as far as light is concerned. */
+interface Mixture {
+  /** Mean molar mass of the gas, kg/mol. */
+  molarMass: number;
+  /** Condensed share of the exhaust's mass at the exit. */
+  condensed: number;
+  /** Soot's absorption at 550 nm per kg of exhaust, m²/kg; it goes as 1/λ across the visible. */
+  soot: number;
+  /** Alumina droplets' extinction per kg of exhaust, m²/kg, and their single-scattering albedo. */
+  alumina: number;
+  albedo: number;
+  /** Extinction per kg of exhaust once its water has frozen out, m²/kg. */
+  ice: number;
+  /** CH and C₂ radicals' glow where the gas burns, cd/m² per metre per kg/m³ of exhaust. */
+  radicals: number;
+  /** Temperature of the afterburning sheath at sea level and at 20 km, K. */
+  afterburning: [number, number];
+}
+
+// Soot: E(m) ≈ 0.26 and 1.8 g/cm³ (Dalzell & Sarofim) make κ = 6πE(m)·Y/(ρλ) ≈ 4,950 Y m²/kg at
+// 550 nm; Y is 0.2% for kerosene engines and some thirty times less for methane. Alumina: 18%
+// aluminium burns to 34% of the exhaust as droplets of about 3 µm (Sauter mean), Q_ext ≈ 2, with an
+// albedo near 0.97 in the visible. Ice: a few per cent of the water freezes out, nucleating fast
+// in the expansion into grains under 0.1 µm that scatter as λ⁻², some 600 m²/kg of ice at 550 nm.
+// Afterburning temperatures are the sheath's in plume models fitted to flight data (Simmons,
+// "Rocket Exhaust Plume Phenomenology", 2000).
+const MIXTURES: Record<Propellant, Mixture> = {
+  kerolox: {
+    molarMass: 0.0225,
+    condensed: 0,
+    soot: 9.9,
+    alumina: 0,
+    albedo: 0,
+    ice: 9,
+    radicals: 1.5e6,
+    afterburning: [2_370, 2_000],
+  },
+  methalox: {
+    molarMass: 0.0205,
+    condensed: 0,
+    soot: 0.3,
+    alumina: 0,
+    albedo: 0,
+    ice: 13.5,
+    radicals: 1.5e6,
+    afterburning: [2_350, 1_810],
+  },
+  hydrolox: {
+    molarMass: 0.0128,
+    condensed: 0,
+    soot: 0,
+    alumina: 0,
+    albedo: 0,
+    ice: 27,
+    radicals: 0,
+    afterburning: [2_220, 1_760],
+  },
+  solid: {
+    molarMass: 0.028,
+    condensed: 0.34,
+    soot: 0,
+    alumina: 113,
+    albedo: 0.97,
+    ice: 3,
+    radicals: 0,
+    afterburning: [2_340, 1_950],
+  },
+};
+
+const GAS_CONSTANT = 8.314_462;
+const SEA_LEVEL = 101_325;
+/** ln of the pressure at 20 km over sea level's, where the afterburning temperatures are given. */
+const LN_P20 = Math.log(5_475 / SEA_LEVEL);
+/** Alumina leaves the nozzle about at its melting point, K, and cools radiatively over some 30 exit diameters. */
+const PARTICLE_EXIT = 2_350;
+const PARTICLE_COOLING = 60;
+/** Water vapour's weak visible bands, m²/kg of exhaust at 3,000 K, rising as T⁸. */
+const WATER_GLOW = 0.04;
+/** Axis density of a Gaussian jet against the top hat it grew from. */
+const GAUSSIAN_AXIS = 0.69;
+/** Shear-layer growth: the jet's edge thickens by this much per unit length downstream. */
+const SPREAD = 0.1;
+/** Sides of the bounding cone. */
+const SIDES = 24;
+/** Largest plume drawn, exit radii. */
+const LONGEST = 3_000;
+
+/** US Standard Atmosphere 1976 temperature by geopotential height, km and K (to the mesopause; the thermosphere's heat is moot). */
+const LAYERS: [number, number][] = [
+  [0, 288.15],
+  [11, 216.65],
+  [20, 216.65],
+  [32, 228.65],
+  [47, 270.65],
+  [51, 270.65],
+  [71, 214.65],
+  [84.852, 186.946],
+];
+/** The standard's Earth radius for geopotential height, km. */
+const GEOPOTENTIAL_RADIUS = 6_356.766;
+
+export function airTemperature(altitude: number): number {
+  const z = altitude / 1_000;
+  const h = (GEOPOTENTIAL_RADIUS * z) / (GEOPOTENTIAL_RADIUS + z);
+  let [h0, t0] = [0, 288.15];
+  for (const [h1, t1] of LAYERS) {
+    if (h < h1) return t0 + ((t1 - t0) * Math.max(h - h0, 0)) / (h1 - h0);
+    [h0, t0] = [h1, t1];
+  }
+  return t0;
+}
+
+const smoothstep = (a: number, b: number, x: number) => {
+  const t = Math.min(Math.max((x - a) / (b - a), 0), 1);
+  return t * t * (3 - 2 * t);
+};
+
+/** The jet's state for one frame, in exit radii where it's a length. */
+export interface Jet {
+  /** Settled radius and the tangent of the boundary's initial turn. */
+  radius: number;
+  tan: number;
+  cell: number;
+  core: number;
+  /** Exit and ambient pressures' mismatch (≥ 1), and where the first shocks cross the axis. */
+  mismatch: number;
+  first: number;
+  /** Mach number once at ambient pressure. */
+  mach: number;
+  /** How much of a medium the air is to mix with: 0 in vacuum, 1 below about 50 km. */
+  air: number;
+}
+
+/** The jet at this chamber and ambient pressure (Pa), read from the simulator's table. */
+export function expandedJet(e: Exhaust, chamber: number, ambient: number): Jet {
+  const g = e.gamma;
+  const ratio = chamber / Math.max(ambient, 1e-30);
+  const row = Math.min(Math.max(Math.log(ratio) / e.jetStep, 0), e.jet.length - 1);
+  const i = Math.min(Math.floor(row), e.jet.length - 2);
+  const f = row - i;
+  const a = e.jet[i] ?? [0, 1, 1, 1];
+  const b = e.jet[i + 1] ?? a;
+  const at = (k: number) => (a[k] ?? 0) + ((b[k] ?? 0) - (a[k] ?? 0)) * f;
+  const lip = at(0);
+  const radius = at(1);
+  // Strongly underexpanded, most of the mass stays well inside the limiting turn (Simons 1972:
+  // density ∝ cos^(2/(γ−1))(π/2 · θ/θ_lim), half the axis's at this angle).
+  const halfDensity = ((2 * lip) / Math.PI) * Math.acos(0.5 ** ((g - 1) / 2));
+  const turn = lip > 0 ? lip + (halfDensity - lip) * smoothstep(Math.log(1.5), Math.log(8), Math.log(radius)) : lip;
+  const exit = chamber * e.exitPressureRatio;
+  const mach = Math.sqrt((2 / (g - 1)) * Math.max(ratio ** ((g - 1) / g) - 1, 0));
+  const cell = Math.max(at(2), 0.05) * 2;
+  return {
+    radius,
+    tan: Math.tan(Math.min(Math.max(turn, -1.2), 1.2)),
+    cell,
+    core: at(3) * 2,
+    mismatch: ambient > 0 ? Math.max(exit / ambient, ambient / exit) : 1,
+    first: cell / 2,
+    mach,
+    air: smoothstep(Math.log(0.1), Math.log(100), Math.log(Math.max(ambient, 1e-30))),
+  };
+}
+
+const VERTEX = /* glsl */ `
+uniform float exitRadius;
+uniform float boxLength;
+uniform vec2 envelope;
+varying vec3 vView;
+
+void main() {
+  // The unit cylinder from y = 0 down to −1 becomes the cone r = a + b·x, x downstream to the end.
+  float t = -position.y;
+  float r = (envelope.x + envelope.y * boxLength * t) * exitRadius * ${(1 / Math.cos(Math.PI / SIDES)).toFixed(6)};
+  vec4 view = modelViewMatrix * vec4(position.x * r, -t * boxLength * exitRadius, position.z * r, 1.0);
+  vView = view.xyz;
+  gl_Position = projectionMatrix * view;
+}`;
+
+const FRAGMENT = /* glsl */ `
+precision highp float;
+uniform sampler2D sceneDepth;
+uniform float logDepthFar;
+uniform vec2 resolution;
+uniform sampler2D blackbodyTable;
+uniform vec3 blackbodyLayout;
+uniform mat3 viewToPlume;
+uniform vec3 cameraPlume;
+uniform float exitRadius;
+uniform float boxLength;
+uniform vec2 envelope;
+uniform vec4 jet;
+uniform vec2 shock;
+uniform vec4 gas;
+uniform vec4 mixing;
+uniform float exitDensity;
+uniform vec4 matter;
+uniform vec2 particles;
+uniform float radicals;
+uniform vec3 sunPlume;
+uniform vec3 sunlight;
+uniform vec3 skylight;
+uniform vec3 seen;
+varying vec3 vView;
+
+#define PI 3.141592653589793
+#define STEPS 64
+// Soot's 1/λ absorption at the red, green and blue primaries' dominant wavelengths, against 550 nm.
+const vec3 SOOT_SPECTRUM = vec3(0.90, 1.0, 1.18);
+// Ice grains about as small as the wavelength scatter as λ⁻².
+const vec3 ICE_SPECTRUM = vec3(0.81, 1.0, 1.40);
+// CH at 431 nm and C₂'s Swan head at 516 nm, 2:1 in power, clipped into sRGB, unit luminance.
+const vec3 RADICAL_COLOR = vec3(0.0, 1.0, 3.94);
+const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
+
+vec3 blackbody(float kelvin) {
+  if (kelvin < blackbodyLayout.x) return vec3(0.0);
+  float n = blackbodyLayout.z;
+  float x = clamp(log(kelvin / blackbodyLayout.x) / log(blackbodyLayout.y / blackbodyLayout.x), 0.0, 1.0) * (n - 1.0);
+  int i = int(min(floor(x), n - 2.0));
+  float t = x - float(i);
+  return mix(texelFetch(blackbodyTable, ivec2(i, 0), 0).rgb, texelFetch(blackbodyTable, ivec2(i + 1, 0), 0).rgb, t);
+}
+
+// Axis density of the profile exp(−ln2·sⁿ) that carries a top hat's mass through the exit disc.
+float profileNorm(float n) { return 1.03 - 0.337 * pow(2.0 / n, 1.7); }
+
+// Radius of the inviscid jet: from the lip it turns by the lip angle and settles at the ambient
+// pressure's radius (in vacuum, a straight cone).
+float inviscid(float x) {
+  float settle = jet.x - 1.0;
+  if (abs(settle) < 1e-3) return 1.0 + x * jet.y;
+  return jet.x - settle * exp(-x * abs(jet.y) / abs(settle));
+}
+
+// Half-density radius, with the turbulent jet's spread past its core.
+float halfRadius(float x, float rInviscid) {
+  return rInviscid + ${SPREAD.toFixed(3)} * mixing.x * max(x - 0.7 * jet.w, 0.0);
+}
+
+// Where the ray crosses the bounding cone r = a + b·x for 0 ≤ x ≤ L; empty when x > y.
+vec2 coneSpan(vec3 o, vec3 d) {
+  float L = boxLength;
+  float t0 = 0.0;
+  float t1 = 1e30;
+  if (abs(d.x) > 1e-9) {
+    float ta = -o.x / d.x;
+    float tb = (L - o.x) / d.x;
+    t0 = max(t0, min(ta, tb));
+    t1 = min(t1, max(ta, tb));
+  } else if (o.x < 0.0 || o.x > L) {
+    return vec2(1.0, 0.0);
+  }
+  float a = envelope.x;
+  float b = envelope.y;
+  float ro = a + b * o.x;
+  float A = dot(d.yz, d.yz) - b * b * d.x * d.x;
+  float B = 2.0 * (dot(o.yz, d.yz) - b * d.x * ro);
+  float C = dot(o.yz, o.yz) - ro * ro;
+  if (abs(A) < 1e-9) {
+    if (abs(B) < 1e-12) return C > 0.0 ? vec2(1.0, 0.0) : vec2(t0, t1);
+    float t = -C / B;
+    if (B > 0.0) t1 = min(t1, t); else t0 = max(t0, t);
+    return vec2(t0, t1);
+  }
+  float disc = B * B - 4.0 * A * C;
+  if (disc < 0.0) return A > 0.0 ? vec2(1.0, 0.0) : vec2(t0, t1);
+  float q = sqrt(disc);
+  float r1 = (-B - sign(A) * q) / (2.0 * A);
+  float r2 = (-B + sign(A) * q) / (2.0 * A);
+  if (A > 0.0) return vec2(max(t0, r1), min(t1, r2));
+  // Steeper than the cone: inside before r1 or after r2, and only one of those is the real
+  // nappe (the other lies upstream of the nozzle).
+  vec2 before = vec2(t0, min(t1, r1));
+  vec2 after = vec2(max(t0, r2), t1);
+  if (before.x < before.y && a + b * (o.x + d.x * 0.5 * (before.x + before.y)) > 0.0) return before;
+  return after;
+}
+
+float henyeyGreenstein(float cosTheta, float g) {
+  float k = 1.0 + g * g - 2.0 * g * cosTheta;
+  return (1.0 - g * g) / (4.0 * PI * k * sqrt(k));
+}
+
+void main() {
+  vec3 viewDir = normalize(vView);
+  vec3 d = normalize(viewToPlume * viewDir);
+  vec3 o = cameraPlume;
+  vec2 span = coneSpan(o, d);
+  // Behind whatever stands in front, from the scene's logarithmic depth.
+  float depth = texture2D(sceneDepth, gl_FragCoord.xy / resolution).r;
+  if (depth < 1.0) {
+    float sceneDistance = (exp2(depth * logDepthFar) - 1.0) / max(-viewDir.z, 1e-6);
+    span.y = min(span.y, sceneDistance / exitRadius);
+  }
+  if (span.x >= span.y) discard;
+
+  float gamma = gas.x;
+  float exitT = gas.y;
+  float chamberT = gas.z;
+  float ambientT = gas.w;
+  float air = mixing.x;
+  float afterburn = mixing.y;
+  float afterburnT = mixing.z;
+  float machDiskPressure = mixing.w;
+  float g1 = (gamma + 1.0) / (gamma - 1.0);
+  float cosSun = dot(d, sunPlume);
+  float phase = mix(henyeyGreenstein(cosSun, 0.75), henyeyGreenstein(cosSun, 0.6), particles.y);
+  float sootPhase = henyeyGreenstein(cosSun, 0.4);
+  vec3 sunPerp = vec3(0.0, sunPlume.yz);
+  float sunPerp2 = max(dot(sunPerp, sunPerp), 1e-4);
+
+  // Interleaved gradient noise staggers where each pixel samples, trading banding for grain.
+  float jitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+  vec3 transmittance = vec3(1.0);
+  vec3 light = vec3(0.0);
+  float t = span.x;
+  for (int i = 0; i < STEPS; i++) {
+    if (t >= span.y) break;
+    // Steps scale with the jet's width (everything in it does), and stride over the empty air
+    // outside it.
+    vec3 p = o + d * t;
+    float x = max(p.x, 0.0);
+    float rb = halfRadius(x, inviscid(x));
+    float len = clamp(max(0.3 * rb, 0.7 * (length(p.yz) - 2.2 * rb)), 0.02, boxLength * 0.125);
+    len = min(len, span.y - t);
+    p = o + d * (t + len * (i == 0 ? jitter : 0.5));
+    x = max(p.x, 0.0);
+    float r = length(p.yz);
+    float rInviscid = inviscid(x);
+    rb = halfRadius(x, rInviscid);
+    // The edge thickens with the shear layer (in vacuum, with the expansion itself): a top hat at
+    // the lip becomes a Gaussian downstream.
+    float edge = ${SPREAD.toFixed(3)} * air * x + 0.7 * max(rInviscid - 1.0, 0.0) + 1e-3;
+    float n = clamp(2.9 * rb / edge, 2.0, 8.0);
+    float s = r / rb;
+    float shape = exp(-0.693147 * pow(s, n));
+    // Past the core the jet slows as it takes in air, so the exhaust thins as 1/x, not 1/x².
+    float slowing = min(1.0, jet.w / max(x, 1e-3));
+    float axis = profileNorm(n) / (rb * rb) / slowing;
+    float c = axis * shape;
+    // The exhaust's share of the gas here, and the jet gas's own temperature through the
+    // expansion (isentropic, from its density).
+    float share = mix(1.0, shape * slowing, air);
+    float jetDensity = profileNorm(n) / (rInviscid * rInviscid);
+    float jetT = exitT * pow(jetDensity, gamma - 1.0);
+
+    // Shock diamonds: every cell length from the first crossing, each weaker than the last.
+    if (shock.x > 1.05 && x < jet.w) {
+      float u = (x - shock.y) / jet.z;
+      float k = floor(u + 0.15);
+      if (k >= 0.0) {
+        float dx = (u - k) * jet.z;
+        float along = dx < 0.0 ? exp(-pow(dx / (0.04 * jet.z), 2.0)) : exp(-dx / (0.25 * jet.z));
+        float across = exp(-pow(r / (0.45 * rInviscid), 2.0));
+        float w = along * across * (1.0 - x / jet.w);
+        float P = 1.0 + (shock.x - 1.0) * exp2(-k);
+        // Rankine–Hugoniot across the crossing shocks; once they're too strong to reflect
+        // regularly, a Mach disc: a normal shock that brings the gas nearly to rest, and back to
+        // nearly its chamber temperature.
+        float disc = smoothstep(1.8, 3.0, P);
+        float rise = P * (g1 + P) / (1.0 + g1 * P);
+        float Pn = mix(P, machDiskPressure, disc);
+        float squeeze = (1.0 + g1 * Pn) / (g1 + Pn);
+        float shocked = min(mix(jetT * rise, 0.95 * chamberT, disc), 0.97 * chamberT);
+        jetT = mix(jetT, max(shocked, jetT), w);
+        c *= mix(1.0, squeeze, w);
+      }
+    }
+
+    // Mixing conserves total enthalpy: the jet's kinetic energy turns back into heat as it slows.
+    float T = share * chamberT + (1.0 - share) * ambientT - (chamberT - jetT) * share * share;
+    // Afterburning where the fuel-rich exhaust meets the air, fading downstream as it's spent.
+    float burning = afterburn * 4.0 * share * (1.0 - share) / (1.0 + pow(x / (3.0 * jet.w), 2.0));
+    T = max(T, ambientT + (afterburnT - ambientT) * burning);
+    float particleT = max(ambientT + (${PARTICLE_EXIT.toFixed(1)} - ambientT) * exp(-x / ${PARTICLE_COOLING.toFixed(1)}), T);
+
+    float fade = 1.0 - smoothstep(0.7 * boxLength, boxLength, x);
+    float rho = exitDensity * c * fade;
+    vec3 soot = matter.x * rho * SOOT_SPECTRUM;
+    float alumina = matter.y * rho;
+    float frozen = 1.0 - smoothstep(190.0, 240.0, T);
+    vec3 ice = matter.w * rho * frozen * ICE_SPECTRUM;
+    float water = ${WATER_GLOW.toFixed(3)} * rho * pow(T / 3000.0, 8.0);
+    vec3 extinction = soot * 1.2 + vec3(alumina + water) + ice;
+    vec3 scattering = vec3(alumina * matter.z) + ice;
+
+    // A thick cloud of droplets glows brighter than single scattering shows, as light emitted deep
+    // inside scatters its way out: toward the diffusion limit 2√(1−ω)/(1+√(1−ω)).
+    float column = (alumina + ice.g) * rb * exitRadius;
+    float emissivity = mix(1.0 - matter.z, particles.x, 1.0 - exp(-column));
+    vec3 emission = (soot + vec3(water)) * blackbody(T) + alumina * emissivity * blackbody(particleT);
+    // The radicals glow where the gas is hot enough to be burning.
+    emission += radicals * rho * smoothstep(1700.0, 3200.0, T) * RADICAL_COLOR;
+
+    // Sunlight, shaded by the plume between here and the Sun, and skylight.
+    vec3 pp = vec3(0.0, p.yz);
+    float edgeRadius = 1.5 * rb;
+    float toward = dot(pp, sunPerp);
+    float toEdge = (-toward + sqrt(max(toward * toward - sunPerp2 * (dot(pp, pp) - edgeRadius * edgeRadius), 0.0))) / sunPerp2;
+    vec3 sunPath = exp(-extinction * 0.5 * min(toEdge, 4.0 * rb) * exitRadius);
+    vec3 scattered = scattering * (sunlight * phase * sunPath + skylight * exp(-0.5 * column));
+    scattered += soot * 0.2 * (sunlight * sootPhase * sunPath + skylight);
+    vec3 source = emission * seen + scattered;
+
+    float metres = len * exitRadius;
+    vec3 through = exp(-extinction * metres);
+    vec3 held = vec3(
+      extinction.r > 1e-7 ? (1.0 - through.r) / extinction.r : metres,
+      extinction.g > 1e-7 ? (1.0 - through.g) / extinction.g : metres,
+      extinction.b > 1e-7 ? (1.0 - through.b) / extinction.b : metres
+    );
+    light += transmittance * source * held;
+    transmittance *= through;
+    t += len;
+    if (dot(transmittance, LUMA) < 0.003) break;
+  }
+  float alpha = 1.0 - clamp(dot(transmittance, LUMA), 0.0, 1.0);
+  light = min(light, vec3(${(3e4).toFixed(1)}));
+  if (any(isnan(light))) light = vec3(0.0);
+  gl_FragColor = vec4(light, alpha);
+}`;
+
+/** The cone (r = a + b·x, exit radii) holding the plume out to 2.5 half-density radii. */
+function envelope(jet: Jet, length: number, out: THREE.Vector2): THREE.Vector2 {
+  const a = 2.5;
+  let b = 0.02;
+  const settle = jet.radius - 1;
+  for (let i = 1; i <= 48; i++) {
+    const x = length * (i / 48) ** 2;
+    const inviscid =
+      Math.abs(settle) < 1e-3
+        ? 1 + x * jet.tan
+        : jet.radius - settle * Math.exp((-x * Math.abs(jet.tan)) / Math.abs(settle));
+    const half = inviscid + SPREAD * jet.air * Math.max(x - 0.7 * jet.core, 0);
+    b = Math.max(b, (2.5 * half - a) / x);
+  }
+  return out.set(a, b);
+}
+
+/** What a plume reads of the air: its pressure, and the blackbody table it glows by. */
+export type PlumeAir = Pick<Air, 'pressureAt' | 'blackbodyTable'> & {
+  layout: Pick<SkyLayout, 'blackbodyRange' | 'blackbodySamples'>;
+};
+
+/** What drives one plume this frame. */
+export interface PlumeInput {
+  /** Nozzles firing into it (a cluster draws as one jet of their combined exit area). */
+  nozzles: number;
+  /** Chamber pressure as a share of rated. */
+  level: number;
+  altitude: number;
+  /** Exposure times the air's transmittance between the camera and the plume, per channel. */
+  seen: THREE.Vector3;
+  /** Sunlight and skylight at the plume, lux. */
+  sunlight: THREE.Vector3;
+  skylight: THREE.Vector3;
+  /** Earth-fixed unit vector to the Sun. */
+  sun: THREE.Vector3;
+}
+
+const geometry = new THREE.CylinderGeometry(1, 1, 1, SIDES, 1, false).translate(0, -0.5, 0);
+
+/** One engine's (or one cluster's) exhaust, hung from the nozzle exit at its parent's origin, flowing down −y. */
+export class Plume {
+  readonly mesh: THREE.Mesh;
+  private readonly material: THREE.ShaderMaterial;
+  private readonly exhaust: Exhaust;
+  private readonly mixture: Mixture;
+  private readonly uniforms;
+  private readonly scratch = {
+    rotation: new THREE.Matrix4(),
+    plume: new THREE.Matrix4(),
+    camera: new THREE.Vector3(),
+    quaternion: new THREE.Quaternion(),
+    position: new THREE.Vector3(),
+    scale: new THREE.Vector3(),
+  };
+
+  constructor(exhaust: Exhaust, propellant: Propellant, depth: DepthUniforms) {
+    this.exhaust = exhaust;
+    this.mixture = MIXTURES[propellant];
+    const m = this.mixture;
+    const omega = m.albedo;
+    const diffusion = omega > 0 ? (2 * Math.sqrt(1 - omega)) / (1 + Math.sqrt(1 - omega)) : 1;
+    this.uniforms = {
+      ...depth,
+      blackbodyTable: { value: null as THREE.Texture | null },
+      blackbodyLayout: { value: new THREE.Vector3() },
+      viewToPlume: { value: new THREE.Matrix3() },
+      cameraPlume: { value: new THREE.Vector3() },
+      exitRadius: { value: 1 },
+      boxLength: { value: 10 },
+      envelope: { value: new THREE.Vector2(1.5, 0.5) },
+      jet: { value: new THREE.Vector4() },
+      shock: { value: new THREE.Vector2() },
+      gas: { value: new THREE.Vector4() },
+      mixing: { value: new THREE.Vector4() },
+      exitDensity: { value: 0 },
+      matter: { value: new THREE.Vector4(m.soot, m.alumina, m.albedo, m.ice) },
+      particles: { value: new THREE.Vector2(diffusion, m.alumina > 0 ? 1 : 0) },
+      radicals: { value: m.radicals },
+      sunPlume: { value: new THREE.Vector3(0, 1, 0) },
+      sunlight: { value: new THREE.Vector3() },
+      skylight: { value: new THREE.Vector3() },
+      seen: { value: new THREE.Vector3() },
+    };
+    this.material = new THREE.ShaderMaterial({
+      vertexShader: VERTEX,
+      fragmentShader: FRAGMENT,
+      uniforms: this.uniforms,
+      transparent: true,
+      depthTest: false,
+      depthWrite: false,
+      side: THREE.BackSide,
+      blending: THREE.CustomBlending,
+      blendEquation: THREE.AddEquation,
+      blendSrc: THREE.OneFactor,
+      blendDst: THREE.OneMinusSrcAlphaFactor,
+    });
+    this.mesh = new THREE.Mesh(geometry, this.material);
+    this.mesh.layers.set(LAYER_GLOW);
+    this.mesh.frustumCulled = false;
+    this.mesh.visible = false;
+  }
+
+  /**
+   * Sets the plume for this frame; false (and hidden) when nothing fires. `camera` is the
+   * camera's world matrix after this frame's update.
+   */
+  update(input: PlumeInput, air: PlumeAir, camera: THREE.Camera): boolean {
+    const { nozzles, level } = input;
+    const e = this.exhaust;
+    const m = this.mixture;
+    const visible = nozzles > 0 && level > 0;
+    this.mesh.visible = visible;
+    if (!visible) return false;
+    const u = this.uniforms;
+    const g = e.gamma;
+    const exitRadius = (e.exitDiameter / 2) * Math.sqrt(nozzles);
+    const chamber = e.chamberPressure * level;
+    const ambient = air.pressureAt(input.altitude);
+    const jet = expandedJet(e, chamber, ambient);
+    const ambientT = airTemperature(input.altitude);
+    const exitT = e.exitTemperature;
+    const exitPressure = chamber * e.exitPressureRatio;
+    // The gas's density at the exit, with the droplets it carries.
+    const exitDensity = (exitPressure * m.molarMass) / (GAS_CONSTANT * exitT) / (1 - m.condensed);
+    const lnP = Math.log(Math.max(ambient, 1e-30) / SEA_LEVEL);
+    const afterburn = smoothstep(Math.log(0.003), Math.log(0.12), lnP);
+    const [abSea, ab20] = m.afterburning;
+    const afterburnT = abSea + (ab20 - abSea) * Math.min(Math.max(lnP / LN_P20, 0), 1.5);
+    const jetT = e.chamberTemperature * Math.min(ambient / chamber, 1) ** ((g - 1) / g);
+    const machDisk = 1 + ((2 * g) / (g + 1)) * (Math.max(jet.mach, 1) ** 2 - 1);
+
+    const length = this.extent(jet, exitRadius, exitDensity, jetT, afterburn, input.sunlight);
+    u.exitRadius.value = exitRadius;
+    u.boxLength.value = length;
+    envelope(jet, length, u.envelope.value);
+    u.jet.value.set(jet.radius, jet.tan, jet.cell, jet.core);
+    u.shock.value.set(ambient > 1 ? jet.mismatch : 1, jet.first);
+    u.gas.value.set(g, exitT, e.chamberTemperature, ambientT);
+    u.mixing.value.set(jet.air, afterburn, afterburnT, machDisk);
+    u.exitDensity.value = exitDensity;
+    u.blackbodyTable.value = air.blackbodyTable;
+    u.blackbodyLayout.value.set(
+      air.layout.blackbodyRange[0],
+      air.layout.blackbodyRange[1],
+      air.layout.blackbodySamples,
+    );
+    u.seen.value.copy(input.seen);
+    u.sunlight.value.copy(input.sunlight).multiply(input.seen);
+    u.skylight.value
+      .copy(input.skylight)
+      .multiply(input.seen)
+      .multiplyScalar(1 / Math.PI);
+
+    // The plume's frame: x downstream (the nozzle's −y), y and z across, in exit radii.
+    const s = this.scratch;
+    const parent = this.mesh.parent;
+    if (!parent) return (this.mesh.visible = false);
+    parent.updateWorldMatrix(true, false);
+    parent.matrixWorld.decompose(s.position, s.quaternion, s.scale);
+    s.plume.makeRotationFromQuaternion(s.quaternion);
+    // Rows: the plume's axes in world terms (x = −y_local, y = x_local, z = z_local).
+    const k = (i: number) => s.plume.elements[i] ?? 0;
+    const toPlume = s.rotation.set(-k(4), -k(5), -k(6), 0, k(0), k(1), k(2), 0, k(8), k(9), k(10), 0, 0, 0, 0, 1);
+    const relative = s.camera.setFromMatrixPosition(camera.matrixWorld).sub(s.position);
+    u.cameraPlume.value.copy(relative).applyMatrix4(toPlume).divideScalar(exitRadius);
+    u.sunPlume.value.copy(input.sun).applyMatrix4(toPlume).normalize();
+    // View space to world is the camera's rotation; then into the plume's axes.
+    u.viewToPlume.value.setFromMatrix4(s.plume.multiplyMatrices(toPlume, camera.matrixWorld));
+    return true;
+  }
+
+  /**
+   * How far downstream there's anything to see, exit radii: the hot core and afterburning sheath
+   * in air, the gas until expansion cools it past glowing, alumina until it cools, and in sunlight
+   * the frozen exhaust until it's too thin to scatter.
+   */
+  private extent(
+    jet: Jet,
+    exitRadius: number,
+    exitDensity: number,
+    jetT: number,
+    afterburn: number,
+    sun: THREE.Vector3,
+  ) {
+    const e = this.exhaust;
+    const m = this.mixture;
+    const g = e.gamma;
+    const spread = Math.max(jet.tan, 0.02);
+    // The radius at which the expanding gas falls under 900 K (T ∝ ρ^(γ−1) on the axis).
+    const radiusAt = (kelvin: number) =>
+      Math.sqrt(GAUSSIAN_AXIS / Math.min(kelvin / e.exitTemperature, 1) ** (1 / (g - 1)));
+    const cooled = radiusAt(900);
+    let x = Math.min((Math.min(cooled, jet.radius) - 1) / spread, 50) + 4;
+    if (jetT > 1_000 || afterburn > 0) x = Math.max(x, jet.core * (1 + 2 * afterburn));
+    if (jet.mismatch > 1.8 && jet.first + jet.cell < jet.core) x = Math.max(x, jet.first + jet.cell);
+    if (m.alumina > 0) x = Math.max(x, 150);
+    if (sun.x + sun.y + sun.z > 0) {
+      // Frozen once expanded to about 200 K; past that the optical depth across the plume falls as
+      // 1/radius, to 0.002 at the widest worth drawing.
+      const frozen = radiusAt(200);
+      const widest = (2 * m.ice * exitDensity * exitRadius) / 0.002;
+      if (jet.radius > frozen && widest > frozen) x = Math.max(x, (Math.min(widest, jet.radius) - 1) / spread);
+    }
+    return Math.min(Math.max(x, 6), LONGEST);
+  }
+
+  dispose(): void {
+    this.material.dispose();
+  }
+}

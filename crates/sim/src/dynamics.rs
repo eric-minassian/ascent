@@ -190,6 +190,8 @@ pub struct Diagnostics {
     pub thrust: f64,
     pub throttle: f64,
     pub engines: u32,
+    /// Strap-on thrust level, a fraction of rated.
+    pub strap_on: f64,
     pub mass: f64,
     /// Non-gravitational acceleration (what an accelerometer reads), m/s^2.
     pub sensed: DVec3,
@@ -256,9 +258,11 @@ pub fn evaluate(env: &Environment, cfg: &BodyConfig, cmd: &Command, t: f64, s: &
         _ => (0.0, 0.0),
     };
     let mut aux_flow = 0.0;
+    let mut strap_on = 0.0;
     if let Some(so) = &cfg.strap_ons {
         let level = so.level(s.aux);
         if level > 0.0 {
+            strap_on = level;
             let n = so.count as f64;
             thrust += so.engine.thrust(level, atm.pressure) * n * so.axial;
             aux_flow = so.engine.mass_flow() * level * n;
@@ -289,6 +293,7 @@ pub fn evaluate(env: &Environment, cfg: &BodyConfig, cmd: &Command, t: f64, s: &
         thrust,
         throttle: if mdot > 0.0 { cmd.throttle } else { 0.0 },
         engines: if mdot > 0.0 { cmd.engines } else { 0 },
+        strap_on,
         mass,
         sensed,
         attitude,

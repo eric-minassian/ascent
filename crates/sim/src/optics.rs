@@ -10,7 +10,7 @@
 //! side of the horizon every direction falls on.
 
 use crate::atmosphere::Atmosphere;
-use crate::constants::R_EQ;
+use crate::constants::{P_SL, R_EQ};
 use std::f64::consts::PI;
 
 /// Where light stops meeting air, m above the surface (density there is 4e-7 of sea level's).
@@ -78,6 +78,8 @@ pub struct Medium {
 pub struct Air {
     /// ln(n / n_standard), every `TOP / (DENSITY_SAMPLES − 1)` m from the surface.
     log_density: Vec<f64>,
+    /// ln(p / 101 325 Pa) at the same heights.
+    log_pressure: Vec<f64>,
     /// Coefficients at standard density (Rayleigh), at the surface (aerosol) and at the ozone peak.
     pub rayleigh: [f64; 3],
     pub mie_scattering: [f64; 3],
@@ -92,17 +94,18 @@ const MEDIUM_STEP: f64 = 50.0;
 impl Air {
     pub fn new(atmosphere: &Atmosphere) -> Self {
         let step = TOP / (DENSITY_SAMPLES - 1) as f64;
-        let log_density = (0..DENSITY_SAMPLES)
-            .map(|i| {
-                let a = atmosphere.at(i as f64 * step);
-                (a.pressure / (BOLTZMANN * a.temperature) / N_STANDARD).ln()
-            })
+        let states: Vec<_> = (0..DENSITY_SAMPLES).map(|i| atmosphere.at(i as f64 * step)).collect();
+        let log_density = states
+            .iter()
+            .map(|a| (a.pressure / (BOLTZMANN * a.temperature) / N_STANDARD).ln())
             .collect();
+        let log_pressure = states.iter().map(|a| (a.pressure / P_SL).ln()).collect();
         let mie_extinction =
             WAVELENGTHS_NM.map(|nm| AEROSOL_DEPTH_550 * (nm / 550.0).powf(-ANGSTROM) / AEROSOL_SCALE_HEIGHT);
         let ozone_peak = OZONE_COLUMN / OZONE_HALF_WIDTH;
         let mut air = Self {
             log_density,
+            log_pressure,
             rayleigh: WAVELENGTHS_NM.map(|nm| rayleigh_cross_section(nm) * N_STANDARD),
             mie_scattering: mie_extinction.map(|e| e * AEROSOL_ALBEDO),
             mie_extinction,
@@ -152,6 +155,11 @@ impl Air {
     /// ln(n / n_standard) sampled evenly from the surface to `TOP`, for the renderer.
     pub fn log_density(&self) -> &[f64] {
         &self.log_density
+    }
+
+    /// ln(p / 101 325 Pa) at the same heights, for the renderer's exhaust plumes.
+    pub fn log_pressure(&self) -> &[f64] {
+        &self.log_pressure
     }
 }
 
@@ -211,6 +219,8 @@ pub struct SkyTables {
     pub irradiance: Vec<f32>,
     /// ln(n / n_standard) of the air from the surface to `TOP`.
     pub density: Vec<f32>,
+    /// ln(p / 101 325 Pa) at the same heights.
+    pub pressure: Vec<f32>,
     pub rayleigh: [f64; 3],
     pub mie_scattering: [f64; 3],
     pub mie_extinction: [f64; 3],
@@ -448,6 +458,7 @@ impl SkyTables {
             multiple_scattering: rgba(&tables.multiple_scattering),
             irradiance: rgba(&irradiance),
             density: air.log_density().iter().map(|&x| x as f32).collect(),
+            pressure: air.log_pressure().iter().map(|&x| x as f32).collect(),
             rayleigh: air.rayleigh,
             mie_scattering: air.mie_scattering,
             mie_extinction: air.mie_extinction,

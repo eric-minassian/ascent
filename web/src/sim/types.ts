@@ -2,9 +2,23 @@
 
 export type Propellant = 'kerolox' | 'methalox' | 'hydrolox' | 'solid';
 
+export interface Nozzle {
+  /** Exit over throat area. */
+  expansion: number;
+  /** The isentropic exponent that takes the chamber pressure through the area ratio. */
+  gamma: number;
+  /** Pa at full thrust. */
+  chamberPressure: number;
+  /** K. */
+  chamberTemperature: number;
+  /** Thrust chambers on the engine, each with a nozzle like this. */
+  chambers?: number;
+}
+
 export interface EngineSpec {
   name: string;
   propellant: Propellant;
+  nozzle: Nozzle;
   thrustVac: number;
   ispVac: number;
   thrustSl?: number | null;
@@ -231,6 +245,8 @@ export interface RunInfo {
   /** Every 600 s from liftoff: [t, Sun unit vector, Moon position m], inertial. */
   ephemeris: [number, number, number, number, number, number, number][];
   site: [number, number, number];
+  /** The exhaust of each stage's engines in order, then of the strap-ons'. */
+  exhausts: Exhaust[];
   fields: string[];
   duration: number;
 }
@@ -245,6 +261,32 @@ export interface Part {
   count: number;
   engines: number;
   propellant: Propellant | null;
+  /** Which of the run's exhausts those engines make. */
+  exhaust: number | null;
+}
+
+/** One engine's exhaust, for drawing its plume. */
+export interface Exhaust {
+  /** Of each of the engine's nozzles, m, and its exit over throat area. */
+  exitDiameter: number;
+  expansion: number;
+  chambers: number;
+  /** Rated vacuum thrust, N, and the chamber pressure at it, Pa. */
+  thrustVac: number;
+  chamberPressure: number;
+  /** Exit over chamber pressure. */
+  exitPressureRatio: number;
+  /** K. */
+  exitTemperature: number;
+  chamberTemperature: number;
+  gamma: number;
+  jetStep: number;
+  /**
+   * The jet with the air ever thinner against the chamber: row i has ln(chamber / ambient) =
+   * i · jetStep, and holds the lip angle (rad) and the expanded diameter, shock-cell length and
+   * supersonic-core length in exit diameters.
+   */
+  jet: [number, number, number, number][];
 }
 
 export type BodyKind = 'upper' | 'booster' | 'sideBooster' | 'fairing' | 'payload';
@@ -376,6 +418,8 @@ export interface SkyData {
   irradiance: Float32Array;
   /** ln(n / n_standard) from the surface to the top. */
   density: Float32Array;
+  /** ln(p / 101 325 Pa) at the same heights. */
+  pressure: Float32Array;
   /** Rayleigh, aerosol scattering, aerosol extinction and ozone, m⁻¹, three channels each. */
   coefficients: number[];
   /** Blackbody luminance by temperature, RGBA. */

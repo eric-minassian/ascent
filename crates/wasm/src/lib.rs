@@ -75,6 +75,10 @@ impl Sky {
         js_sys::Float32Array::from(self.inner.density.as_slice())
     }
 
+    pub fn pressure(&self) -> js_sys::Float32Array {
+        js_sys::Float32Array::from(self.inner.pressure.as_slice())
+    }
+
     /// Rayleigh at standard density, aerosol scattering and extinction at the surface, and ozone
     /// absorption at its peak, m⁻¹, three channels each.
     pub fn coefficients(&self) -> js_sys::Float64Array {

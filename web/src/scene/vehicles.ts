@@ -1,40 +1,22 @@
 // Vehicle models built from the simulator's parts list: stages, fairings, strap-ons, satellites and
-// capsules stacked along +y (the vehicle's long axis), with an exhaust plume that grows as the air
-// thins and glows as hot as its propellant burns.
+// capsules stacked along +y (the vehicle's long axis), on bell nozzles sized from each engine's own
+// nozzle, with the exhaust plume each fires.
 import * as THREE from 'three';
-import type { BodyInfo, Part, Propellant } from '../sim/types.ts';
-import type { Air } from './sky/air.ts';
-import { LAYER_GLOW } from './sky/pipeline.ts';
-
-/**
- * What makes each propellant's exhaust visible near the nozzle: the temperature of the emitter and
- * its emissivity across the visible. Alumina droplets from a solid motor's aluminised grain glow
- * almost as a grey body; kerosene's soot glows strongly as it afterburns; methane burns nearly free
- * of soot; and hydrogen's water vapour hardly emits in the visible at all.
- */
-const EXHAUST: Record<Propellant, { kelvin: number; emissivity: number }> = {
-  solid: { kelvin: 2_400, emissivity: 0.6 },
-  kerolox: { kelvin: 1_900, emissivity: 0.4 },
-  methalox: { kelvin: 2_000, emissivity: 0.03 },
-  hydrolox: { kelvin: 2_500, emissivity: 0.003 },
-};
-
-/** Exhaust radiance near the nozzle for each propellant, cd/m², linear sRGB. */
-export type ExhaustRadiance = Record<Propellant, THREE.Vector3>;
-
-export function exhaustRadiance(air: Air): ExhaustRadiance {
-  const glow = (p: Propellant) =>
-    air.blackbody(EXHAUST[p].kelvin, new THREE.Vector3()).multiplyScalar(EXHAUST[p].emissivity);
-  return { solid: glow('solid'), kerolox: glow('kerolox'), methalox: glow('methalox'), hydrolox: glow('hydrolox') };
-}
-
-/** Largest exposed radiance a plume face may add (two faces overlap; the target holds 6e4). */
-const PLUME_CEILING = 2.5e4;
+import type { BodyInfo, Exhaust, Part } from '../sim/types.ts';
+import { Plume } from './plume.ts';
+import type { DepthUniforms } from './sky/pipeline.ts';
 
 const white = new THREE.MeshStandardMaterial({ color: 0xf2f2f0, roughness: 0.55, metalness: 0.05 });
 const soot = new THREE.MeshStandardMaterial({ color: 0x2a2a2c, roughness: 0.7, metalness: 0.2 });
 const black = new THREE.MeshStandardMaterial({ color: 0x141416, roughness: 0.6, metalness: 0.1 });
 const metal = new THREE.MeshStandardMaterial({ color: 0x8b8d92, roughness: 0.35, metalness: 0.8 });
+/** Nozzles, seen from inside as well as out. */
+const bellMetal = new THREE.MeshStandardMaterial({
+  color: 0x5d5f63,
+  roughness: 0.45,
+  metalness: 0.85,
+  side: THREE.DoubleSide,
+});
 const panel = new THREE.MeshStandardMaterial({ color: 0x1d2b4a, roughness: 0.35, metalness: 0.6 });
 const satBody = new THREE.MeshStandardMaterial({ color: 0xc9ccd1, roughness: 0.4, metalness: 0.6 });
 const whiteTwoSided = new THREE.MeshStandardMaterial({
@@ -62,17 +44,52 @@ function ogive(radius: number, length: number, phiLength = Math.PI * 2): THREE.B
   return new THREE.LatheGeometry(points, 48, 0, phiLength);
 }
 
-function engineBell(radius: number, length: number): THREE.Mesh {
-  const m = new THREE.Mesh(new THREE.CylinderGeometry(radius * 0.35, radius, length, 24, 1, true), metal);
-  m.position.y = -length / 2;
-  return m;
+/** A nozzle's size: exit radius (m) and exit-to-throat area ratio. */
+interface Bell {
+  exitRadius: number;
+  expansion: number;
 }
 
-/** Engine positions on the base of a stage of radius `r`: a ring with one in the middle. */
-function engineLayout(n: number, r: number): [number, number][] {
+/** The bell an engine's exhaust leaves, or one sized to the stage for a part without one. */
+function bellOf(exhaust: Exhaust | undefined, stageRadius: number): Bell {
+  return exhaust
+    ? { exitRadius: exhaust.exitDiameter / 2, expansion: exhaust.expansion }
+    : { exitRadius: stageRadius * 0.3, expansion: 16 };
+}
+
+/**
+ * A bell nozzle with its exit plane at y = 0 and the throat and chamber above: an 80% bell (the
+ * length of a 15° cone of the same expansion, as Rao's contours are), its wall opening from the
+ * throat as a parabola to an exit angle of about 10°, under a chamber of three times the throat's
+ * area. Returns it and its height.
+ */
+function nozzle(bell: Bell): { mesh: THREE.Mesh; height: number } {
+  const re = bell.exitRadius;
+  const rt = re / Math.sqrt(Math.max(bell.expansion, 1.5));
+  const length = (0.8 * (re - rt)) / Math.tan((15 * Math.PI) / 180);
+  const rc = rt * Math.sqrt(3);
+  const points: THREE.Vector2[] = [];
+  const steps = 16;
+  for (let i = steps; i >= 0; i--) {
+    const f = i / steps;
+    points.push(new THREE.Vector2(rt + (re - rt) * Math.sqrt(f), length * (1 - f)));
+  }
+  points.push(new THREE.Vector2(rc, length + rt * 1.2));
+  points.push(new THREE.Vector2(rc, length + rt * 3));
+  const mesh = new THREE.Mesh(new THREE.LatheGeometry(points, 32), bellMetal);
+  return { mesh, height: length + rt * 3 };
+}
+
+/**
+ * Nozzle positions on the base of a stage of radius `r`: one in the middle, or a ring (with one in
+ * the middle past four), spaced so the bells don't overlap.
+ */
+function engineLayout(n: number, r: number, exitRadius: number): [number, number][] {
   if (n <= 1) return [[0, 0]];
   const ring = n <= 4 ? n : n - 1;
-  const radius = n <= 4 ? r * 0.42 : r * 0.64;
+  const clear = exitRadius * 1.03;
+  const spaced = Math.max(clear / Math.sin(Math.PI / ring), ring < n ? 2 * clear : 0);
+  const radius = Math.max(n <= 4 ? r * 0.42 : r * 0.64, spaced);
   const out: [number, number][] = [];
   for (let i = 0; i < ring; i++) {
     const a = (i / ring) * Math.PI * 2;
@@ -82,11 +99,51 @@ function engineLayout(n: number, r: number): [number, number][] {
   return out;
 }
 
+/** Where a nozzle's exit plane is, in its stage's frame; the plume hangs from it. */
+interface NozzleExit {
+  anchor: THREE.Object3D;
+  /** Of the stage's nozzles, which this is (−1 for a whole cluster fired as one). */
+  index: number;
+}
+
+/** Past this many nozzles their jets merge within a few metres: one plume of their combined exit. */
+const MERGED = 5;
+
+/**
+ * A stage's nozzles under its base, each with its exit plane at its height below; `exits` (for the
+ * stage that's firing) collects where the plumes hang from.
+ */
+function engines(g: THREE.Group, part: Part, exhaust: Exhaust | undefined, exits: NozzleExit[] | null): void {
+  const r = part.diameter / 2;
+  const bell = bellOf(exhaust, r);
+  const n = Math.max(1, part.engines) * (exhaust?.chambers ?? 1);
+  const layout = engineLayout(n, r, bell.exitRadius);
+  let height = 0;
+  layout.forEach(([x, z], index) => {
+    const { mesh, height: h } = nozzle(bell);
+    mesh.position.set(x, -h, z);
+    g.add(mesh);
+    height = h;
+    if (exits && n < MERGED) exits.push({ anchor: exitAt(g, x, -h, z), index });
+  });
+  if (exits && n >= MERGED) exits.push({ anchor: exitAt(g, 0, -height, 0), index: -1 });
+}
+
+function exitAt(parent: THREE.Object3D, x: number, y: number, z: number): THREE.Object3D {
+  const anchor = new THREE.Object3D();
+  anchor.position.set(x, y, z);
+  parent.add(anchor);
+  return anchor;
+}
+
 interface StageOptions {
-  /** A first stage (sooty, with its engine cluster) rather than an upper stage with one vacuum bell. */
+  /** A first stage (sooty, with its engine cluster) rather than an upper stage. */
   booster: boolean;
   /** Landing legs and grid fins, for a booster flown back. */
   recoverable: boolean;
+  exhaust: Exhaust | undefined;
+  /** Where the plumes go, for the stage that's firing. */
+  exits: NozzleExit[] | null;
 }
 
 function stageMesh(part: Part, options: StageOptions, legs: THREE.Object3D[]): THREE.Group {
@@ -103,14 +160,6 @@ function stageMesh(part: Part, options: StageOptions, legs: THREE.Object3D[]): T
     const sooty = new THREE.Mesh(new THREE.CylinderGeometry(r * 1.001, r * 1.001, part.length * 0.12, 40), soot);
     sooty.position.y = part.length * 0.06;
     g.add(sooty);
-    const n = Math.max(1, part.engines);
-    const bell = Math.min(r * 0.3, (r * 2.2) / Math.max(3, Math.sqrt(n) * 3));
-    for (const [x, z] of engineLayout(n, r)) {
-      const e = engineBell(bell, bell * 2.2);
-      e.position.x = x;
-      e.position.z = z;
-      g.add(e);
-    }
     if (options.recoverable) {
       for (let i = 0; i < 4; i++) {
         const a = (i / 4) * Math.PI * 2 + Math.PI / 4;
@@ -131,14 +180,18 @@ function stageMesh(part: Part, options: StageOptions, legs: THREE.Object3D[]): T
         legs.push(hinge);
       }
     }
-  } else {
-    const bell = engineBell(r * 0.5, part.diameter * 0.9);
-    g.add(bell);
   }
+  engines(g, part, options.exhaust, options.exits);
   return g;
 }
 
-function sideBoosters(part: Part, coreRadius: number | null): THREE.Group {
+/** Strap-ons round the core (or one on its own), each on its nozzle; `exits` collects those. */
+function sideBoosters(
+  part: Part,
+  coreRadius: number | null,
+  exhaust: Exhaust | undefined,
+  exits: NozzleExit[] | null,
+): THREE.Group {
   const g = new THREE.Group();
   const r = part.diameter / 2;
   for (let i = 0; i < part.count; i++) {
@@ -148,7 +201,11 @@ function sideBoosters(part: Part, coreRadius: number | null): THREE.Group {
     tube.position.y = part.length * 0.45;
     const nose = new THREE.Mesh(new THREE.ConeGeometry(r, part.length * 0.1, 24), white);
     nose.position.y = part.length * 0.95;
-    b.add(tube, nose, engineBell(r * 0.8, 1.5));
+    b.add(tube, nose);
+    const { mesh, height } = nozzle(bellOf(exhaust, r * 0.8));
+    mesh.position.y = -height;
+    b.add(mesh);
+    if (exits) exits.push({ anchor: exitAt(b, 0, -height, 0), index: i });
     // A detached booster flies on its own, centred on its own axis.
     if (coreRadius !== null) b.position.set(Math.cos(a) * (coreRadius + r), 0, Math.sin(a) * (coreRadius + r));
     g.add(b);
@@ -227,51 +284,19 @@ function capsule(part: Part): THREE.Group {
   return g;
 }
 
-/**
- * A unit exhaust plume hanging below the nozzles (from y = 0 down to y = −1, radius 1 at the
- * nozzles), brightest at the top and fading out downstream as it cools and mixes; additive blending
- * turns the fade into transparency. At sea level the air pinches it into a column that narrows
- * downstream; its morph target is the near-vacuum shape, fanning out to several times the vehicle's
- * width.
- */
-const plumeGeometry = (() => {
-  const g = new THREE.CylinderGeometry(1, 0.55, 1, 32, 12, true).translate(0, -0.5, 0);
-  const position = g.getAttribute('position');
-  const colors = new Float32Array(position.count * 3);
-  const vacuum = new Float32Array(position.count * 3);
-  for (let i = 0; i < position.count; i++) {
-    const f = -position.getY(i);
-    colors.fill((1 - f) ** 1.6, i * 3, i * 3 + 3);
-    const spread = (1 + 5 * f ** 0.6) / (1 - 0.45 * f);
-    vacuum.set([position.getX(i) * spread, position.getY(i), position.getZ(i) * spread], i * 3);
-  }
-  g.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-  g.morphAttributes.position = [new THREE.BufferAttribute(vacuum, 3)];
-  return g;
-})();
-
-function plumeMaterial(): THREE.MeshBasicMaterial {
-  return new THREE.MeshBasicMaterial({
-    vertexColors: true,
-    transparent: true,
-    blending: THREE.AdditiveBlending,
-    depthWrite: false,
-    side: THREE.DoubleSide,
-    fog: false,
-  });
-}
-
-export interface Plume {
-  mesh: THREE.Mesh;
-  radius: number;
-  propellant: Propellant;
-  material: THREE.MeshBasicMaterial;
+/** A plume and what feeds it: the core's engines (one nozzle of them, or the cluster) or a strap-on. */
+export interface PlumeSlot {
+  plume: Plume;
+  source: 'core' | 'strapOn';
+  /** Which of the core's nozzles, or −1 for the cluster as one. */
+  index: number;
+  /** Nozzles on each of the core's engines. */
+  chambers: number;
 }
 
 export interface VehicleModel {
   group: THREE.Group;
-  /** One plume under the core and one under each attached strap-on, sized to its radius. */
-  plumes: Plume[];
+  plumes: PlumeSlot[];
   /** Hinges of the landing legs, if any. */
   legs: THREE.Object3D[];
   /** Length along the long axis (for camera distance). */
@@ -281,9 +306,16 @@ export interface VehicleModel {
 
 /**
  * Builds the model for a body's parts at one point in its flight. `booster` marks a body that is a
- * first stage on its own; `recoverable` adds legs and grid fins to it.
+ * first stage on its own; `recoverable` adds legs and grid fins to it. Its plumes are those of the
+ * lowest stage (the one that fires) and of any strap-ons, drawn against the scene's `depth`.
  */
-export function buildModel(parts: Part[], booster: boolean, recoverable: boolean): VehicleModel {
+export function buildModel(
+  parts: Part[],
+  exhausts: Exhaust[],
+  depth: DepthUniforms,
+  booster: boolean,
+  recoverable: boolean,
+): VehicleModel {
   const group = new THREE.Group();
   const legs: THREE.Object3D[] = [];
   let y = 0;
@@ -291,29 +323,39 @@ export function buildModel(parts: Part[], booster: boolean, recoverable: boolean
   const coreRadius = core[0] ? core[0].diameter / 2 : null;
   let radius = coreRadius ?? 1;
   let stageIndex = 0;
-  // Nozzles of strap-ons on the core: x, z, radius and what they burn.
-  const strapOns: [number, number, number, Propellant][] = [];
-  // The core's engines are the lowest stage's (or a lone strap-on's).
-  let corePropellant: Propellant = core[0]?.propellant ?? 'kerolox';
+  const exhaustOf = (part: Part) => (part.exhaust === null ? undefined : exhausts[part.exhaust]);
+  const slots: { exit: NozzleExit; source: 'core' | 'strapOn'; part: Part }[] = [];
+  const take = (exits: NozzleExit[], source: 'core' | 'strapOn', part: Part) => {
+    for (const exit of exits) slots.push({ exit, source, part });
+  };
   for (const part of parts) {
     switch (part.kind) {
       case 'sideBoosters': {
-        const g = sideBoosters(part, coreRadius);
-        group.add(g);
-        if (coreRadius !== null)
-          for (const b of g.children)
-            strapOns.push([b.position.x, b.position.z, part.diameter / 2, part.propellant ?? 'solid']);
+        // Attached, they fire alongside the core; dropped, one flies alone as its own core.
+        const exits: NozzleExit[] = [];
+        group.add(sideBoosters(part, coreRadius, exhaustOf(part), exits));
+        take(exits, coreRadius === null ? 'core' : 'strapOn', part);
         if (coreRadius === null) {
           y = part.length;
           radius = part.diameter / 2;
-          corePropellant = part.propellant ?? 'solid';
         }
         break;
       }
       case 'stage': {
         // In a full stack the first stage is the booster; a lone stage is whatever the body is.
         const isBooster = core.length > 1 ? stageIndex === 0 : booster;
-        const m = stageMesh(part, { booster: isBooster, recoverable: isBooster && recoverable }, legs);
+        const exits: NozzleExit[] = [];
+        const m = stageMesh(
+          part,
+          {
+            booster: isBooster,
+            recoverable: isBooster && recoverable,
+            exhaust: exhaustOf(part),
+            exits: stageIndex === 0 ? exits : null,
+          },
+          legs,
+        );
+        take(exits, 'core', part);
         m.position.y = y;
         group.add(m);
         y += part.length;
@@ -358,7 +400,7 @@ export function buildModel(parts: Part[], booster: boolean, recoverable: boolean
       }
     }
   }
-  // Stand the model on its lowest point (the engine bells hang below the stage's base).
+  // Stand the model on its lowest point (the nozzles hang below the stage's base).
   const bounds = new THREE.Box3().setFromObject(group);
   if (Number.isFinite(bounds.min.y)) for (const child of group.children) child.position.y -= bounds.min.y;
   y -= Math.min(0, bounds.min.y);
@@ -366,63 +408,30 @@ export function buildModel(parts: Part[], booster: boolean, recoverable: boolean
   group.traverse((o) => {
     if (o instanceof THREE.Mesh) o.castShadow = o.receiveShadow = true;
   });
-  const materials = new Map<Propellant, THREE.MeshBasicMaterial>();
-  const nozzles: [number, number, number, Propellant][] = [[0, 0, coreRadius ?? radius, corePropellant], ...strapOns];
-  const plumes = nozzles.map(([x, z, r, propellant]) => {
-    let material = materials.get(propellant);
-    if (!material) {
-      material = plumeMaterial();
-      materials.set(propellant, material);
-    }
-    const mesh = new THREE.Mesh(plumeGeometry, material);
-    mesh.position.set(x, 0, z);
-    mesh.morphTargetInfluences = [0];
-    mesh.visible = false;
-    mesh.layers.set(LAYER_GLOW);
-    group.add(mesh);
-    return { mesh, radius: r, propellant, material };
-  });
+  const plumes: PlumeSlot[] = [];
+  for (const { exit, source, part } of slots) {
+    const exhaust = exhaustOf(part);
+    if (!exhaust) continue;
+    const plume = new Plume(exhaust, part.propellant ?? (source === 'strapOn' ? 'solid' : 'kerolox'), depth);
+    exit.anchor.add(plume.mesh);
+    plumes.push({ plume, source, index: exit.index, chambers: exhaust.chambers });
+  }
   return { group, plumes, legs, length: Math.max(y, 1), radius };
+}
+
+/** Frees a model's buffers and its plumes' materials. */
+export function disposeModel(model: VehicleModel): void {
+  // The plumes share one geometry.
+  const plumes = new Set<THREE.Object3D>(model.plumes.map((p) => p.plume.mesh));
+  model.group.traverse((o) => {
+    if (o instanceof THREE.Mesh && o.geometry instanceof THREE.BufferGeometry && !plumes.has(o)) o.geometry.dispose();
+  });
+  for (const { plume } of model.plumes) plume.dispose();
 }
 
 /** Swings the landing legs out: 0 folded up against the body, 1 down and out at 30° from the axis. */
 export function setLegs(model: VehicleModel, deployed: number): void {
   for (const hinge of model.legs) hinge.rotation.z = -deployed * (Math.PI * (150 / 180));
-}
-
-/**
- * Sets the plumes for the current thrust, shared evenly between the core and any strap-ons:
- * longer with thrust, and fanning out as ambient pressure falls (an under-expanded nozzle in
- * near-vacuum makes a huge, faint plume). Their glow is `radiance` for what they burn, times
- * `seen` (the camera's exposure and the air's transmittance on the way to it, per channel).
- * Returns whether any plume shows.
- */
-export function updatePlume(
-  model: VehicleModel,
-  thrust: number,
-  altitude: number,
-  radiance: ExhaustRadiance | null,
-  seen: THREE.Vector3,
-): boolean {
-  const thin = Math.min(1, Math.max(0, (altitude - 5_000) / 60_000));
-  const each = thrust / model.plumes.length;
-  const length = (6 + Math.sqrt(each / 1e5) * 5) * (1 + thin * 3);
-  for (const { mesh, radius, propellant, material } of model.plumes) {
-    mesh.visible = thrust > 0 && radiance !== null;
-    mesh.scale.set(radius * 0.9, length, radius * 0.9);
-    if (mesh.morphTargetInfluences) mesh.morphTargetInfluences[0] = thin;
-    const glow = radiance?.[propellant];
-    if (!glow) continue;
-    // With no air to afterburn in, the expanding exhaust cools and fades fast past the nozzle.
-    const k = 1 - thin * 0.85;
-    const r = glow.x * seen.x * k;
-    const g = glow.y * seen.y * k;
-    const b = glow.z * seen.z * k;
-    const peak = Math.max(r, g, b);
-    const scale = peak > PLUME_CEILING ? PLUME_CEILING / peak : 1;
-    material.color.setRGB(r * scale, g * scale, b * scale);
-  }
-  return thrust > 0 && radiance !== null;
 }
 
 export function shapeAt(body: BodyInfo, t: number): number {

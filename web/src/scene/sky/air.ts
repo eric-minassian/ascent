@@ -10,6 +10,8 @@ import { FLATTENING, R_EQ } from '../../sim/geo.ts';
 import type { SkyData, SkyLayout } from '../../sim/types.ts';
 
 export const POLAR_STRETCH = 1 / (1 - FLATTENING);
+/** Standard sea-level pressure, Pa: the pressure tables are relative to it. */
+const SEA_LEVEL_PRESSURE = 101_325;
 
 /** Into the stretched frame, in place. */
 export function stretch(v: THREE.Vector3): THREE.Vector3 {
@@ -177,6 +179,8 @@ export class Air {
   readonly layout: SkyLayout;
   private readonly data: SkyData;
   readonly textures: THREE.DataTexture[];
+  /** Blackbody luminance by temperature, log-even over `blackbodyRange`, for hot gas and soot. */
+  readonly blackbodyTable: THREE.DataTexture;
   readonly uniforms: AirUniforms;
   readonly defines: Record<string, string>;
   private readonly scratch = {
@@ -197,7 +201,8 @@ export class Air {
     const multiple = floatTexture(sky.multipleScattering, n, n, THREE.RGBAFormat);
     const irradiance = floatTexture(sky.irradiance, iw, ih, THREE.RGBAFormat);
     const density = floatTexture(Float32Array.from(sky.density), l.densitySamples, 1, THREE.RedFormat);
-    this.textures = [transmittance, multiple, irradiance, density];
+    this.blackbodyTable = floatTexture(sky.blackbody, l.blackbodySamples, 1, THREE.RGBAFormat);
+    this.textures = [transmittance, multiple, irradiance, density, this.blackbodyTable];
     const c = sky.coefficients;
     this.uniforms = {
       transmittanceTable: { value: transmittance },
@@ -340,6 +345,18 @@ export class Air {
     const alt = Math.min(Math.max((r - R_EQ) / this.layout.top, 0), 1);
     this.sample(this.data.irradiance, w, h, tex(muS * 0.5 + 0.5, w), tex(alt, h), out);
     return out.multiply(this.sunIlluminance);
+  }
+
+  /** The air's pressure at `altitude` m, Pa; above the tables, falling on with their top scale height. */
+  pressureAt(altitude: number): number {
+    const p = this.data.pressure;
+    const n = this.layout.densitySamples;
+    const step = this.layout.top / (n - 1);
+    const x = Math.max(altitude, 0) / step;
+    const i = Math.min(Math.floor(x), n - 2);
+    const a = p[i] ?? 0;
+    const b = p[i + 1] ?? a;
+    return SEA_LEVEL_PRESSURE * Math.exp(a + (b - a) * (x - i));
   }
 
   /** The colour and luminance of a blackbody, cd/m², linear sRGB. */
