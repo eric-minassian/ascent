@@ -45,6 +45,12 @@ pub struct TargetOrbit {
     /// plane sets it: guidance then yaws into the plane on the way up, a dogleg.
     #[serde(default)]
     pub launch_azimuth_deg: Option<f64>,
+    /// Where the range has the spent first stage come down, deg: a point in the launch plan's
+    /// drop zone. A first stage that flies closed-loop then shapes its burn to put its impact
+    /// point there, at whatever cost to the climb; one landed or flown open-loop goes where it
+    /// goes.
+    #[serde(default)]
+    pub first_stage_drop: Option<GroundPoint>,
     /// Fly the northbound (ascending node) side of the plane rather than the southbound one.
     #[serde(default = "yes")]
     pub northbound: bool,
@@ -52,6 +58,13 @@ pub struct TargetOrbit {
 
 fn yes() -> bool {
     true
+}
+
+/// A place on the ground, geodetic deg.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GroundPoint {
+    pub lat: f64,
+    pub lon: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

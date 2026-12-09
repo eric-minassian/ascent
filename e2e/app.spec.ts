@@ -161,6 +161,33 @@ test('flies HTV-X1 on H3 into the station’s plane against JAXA’s timeline', 
   expect(errors).toEqual([]);
 });
 
+test('flies ALOS-4 on H3 over its first-stage drop zone against JAXA’s timeline', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto('/');
+  await expect(page.getByText('Success', { exact: true })).toBeVisible({ timeout: 60_000 });
+  await page.getByRole('tab', { name: 'Mission' }).click();
+  await page.getByLabel('Preset').selectOption('alos-4');
+  await page.getByRole('button', { name: 'Simulate' }).click();
+  await page.getByRole('tab', { name: 'Events' }).click();
+  const seco = page.getByRole('button', { name: /Second-stage cutoff .*JAXA T\+16:13 · [\d.]+ s (late|early)$/ });
+  await expect(seco).toContainText('607 × 609 km', { timeout: 60_000 });
+  await expect(page.getByRole('button', { name: /Strap-on separation/ })).toContainText('2 × SRB-3');
+  await expect(page.getByRole('button', { name: /Deorbit burn cutoff .*JAXA T\+1:46:33/ })).toBeVisible();
+  await page.getByRole('tab', { name: 'Summary' }).click();
+  await expect(page.getByText('Against JAXA’s timeline')).toBeVisible();
+
+  // Another launch time loses the range's azimuth and drop zone with the plane, without a warning.
+  await page.getByRole('tab', { name: 'Mission' }).click();
+  await page.getByLabel(/^Time/).fill('2024-07-01T13:06');
+  await page.getByRole('button', { name: 'Simulate' }).click();
+  await page.getByRole('tab', { name: 'Summary' }).click();
+  await expect(page.getByText('Against JAXA’s timeline')).toHaveCount(0, { timeout: 60_000 });
+  await expect(page.getByText('Success', { exact: true })).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByText(/drop point/)).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
 test('takes SXM-11 to a transfer orbit and brings the stage down from apogee', async ({ page }) => {
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(e.message));

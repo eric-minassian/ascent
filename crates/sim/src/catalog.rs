@@ -5,8 +5,8 @@
 
 use crate::atmosphere::Sounding;
 use crate::mission::{
-    BoosterRecovery, BurnGoal, BurnPlan, BurnTrigger, EntryBurn, LandingIgnition, LandingTarget, LaunchSite,
-    MissionSpec, PublishedTimeline, TargetOrbit,
+    BoosterRecovery, BurnGoal, BurnPlan, BurnTrigger, EntryBurn, GroundPoint, LandingIgnition, LandingTarget,
+    LaunchSite, MissionSpec, PublishedTimeline, TargetOrbit,
 };
 use crate::vehicle::{
     DragCurve, ElectricPropulsion, EngineSpec, FairingSpec, FlightProfile, PayloadShape, PayloadSpec, SideBoosterSpec,
@@ -1066,20 +1066,48 @@ pub fn srb3(count: u32) -> SideBoosterSpec {
     }
 }
 
-/// H3-24W: two LE-9s, four SRB-3s and the wide fairing. Figures from JAXA's launch plan for
-/// F7 (HTV-X1) and its H3 pages unless noted.
-pub fn h3_24w() -> VehicleSpec {
+/// H3's fairings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum H3Fairing {
+    /// 10.4 m long, for medium satellites.
+    Short,
+    /// 16.6 m long and 5.4 m across, first flown with HTV-X1.
+    Wide,
+}
+
+/// H3 with two LE-9s, `solids` SRB-3s and a fairing, each configuration as on its reference
+/// flight: H3-22S as on F3 (ALOS-4), H3-24W as on F7 (HTV-X1). Figures from JAXA's launch plans,
+/// press kits and H3 pages unless noted.
+pub fn h3(solids: u32, fairing: H3Fairing) -> VehicleSpec {
+    let suffix = match fairing {
+        H3Fairing::Short => "S",
+        H3Fairing::Wide => "W",
+    };
+    let config = format!("H3-2{solids}{suffix}");
+    let lighter = solids <= 2;
     VehicleSpec {
-        id: "h3-24w".into(),
-        name: "H3-24W".into(),
+        id: config.to_lowercase(),
+        name: config,
         provider: "JAXA / Mitsubishi Heavy Industries".into(),
-        description: "Two LE-9s, four SRB-3 solids, wide fairing".into(),
+        description: format!(
+            "Two LE-9s, {} SRB-3 solids, {} fairing",
+            match solids {
+                2 => "two".to_string(),
+                4 => "four".to_string(),
+                n => n.to_string(),
+            },
+            match fairing {
+                H3Fairing::Short => "short",
+                H3Fairing::Wide => "wide",
+            }
+        ),
         stages: vec![
             StageSpec {
                 name: "H3 first stage".into(),
                 // About 240 t loaded, and the engines burn 4.5 t in the 6.3 s before liftoff. F7
                 // ran them at full thrust throughout, 208 t by MECO at T+4:53; the 28.7 t left
-                // aboard (241.5 t loaded) brings MECO to the plan's 5.7 km/s.
+                // aboard (241.5 t loaded) brings MECO to the plan's 5.7 km/s. The same load,
+                // throttled for its last 20 s as F3 flew it, burns out at T+5:00, F3's MECO.
                 dry_mass: 28_700.0,
                 propellant: 208_300.0,
                 engine: le9(),
@@ -1089,26 +1117,36 @@ pub fn h3_24w() -> VehicleSpec {
             },
             StageSpec {
                 name: "H3 second stage".into(),
-                // About 28 t with the most it holds, 24.6 t. F7's plan gives it about 686 s of
-                // burn, 21.4 t at the LE-5B-3's 31.2 kg/s, and only that lighter load fits the
-                // plan: with 24.6 t aboard, adding the energy between its SELI1 and SECO1 states
-                // in 513 s would take steering with no loss at all.
+                // About 28 t with the most it holds, 24.6 t. The plans give the burn time each
+                // flight is loaded for at the LE-5B-3's 31.2 kg/s: 694 s on F3, 686 s (21.4 t)
+                // on F7. Only that lighter load fits F7's plan: with 24.6 t aboard, adding the
+                // energy between its SELI1 and SECO1 states in 513 s would take steering with no
+                // loss at all.
                 dry_mass: 3_400.0,
-                propellant: 21_400.0,
+                propellant: if lighter { 21_650.0 } else { 21_400.0 },
                 engine: le5b3(),
                 engine_count: 1,
                 diameter: 5.2,
                 length: 12.0,
             },
         ],
-        side_boosters: Some(srb3(4)),
-        fairing: Some(FairingSpec {
-            mass: 2_400.0,
-            diameter: 5.4,
-            length: 16.6,
-            encloses_upper_stage: false,
-            // The halves float and are picked up at sea, without parafoils.
-            recovered: false,
+        side_boosters: (solids > 0).then(|| srb3(solids)),
+        fairing: Some(match fairing {
+            H3Fairing::Short => FairingSpec {
+                mass: 1_800.0,
+                diameter: 5.2,
+                length: 10.4,
+                encloses_upper_stage: false,
+                recovered: false,
+            },
+            H3Fairing::Wide => FairingSpec {
+                mass: 2_400.0,
+                diameter: 5.4,
+                length: 16.6,
+                encloses_upper_stage: false,
+                // The halves float and are picked up at sea, without parafoils.
+                recovered: false,
+            },
         }),
         // No published curve: the same generic shape as Falcon 9's.
         ascent_drag: falcon9().ascent_drag,
@@ -1117,26 +1155,40 @@ pub fn h3_24w() -> VehicleSpec {
         flight_profile: FlightProfile {
             pitch_kick_time: 8.0,
             pitch_kick_duration: 8.0,
-            // F7's plan puts the vehicle at 127 km at fairing separation, 216 km at MECO and 228 km
-            // at second-stage ignition; this pitch-over flies through all three within 2 km.
-            pitch_kick_deg: Some(15.0),
+            // Fitted to each reference flight's plan. F7's puts the vehicle at 127 km at fairing
+            // separation, 216 km at MECO and 228 km at second-stage ignition; 15° flies through
+            // all three within 2 km. F3's has 120 km at T+3:30 and 278 km at MECO; 9° gives 122
+            // and 273.
+            pitch_kick_deg: Some(if lighter { 9.0 } else { 15.0 }),
             booster_guidance_after: Some(4.0),
-            throttle_schedule: Vec::new(),
+            // "About 66% for about the last 20 s" of the first-stage burn on H3-22, to ease the
+            // load on the satellite as the stage empties; F7's heavier payload flew without it.
+            throttle_schedule: if lighter { vec![[280.0, 0.66]] } else { Vec::new() },
             max_accel_g: 6.0,
             max_accel_g_with_fairing: None,
             max_q_kpa: None,
             upper_max_accel_g: 6.0,
-            meco_altitude_km: 216.0,
-            // F7: MECO T+4:53, separation T+5:00, second-stage ignition T+5:13.
+            meco_altitude_km: if lighter { 278.0 } else { 216.0 },
+            // MECO to separation took 7 s on TF2 and F7 and 8 s on F3; ignition followed 13 s
+            // later on all three.
             separation_delay: 7.0,
             ignition_delay: 13.0,
-            // JAXA drops the fairing at T+2:55 and 127 km, by which point the free-molecular
-            // heating is down to about 85 W/m², far under the 1,135 W/m² most user's guides allow.
+            // JAXA drops the fairing at T+2:55 and 127 km on F7, by which point the
+            // free-molecular heating is down to about 85 W/m², far under the 1,135 W/m² most
+            // user's guides allow. The same limit drops F3's at T+3:28 and 119 km, as flown.
             fairing_heating_limit: 85.0,
             fairing_after_ignition: None,
             separation_dv: 1.0,
         },
     }
+}
+
+pub fn h3_22s() -> VehicleSpec {
+    h3(2, H3Fairing::Short)
+}
+
+pub fn h3_24w() -> VehicleSpec {
+    h3(4, H3Fairing::Wide)
 }
 
 pub fn vehicles() -> Vec<VehicleSpec> {
@@ -1151,6 +1203,7 @@ pub fn vehicles() -> Vec<VehicleSpec> {
         new_glenn(NewGlenn::Initial),
         new_glenn(NewGlenn::Uprated),
         ariane64(),
+        h3_22s(),
         h3_24w(),
     ]
 }
@@ -1167,6 +1220,7 @@ pub fn payloads() -> Vec<PayloadSpec> {
         cygnus_xl(),
         crew_dragon(),
         cargo_dragon(),
+        alos4(),
         htv_x1(),
     ]
 }
@@ -1255,6 +1309,7 @@ impl Starlink {
                 apogee_at: Some(self.ses2),
                 raan_deg: None,
                 launch_azimuth_deg: None,
+                first_stage_drop: None,
                 northbound: self.northbound,
             },
             recovery: Some(falcon9_recovery(self.ship, self.ship_downrange_km)),
@@ -1312,6 +1367,7 @@ impl AtlasLeo {
                 apogee_at: None,
                 raan_deg: None,
                 launch_azimuth_deg: None,
+                first_stage_drop: None,
                 northbound: true,
             },
             recovery: None,
@@ -1381,6 +1437,7 @@ impl FalconLeo {
                 apogee_at: Some(self.ses2),
                 raan_deg: None,
                 launch_azimuth_deg: None,
+                first_stage_drop: None,
                 northbound: true,
             },
             // The drone ship waited where the booster came down; its position isn't published.
@@ -1445,6 +1502,7 @@ impl ArianeLeo {
                 apogee_at: None,
                 raan_deg: None,
                 launch_azimuth_deg: None,
+                first_stage_drop: None,
                 northbound: true,
             },
             recovery: None,
@@ -1512,6 +1570,7 @@ impl FalconGto {
                 apogee_at: None,
                 raan_deg: None,
                 launch_azimuth_deg: None,
+                first_stage_drop: None,
                 northbound: true,
             },
             recovery: Some(falcon9_recovery("A Shortfall of Gravitas", None)),
@@ -1596,6 +1655,29 @@ pub fn cygnus_xl() -> PayloadSpec {
         adapter_mass: 0.0,
         size: [3.07, 3.07, 7.9],
         drag_area: 24.0,
+        drag_cd: 2.2,
+        separation_speed: 0.3,
+        propulsion: None,
+        operational_altitude_km: None,
+        shape: PayloadShape::Satellite,
+    }
+}
+
+/// JAXA's ALOS-4 (Daichi-4) L-band radar satellite.
+pub fn alos4() -> PayloadSpec {
+    PayloadSpec {
+        id: "alos-4".into(),
+        name: "ALOS-4".into(),
+        operator: "JAXA".into(),
+        // "About 3 t" (JAXA); 2,900 kg in McDowell's catalog.
+        mass: 2_900.0,
+        count: 1,
+        adapter_mass: 0.0,
+        // JAXA gives 6.3 by 20.2 by 10.0 m deployed, across the arrays and along the radar
+        // antenna. Its stowed size isn't published: a body 6.3 m tall inside the short
+        // fairing's envelope.
+        size: [3.5, 3.5, 6.3],
+        drag_area: 30.0,
         drag_cd: 2.2,
         separation_speed: 0.3,
         propulsion: None,
@@ -1736,6 +1818,7 @@ fn cygnus_ng24() -> MissionSpec {
             apogee_at: None,
             raan_deg: None,
             launch_azimuth_deg: None,
+            first_stage_drop: None,
             northbound: true,
         },
         recovery: Some(falcon9_rtls()),
@@ -1752,6 +1835,68 @@ fn cygnus_ng24() -> MissionSpec {
         duration: deorbit_time + 3_600.0,
         weather: weather("cygnus-ng-24"),
         published: published("cygnus-ng-24"),
+    }
+}
+
+/// ALOS-4 on H3 F3 from Tanegashima into a noon sun-synchronous orbit, the stage brought down in
+/// the Indian Ocean. Times from JAXA's launch plan and its report to MEXT on the flight.
+fn alos4_mission() -> MissionSpec {
+    // JAXA: second burn from T+1:46:17 to T+1:46:33 as flown, 7.5 km/s down to 7.1, into a zone
+    // of the Indian Ocean between 37° and 51° S that lies west of the orbit's ground track. A
+    // retrograde burn that long brings the stage down north-east of it, so the burn must turn
+    // the plane as well; JAXA doesn't say how. This orbit takes 16 s and 7.1 km/s and enters
+    // the atmosphere mid-zone. JAXA's stage was some 30 km higher when it lit (646 km), after a
+    // manoeuvre its plan doesn't list.
+    let deorbit_time = 6_377.0;
+    MissionSpec {
+        id: "alos-4".into(),
+        name: "ALOS-4".into(),
+        description: "JAXA's radar satellite to a sun-synchronous orbit on H3, turning south from an eastward climb"
+            .into(),
+        vehicle: h3_22s(),
+        payload: alos4(),
+        site: tnsc_lp2(),
+        launch_time: "2024-07-01T03:06:42Z".into(),
+        orbit: TargetOrbit {
+            // JAXA's planned orbit at separation (osculating, true of date): a 6,995.5 km, e
+            // 0.00137, i 97.88°, and the node's longitude 313.24° at that moment, which is
+            // 283.74° from the equinox: a descending node at 12:14 local time, as ALOS-4 holds.
+            // As mean elements: 607 x 609 km at 97.885°.
+            perigee_km: 607.0,
+            apogee_km: 609.0,
+            inclination_deg: 97.885,
+            // SECO-1 at 613 km.
+            insertion_km: None,
+            insertion_before_perigee: false,
+            apogee_at: None,
+            raan_deg: Some(283.74),
+            // JAXA: pitch plane turned to 90.5° soon after liftoff, out over the Pacific; the
+            // orbit's plane crosses Tanegashima's latitude 11° farther east, and guidance turns
+            // south into it.
+            launch_azimuth_deg: Some(90.5),
+            // The middle of the plan's first-stage drop zone, a 235 by 376 km box east of the
+            // Philippines: guidance has to drop it there, short of Palau, which lofts the climb.
+            first_stage_drop: Some(GroundPoint { lat: 12.76, lon: 132.2 }),
+            northbound: false,
+        },
+        recovery: None,
+        burns: Vec::new(),
+        // JAXA: ALOS-4 away at T+16:34.
+        deploy_time: Some(994.0),
+        deploy_duration: 0.0,
+        disposal: Some(BurnPlan {
+            name: "Deorbit burn".into(),
+            trigger: BurnTrigger::At { t: deorbit_time },
+            goal: BurnGoal::Orbit {
+                perigee_km: -800.0,
+                apogee_km: 610.0,
+                inclination_deg: 99.6,
+            },
+            throttle: 1.0,
+        }),
+        duration: deorbit_time + 3_600.0,
+        weather: weather("alos-4"),
+        published: published("alos-4"),
     }
 }
 
@@ -1785,6 +1930,7 @@ fn htv_x1_mission() -> MissionSpec {
             // JAXA: pitch plane turned to 105.5° soon after liftoff, away from the islands;
             // guidance yaws into the station's plane on the way.
             launch_azimuth_deg: Some(105.5),
+            first_stage_drop: None,
             northbound: false,
         },
         recovery: None,
@@ -1827,6 +1973,7 @@ fn crew_12() -> MissionSpec {
             apogee_at: None,
             raan_deg: None,
             launch_azimuth_deg: None,
+            first_stage_drop: None,
             northbound: true,
         },
         // What cuts the engines at T+2:24. About 3.2 t is left at touchdown.
@@ -1870,6 +2017,7 @@ fn crs_34() -> MissionSpec {
             apogee_at: None,
             raan_deg: None,
             launch_azimuth_deg: None,
+            first_stage_drop: None,
             northbound: true,
         },
         // What cuts the engines at T+2:15, two seconds before the published T+2:17: the
@@ -2071,6 +2219,7 @@ pub fn missions() -> Vec<MissionSpec> {
         cygnus_ng24(),
         crew_12(),
         crs_34(),
+        alos4_mission(),
         htv_x1_mission(),
         vulcan_cert1(),
         amazon_leo_lv01(),
@@ -2130,6 +2279,7 @@ fn vulcan_cert1() -> MissionSpec {
             apogee_at: None,
             raan_deg: None,
             launch_azimuth_deg: None,
+            first_stage_drop: None,
             northbound: true,
         },
         recovery: None,
@@ -2187,6 +2337,7 @@ fn amazon_leo_lv01() -> MissionSpec {
             apogee_at: Some(3_949.5),
             raan_deg: None,
             launch_azimuth_deg: None,
+            first_stage_drop: None,
             northbound: true,
         },
         recovery: None,
@@ -2256,6 +2407,7 @@ fn ng2() -> MissionSpec {
             apogee_at: None,
             raan_deg: None,
             launch_azimuth_deg: None,
+            first_stage_drop: None,
             northbound: false,
         },
         // Blue Origin: Jacklyn 375 miles downrange; a three-engine reentry burn from T+6:48 to
@@ -2357,6 +2509,7 @@ fn ng3() -> MissionSpec {
             apogee_at: None,
             raan_deg: None,
             launch_azimuth_deg: None,
+            first_stage_drop: None,
             northbound: false,
         },
         // Blue Origin gives no position for Jacklyn this time and lists no boostback: the ship
@@ -2442,6 +2595,7 @@ fn weather(id: &str) -> Option<Sounding> {
         "cygnus-ng-24" => include_str!("../data/weather/cygnus-ng-24.json"),
         "crew-12" => include_str!("../data/weather/crew-12.json"),
         "crs-34" => include_str!("../data/weather/crs-34.json"),
+        "alos-4" => include_str!("../data/weather/alos-4.json"),
         "htv-x1" => include_str!("../data/weather/htv-x1.json"),
         _ => return None,
     };
@@ -2650,6 +2804,19 @@ fn published(id: &str) -> Option<PublishedTimeline> {
             ],
         ),
         // JAXA's launch-day sequence (quick-look), and its 19 October plan for the deorbit burn.
+        // As flown, from JAXA's report to MEXT.
+        "alos-4" => (
+            "JAXA",
+            &[
+                ("sideBoosterSep", 116.0),
+                ("fairingSep", 207.0),
+                ("meco", 300.0),
+                ("stageSep", 308.0),
+                ("ses1", 321.0),
+                ("seco1", 973.0),
+                ("burnEnd", 6_393.0),
+            ],
+        ),
         "htv-x1" => (
             "JAXA",
             &[
