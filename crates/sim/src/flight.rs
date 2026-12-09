@@ -11,7 +11,7 @@ use crate::frames::{
 };
 use crate::gravity::GravityModel;
 use crate::guidance::{self, Frame, InsertionTarget, UpperStage};
-use crate::mission::{BoosterRecovery, BurnGoal, BurnPlan, BurnTrigger, LandingTarget, MissionSpec};
+use crate::mission::{BoosterRecovery, BurnGoal, BurnPlan, BurnTrigger, LandingTarget, MissionSpec, TargetOrbit};
 use crate::orbit::{self, Elements};
 use crate::record::{
     BodyInfo, BodyKind, Event, FIELDS, Landing, Part, Peak, RunInfo, Shape, SimResult, Snapshot, Summary, Track,
@@ -20,6 +20,7 @@ use crate::record::{
 use crate::time::Epoch;
 use crate::vehicle::DragCurve;
 use glam::DVec3;
+use std::cell::Cell;
 use std::f64::consts::PI;
 
 /// Integration step through powered and atmospheric flight, s.
@@ -48,7 +49,9 @@ struct Plan<'m> {
     r0: DVec3,
     /// Launch azimuth relative to the rotating Earth (what the pitch-over aims along), rad.
     azimuth: f64,
-    target: InsertionTarget,
+    /// Re-aimed as the guidance learns where cutoff will be (see `retarget`).
+    target: Cell<InsertionTarget>,
+    inclination_reachable: bool,
     /// First-stage propellant kept for recovery, kg.
     reserve: f64,
     warnings: Vec<String>,
@@ -217,7 +220,124 @@ enum Stage {
     Landing(u32),
 }
 
+/// Lowest perigee a mission may target, km: below it an orbit decays within a revolution or so.
+const MIN_PERIGEE_KM: f64 = 120.0;
+
+/// Osculating less mean perigee and apogee heights (km) and inclination (deg) at `s`: how far
+/// a height or inclination given as a catalogue would give it moves when aimed at osculating
+/// from here. Zero where SGP4 doesn't apply.
+fn mean_offset(s: &State) -> [f64; 3] {
+    orbit::mean_elements(s.r, s.v).map_or([0.0; 3], |mean| {
+        let osc = Elements::from_state(s.r, s.v);
+        [
+            osc.perigee_km - mean.perigee_km,
+            osc.apogee_km - mean.apogee_km,
+            osc.inclination - mean.inclination,
+        ]
+    })
+}
+
+/// What the insertion guidance and the pitch-over aim at for a target orbit.
+struct Aim {
+    target: InsertionTarget,
+    /// Launch azimuth relative to the rotating Earth, rad.
+    azimuth: f64,
+    /// The inclination is below the pad's latitude; the plane is the nearest one there is.
+    unreachable: bool,
+}
+
+/// Aims at `o` as if its elements were osculating at cutoff, which `Plan::retarget` refines.
+fn aim(o: &TargetOrbit, r0: DVec3) -> Result<Aim, String> {
+    let rp = R_EQ + o.perigee_km * 1000.0;
+    let ra = R_EQ + o.apogee_km * 1000.0;
+    let r_ins = (R_EQ + o.insertion_km.unwrap_or(o.perigee_km) * 1000.0).clamp(rp, ra);
+    let (v_ins, climb) =
+        orbit::conditions_at_radius(rp, ra, r_ins, MU_EARTH).ok_or("The insertion height isn't on the target orbit")?;
+    let fpa = if o.insertion_before_perigee { -climb } else { climb };
+
+    // The plane through the pad at liftoff with the target inclination (spherical Earth,
+    // geocentric latitude): sin β = cos i / cos φ.
+    let lat_c = (r0.z / r0.length()).asin();
+    let inc = o.inclination_deg.to_radians();
+    let ratio = inc.cos() / lat_c.cos();
+    let mut beta = ratio.clamp(-1.0, 1.0).asin();
+    if !o.northbound {
+        beta = PI - beta;
+    }
+    let up = r0.normalize();
+    let east = DVec3::Z.cross(up).normalize();
+    let north = up.cross(east);
+    let dir = east * beta.sin() + north * beta.cos();
+    let normal = up.cross(dir).normalize();
+    // Aim the pitch-over so the ground-relative velocity, plus the pad's own eastward speed,
+    // points along the plane at orbital speed.
+    let v_pad = OMEGA_EARTH * r0.x.hypot(r0.y);
+    Ok(Aim {
+        target: InsertionTarget {
+            radius: r_ins,
+            fpa,
+            energy: orbit::energy_of(rp, ra, MU_EARTH),
+            normal,
+            mu: MU_EARTH,
+        },
+        azimuth: (v_ins * beta.sin() - v_pad).atan2(v_ins * beta.cos()),
+        unreachable: ratio.abs() > 1.0,
+    })
+}
+
 impl<'m> Plan<'m> {
+    /// Moves the insertion target so the orbit's mean elements, rather than its osculating ones
+    /// at cutoff, come out as the mission gives them: the target becomes the osculating state of
+    /// those mean elements at the cutoff the guidance has just predicted. Where SGP4 doesn't apply
+    /// the target stays osculating.
+    fn retarget(&self, p: &guidance::Prediction) {
+        if !p.reached {
+            return;
+        }
+        let Some(now) = orbit::mean_elements(p.state.r, p.state.v) else {
+            return;
+        };
+        let o = &self.m.orbit;
+        let (rp, ra) = (R_EQ + o.perigee_km * 1000.0, R_EQ + o.apogee_km * 1000.0);
+        let a = 0.5 * (rp + ra);
+        let e = (ra - rp) / (ra + rp);
+        // Where along the orbit cutoff falls: at perigee unless an insertion height is given.
+        let nu = o.insertion_km.map_or(0.0, |km| {
+            let r = (R_EQ + km * 1000.0).clamp(rp, ra);
+            let nu = if e > 1e-9 {
+                ((a * (1.0 - e * e) / r - 1.0) / e).clamp(-1.0, 1.0).acos()
+            } else {
+                0.0
+            };
+            if o.insertion_before_perigee { -nu } else { nu }
+        });
+        let u = (now.arg_perigee + now.true_anomaly).to_radians();
+        let mean = Elements {
+            semi_major_axis: a,
+            eccentricity: e,
+            // Unless it's out of reach from the pad, when the plane is the nearest one there is.
+            inclination: if self.inclination_reachable {
+                o.inclination_deg
+            } else {
+                now.inclination
+            },
+            raan: now.raan,
+            arg_perigee: (u - nu).to_degrees(),
+            true_anomaly: nu.to_degrees(),
+            ..now
+        };
+        let Some((r, v)) = orbit::osculating_state(&mean) else {
+            return;
+        };
+        self.target.set(InsertionTarget {
+            radius: r.length(),
+            fpa: (r.dot(v) / (r.length() * v.length())).asin(),
+            energy: 0.5 * v.length_squared() - MU_EARTH / r.length(),
+            normal: r.cross(v).normalize(),
+            mu: MU_EARTH,
+        });
+    }
+
     fn new(m: &'m MissionSpec) -> Result<Self, String> {
         let v = &m.vehicle;
         if v.stages.len() != 2 {
@@ -242,50 +362,17 @@ impl<'m> Plan<'m> {
         if o.apogee_km < o.perigee_km {
             return Err("The target apogee is below the perigee".into());
         }
-        if o.perigee_km < 120.0 {
+        if o.perigee_km < MIN_PERIGEE_KM {
             return Err("The target perigee is too low to stay in orbit (under 120 km)".into());
         }
-        let rp = R_EQ + o.perigee_km * 1000.0;
-        let ra = R_EQ + o.apogee_km * 1000.0;
-        let r_ins = (R_EQ + o.insertion_km.unwrap_or(o.perigee_km) * 1000.0).clamp(rp, ra);
-        let (v_ins, climb) = orbit::conditions_at_radius(rp, ra, r_ins, MU_EARTH)
-            .ok_or("The insertion height isn't on the target orbit")?;
-        let fpa = if o.insertion_before_perigee { -climb } else { climb };
-
-        // The plane through the pad at liftoff with the target inclination (spherical Earth,
-        // geocentric latitude): sin β = cos i / cos φ.
-        let lat_c = (r0.z / r0.length()).asin();
-        let inc = o.inclination_deg.to_radians();
-        let mut ratio = inc.cos() / lat_c.cos();
-        if ratio.abs() > 1.0 {
+        let aim = aim(o, r0)?;
+        if aim.unreachable {
             warnings.push(format!(
                 "{:.1}° can't be reached directly from {:.1}° latitude; flying the lowest reachable inclination instead",
                 o.inclination_deg,
-                lat_c.to_degrees().abs()
+                (r0.z / r0.length()).asin().to_degrees().abs()
             ));
-            ratio = ratio.clamp(-1.0, 1.0);
         }
-        let mut beta = ratio.asin();
-        if !o.northbound {
-            beta = PI - beta;
-        }
-        let up = r0.normalize();
-        let east = DVec3::Z.cross(up).normalize();
-        let north = up.cross(east);
-        let dir = east * beta.sin() + north * beta.cos();
-        let normal = up.cross(dir).normalize();
-        // Aim the pitch-over so the ground-relative velocity, plus the pad's own eastward speed,
-        // points along the plane at orbital speed.
-        let v_pad = OMEGA_EARTH * r0.x.hypot(r0.y);
-        let azimuth = (v_ins * beta.sin() - v_pad).atan2(v_ins * beta.cos());
-
-        let target = InsertionTarget {
-            radius: r_ins,
-            fpa,
-            energy: orbit::energy_of(rp, ra, MU_EARTH),
-            normal,
-            mu: MU_EARTH,
-        };
         let reserve = m
             .recovery
             .as_ref()
@@ -296,8 +383,9 @@ impl<'m> Plan<'m> {
             env,
             site,
             r0,
-            azimuth,
-            target,
+            azimuth: aim.azimuth,
+            target: Cell::new(aim.target),
+            inclination_reachable: !aim.unreachable,
             reserve,
             warnings,
         })
@@ -456,13 +544,14 @@ impl<'m> Plan<'m> {
         if !fairing_on && let Some(f) = up.fairing.take() {
             up.cfg.fixed_mass -= f.mass;
         }
-        let frame = prev.map_or_else(|| Frame::new(s.r, self.target.normal, t), |p| p.0);
+        let target = self.target.get();
+        let frame = prev.map_or_else(|| Frame::new(s.r, target.normal, t), |p| p.0);
         let problem = guidance::Problem {
             env: &self.env,
             stage: &up,
             booster: Some(&leg),
             frame: &frame,
-            target: &self.target,
+            target: &target,
             h: GUIDANCE_CYCLE,
         };
         let usable = State {
@@ -473,6 +562,7 @@ impl<'m> Plan<'m> {
             Some((_, x)) => guidance::solve(&problem, x, t, usable, 2),
             None => guidance::initial_solve(&problem, t, usable),
         };
+        self.retarget(&sol.prediction);
         (frame, sol.x)
     }
 
@@ -884,15 +974,14 @@ impl<'m> Plan<'m> {
         }
 
         // Closed-loop insertion, carrying on with the first stage's plan if it had one.
-        let frame = st1
-            .guidance
-            .map_or_else(|| Frame::new(s.r, self.target.normal, t), |g| g.0);
+        let mut target = self.target.get();
+        let frame = st1.guidance.map_or_else(|| Frame::new(s.r, target.normal, t), |g| g.0);
         let problem = guidance::Problem {
             env: &self.env,
             stage: &up,
             booster: None,
             frame: &frame,
-            target: &self.target,
+            target: &target,
             h: GUIDANCE_CYCLE,
         };
         let mut sol = match st1.guidance {
@@ -905,13 +994,16 @@ impl<'m> Plan<'m> {
             if t >= next_update {
                 next_update = t + GUIDANCE_CYCLE;
                 if sol.prediction.t - t > GUIDANCE_FREEZE {
+                    // Re-aim from the last prediction, then solve for the new aim.
+                    self.retarget(&sol.prediction);
+                    target = self.target.get();
                     sol = guidance::solve(
                         &guidance::Problem {
                             env: &self.env,
                             stage: &up,
                             booster: None,
                             frame: &frame,
-                            target: &self.target,
+                            target: &target,
                             h: GUIDANCE_CYCLE,
                         },
                         sol.x,
@@ -938,7 +1030,7 @@ impl<'m> Plan<'m> {
             }
             let cmd = Command::burn(up.engines, up.throttle(&s), frame.steering(sol.x));
             record_if_due(&self.env, Some(&mut out.tracks[upper]), &up.cfg, &cmd, t, &s);
-            let (next, h, hit) = guidance::step_to_energy(&self.env, &up.cfg, &cmd, t, &s, 0.1, &self.target);
+            let (next, h, hit) = guidance::step_to_energy(&self.env, &up.cfg, &cmd, t, &s, 0.1, &target);
             s = next;
             t += h;
             if hit {
@@ -958,7 +1050,7 @@ impl<'m> Plan<'m> {
         }
         let after = Command::coast(Steering::InertialPrograde);
         record(&self.env, &mut out.tracks[upper], &up.cfg, &after, t, &s);
-        let insertion = Elements::from_state(s.r, s.v);
+        let insertion = orbit::catalogued(s.r, s.v);
         let seco = self.snapshot(&up.cfg, t, &s);
         out.event(
             t,
@@ -973,9 +1065,7 @@ impl<'m> Plan<'m> {
         if !reached {
             out.summary.warnings.push(format!(
                 "The upper stage ran out of propellant {:.0} m/s short of the target orbit",
-                (2.0 * (self.target.energy - guidance::energy(&s, MU_EARTH)))
-                    .max(0.0)
-                    .sqrt()
+                (2.0 * (target.energy - guidance::energy(&s, MU_EARTH))).max(0.0).sqrt()
             ));
         }
         out.summary.seco = Some(seco);
@@ -1014,7 +1104,7 @@ impl<'m> Plan<'m> {
             && self.coast_to_trigger(&mut out, &mut leg, &BurnTrigger::At { t: deploy_at }, m.duration)
         {
             let Leg { t, s, .. } = leg;
-            let el = Elements::from_state(s.r, s.v);
+            let el = orbit::catalogued(s.r, s.v);
             let n = m.payload.count.max(1);
             let gap = if n > 1 {
                 m.deploy_duration.max(0.0) / (n - 1) as f64
@@ -1178,18 +1268,29 @@ impl<'m> Plan<'m> {
                 Box::new(move |s: &State, _: &Steering| metric(s)),
             )
         };
+        // Heights that leave the stage in orbit are mean ones, like the target orbit's; one that
+        // brings it down is osculating, as SGP4 has nothing to say about it.
+        let orbit_for = |km: f64| {
+            move |s: &State| {
+                if km >= MIN_PERIGEE_KM {
+                    orbit::catalogued(s.r, s.v)
+                } else {
+                    Elements::from_state(s.r, s.v)
+                }
+            }
+        };
         let (steer, metric): (Steer, Metric) = match plan.goal {
             BurnGoal::RaisePerigee { km } => fixed(
                 Steering::InertialPrograde,
-                Box::new(move |s| Elements::from_state(s.r, s.v).perigee_km - km),
+                Box::new(move |s| orbit_for(km)(s).perigee_km - km),
             ),
             BurnGoal::RaiseApogee { km } => fixed(
                 Steering::InertialPrograde,
-                Box::new(move |s| Elements::from_state(s.r, s.v).apogee_km - km),
+                Box::new(move |s| orbit_for(km)(s).apogee_km - km),
             ),
             BurnGoal::LowerPerigee { km } => fixed(
                 Steering::InertialRetrograde,
-                Box::new(move |s| km - Elements::from_state(s.r, s.v).perigee_km),
+                Box::new(move |s| km - orbit_for(km)(s).perigee_km),
             ),
             BurnGoal::RaiseEnergy { c3: target } => {
                 let g = self.env.gravity;
@@ -1203,9 +1304,16 @@ impl<'m> Plan<'m> {
                 // Velocity-to-be-gained steering: thrust along what's still missing from the
                 // velocity the target orbit has here, and cut off once a step has gained all of
                 // it along the way it pointed.
-                let (rp, ra) = (R_EQ + perigee_km * 1000.0, R_EQ + apogee_km * 1000.0);
-                let inc = inclination_deg.to_radians();
-                let to_gain = move |s: &State| orbit::required_velocity(s.r, s.v, rp, ra, inc, MU_EARTH) - s.v;
+                let to_gain = move |s: &State| {
+                    let d = if perigee_km >= MIN_PERIGEE_KM {
+                        mean_offset(s)
+                    } else {
+                        [0.0; 3]
+                    };
+                    let (rp, ra) = (R_EQ + (perigee_km + d[0]) * 1000.0, R_EQ + (apogee_km + d[1]) * 1000.0);
+                    let inc = (inclination_deg + d[2]).to_radians();
+                    orbit::required_velocity(s.r, s.v, rp, ra, inc, MU_EARTH) - s.v
+                };
                 (
                     Box::new(move |s: &State| Steering::Inertial(to_gain(s).normalize_or(s.v.normalize()))),
                     Box::new(move |s: &State, steering: &Steering| match steering {
@@ -1270,7 +1378,7 @@ impl<'m> Plan<'m> {
                 break;
             }
         }
-        let el = Elements::from_state(s.r, s.v);
+        let el = orbit::catalogued(s.r, s.v);
         let dv = engine.isp_vac * G0 * ((cfg.fixed_mass + prop0) / (cfg.fixed_mass + s.prop)).ln();
         out.event(
             start,

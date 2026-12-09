@@ -393,6 +393,7 @@ mod tests {
             perigee_km: 0.0,
             apogee_km: 0.0,
             period_min: 0.0,
+            mean: false,
         };
         let (r, v) = el.to_state(MU_EARTH);
         let mut s = State {

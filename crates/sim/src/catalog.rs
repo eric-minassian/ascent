@@ -1163,9 +1163,10 @@ impl FalconLeo {
                 perigee_km: 140.0,
                 apogee_km,
                 inclination_deg: 51.88,
-                // SECO-1 200 m above the perigee, some 3° past it, brings the apogee and SES-2 to
-                // the timelines' T+52:43 and T+52:50 (at the perigee they come 40 s later).
-                insertion_km: Some(140.2),
+                // SECO-1 570 m above the perigee, some 5° past it, brings the apogee and SES-2 to
+                // within 3 s of the timelines' T+52:43 and T+52:50 (at the perigee they come 70 s
+                // later).
+                insertion_km: Some(140.57),
                 insertion_before_perigee: false,
                 northbound: true,
             },
@@ -1439,11 +1440,11 @@ fn vulcan_cert1() -> MissionSpec {
         payload: peregrine(),
         site: slc41(),
         launch_time: "2024-01-08T07:18:38Z".into(),
-        // The parking orbit: 8 km under Peregrine's 490.09 km perigee, which the injection
+        // The parking orbit: 10 km under Peregrine's 490.09 km perigee, which the injection
         // raises as it burns either side of it.
         orbit: TargetOrbit {
-            perigee_km: 482.0,
-            apogee_km: 482.0,
+            perigee_km: 479.6,
+            apogee_km: 479.6,
             inclination_deg: 30.03,
             insertion_km: None,
             insertion_before_perigee: false,
@@ -1559,8 +1560,8 @@ fn ng2() -> MissionSpec {
         // Unpublished parking orbit; the injection leaves the probes at GCAT's 199 km perigee.
         // Blue Origin's ground track runs a little south of east: the southbound side of 29.53°.
         orbit: TargetOrbit {
-            perigee_km: 198.0,
-            apogee_km: 198.0,
+            perigee_km: 201.0,
+            apogee_km: 201.0,
             inclination_deg: 29.53,
             insertion_km: None,
             insertion_before_perigee: false,

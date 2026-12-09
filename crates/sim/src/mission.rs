@@ -19,7 +19,8 @@ pub struct LaunchSite {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TargetOrbit {
-    /// Heights above the equatorial radius, km.
+    /// Heights above the equatorial radius, km, and inclination: mean elements as catalogues and
+    /// launch providers quote them wherever SGP4 applies (`orbit::catalogued`), osculating beyond.
     pub perigee_km: f64,
     pub apogee_km: f64,
     pub inclination_deg: f64,

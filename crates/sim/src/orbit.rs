@@ -1,4 +1,4 @@
-//! Two-body (osculating) orbital elements.
+//! Orbital elements: two-body (osculating) ones, and the mean ones satellite catalogues list.
 
 use crate::constants::{MU_EARTH, R_EQ};
 use crate::frames::wrap_pi;
@@ -26,6 +26,8 @@ pub struct Elements {
     pub apogee_km: f64,
     /// Orbital period, minutes (infinite when unbound).
     pub period_min: f64,
+    /// Mean elements, as a catalogue gives them (`mean_elements`), rather than osculating ones.
+    pub mean: bool,
 }
 
 impl Elements {
@@ -91,6 +93,7 @@ impl Elements {
                 f64::INFINITY
             },
             period_min: period,
+            mean: false,
         }
     }
 
@@ -114,6 +117,129 @@ impl Elements {
         };
         (rot(pos_pf), rot(vel_pf))
     }
+}
+
+/// Mean elements as a satellite catalogue lists them: the SGP4 elements (WGS-72, as for TLEs)
+/// whose prediction at epoch is this state. Osculating elements carry J2's short-period terms and
+/// J3's long-period ones, which swing a low orbit's perigee and apogee by 10 km and more around
+/// each revolution; the mean ones don't, so they're the ones to compare with catalogued orbits.
+/// The state's frame stands in for TEME, which only turns the node. Near-Earth orbits only
+/// (periods under SDP4's 225 minutes); None elsewhere or where SGP4 can't reproduce the state.
+pub fn mean_elements(r: DVec3, v: DVec3) -> Option<Elements> {
+    let geo = sgp4::WGS72;
+    let osc = Elements::from_state(r, v);
+    if osc.eccentricity >= 1.0 || osc.period_min >= 225.0 {
+        return None;
+    }
+    // Non-singular for near-circular orbits: a (Earth radii), e cos ω, e sin ω, i, Ω, ω + M.
+    let vars = |el: &Elements| {
+        let e = el.eccentricity;
+        let w = el.arg_perigee.to_radians();
+        [
+            el.semi_major_axis / 1000.0 / geo.ae,
+            e * w.cos(),
+            e * w.sin(),
+            el.inclination.to_radians(),
+            el.raan.to_radians(),
+            w + mean_anomaly(e, el.true_anomaly.to_radians()),
+        ]
+    };
+    let goal = vars(&osc);
+    let mut x = goal;
+    // Fixed-point iteration: shift the mean elements by what SGP4's prediction misses by. SGP4
+    // holds the eccentricity to at least 1e-6, so a mean orbit circular to within metres stalls
+    // short of an exact fit; a miss of 1e-5 is 60 m.
+    let mut last = f64::INFINITY;
+    for _ in 0..50 {
+        let e = x[1].hypot(x[2]);
+        let w = x[2].atan2(x[1]);
+        let (r, v) = sgp4_state(x[3], x[4], e, w, x[5] - w, x[0])?;
+        let got = vars(&Elements::from_state(r, v));
+        let mut miss = 0.0_f64;
+        for k in 0..6 {
+            let d = if k >= 3 {
+                wrap_pi(goal[k] - got[k])
+            } else {
+                goal[k] - got[k]
+            };
+            x[k] += d;
+            miss = miss.max(d.abs());
+        }
+        if miss < 1e-12 || (miss >= 0.5 * last && miss < 1e-5) {
+            let (a, e, w) = (x[0] * geo.ae * 1000.0, x[1].hypot(x[2]), x[2].atan2(x[1]));
+            return Some(Elements {
+                semi_major_axis: a,
+                eccentricity: e,
+                inclination: x[3].to_degrees(),
+                raan: x[4].rem_euclid(TAU).to_degrees(),
+                arg_perigee: w.rem_euclid(TAU).to_degrees(),
+                true_anomaly: true_anomaly(e, x[5] - w).rem_euclid(TAU).to_degrees(),
+                perigee_km: (a * (1.0 - e) - R_EQ) / 1000.0,
+                apogee_km: (a * (1.0 + e) - R_EQ) / 1000.0,
+                period_min: TAU / (geo.ke / x[0].powf(1.5)),
+                mean: true,
+            });
+        }
+        last = miss;
+    }
+    None
+}
+
+/// The state SGP4 predicts at epoch for mean elements: angles in rad, `a` in Earth radii.
+fn sgp4_state(inc: f64, raan: f64, e: f64, w: f64, m: f64, a: f64) -> Option<(DVec3, DVec3)> {
+    let geo = sgp4::WGS72;
+    let orbit = sgp4::Orbit {
+        inclination: inc,
+        right_ascension: raan,
+        eccentricity: e,
+        argument_of_perigee: w,
+        mean_anomaly: m,
+        mean_motion: geo.ke / a.powf(1.5),
+    };
+    // The epoch only matters to SDP4's deep-space terms, which aren't used here.
+    let p = sgp4::Constants::new(geo, sgp4::iau_epoch_to_sidereal_time, 0.0, 0.0, orbit)
+        .ok()?
+        .propagate(sgp4::MinutesSinceEpoch(0.0))
+        .ok()?;
+    Some((DVec3::from(p.position) * 1000.0, DVec3::from(p.velocity) * 1000.0))
+}
+
+/// The osculating state for mean elements (`mean_elements` the other way round).
+pub fn osculating_state(mean: &Elements) -> Option<(DVec3, DVec3)> {
+    let e = mean.eccentricity;
+    sgp4_state(
+        mean.inclination.to_radians(),
+        mean.raan.to_radians(),
+        e,
+        mean.arg_perigee.to_radians(),
+        mean_anomaly(e, mean.true_anomaly.to_radians()),
+        mean.semi_major_axis / 1000.0 / sgp4::WGS72.ae,
+    )
+}
+
+/// The orbit as missions give orbits: mean elements where SGP4 applies, osculating elsewhere.
+pub fn catalogued(r: DVec3, v: DVec3) -> Elements {
+    mean_elements(r, v).unwrap_or_else(|| Elements::from_state(r, v))
+}
+
+/// Mean anomaly from true anomaly (rad) on an ellipse.
+fn mean_anomaly(e: f64, nu: f64) -> f64 {
+    let ea = 2.0 * ((1.0 - e).sqrt() * (nu / 2.0).sin()).atan2((1.0 + e).sqrt() * (nu / 2.0).cos());
+    ea - e * ea.sin()
+}
+
+/// True anomaly from mean anomaly (rad) on an ellipse, solving Kepler's equation by Newton's
+/// method.
+fn true_anomaly(e: f64, m: f64) -> f64 {
+    let mut ea = m;
+    for _ in 0..30 {
+        let step = (ea - e * ea.sin() - m) / (1.0 - e * ea.cos());
+        ea -= step;
+        if step.abs() < 1e-14 {
+            break;
+        }
+    }
+    2.0 * ((1.0 + e).sqrt() * (ea / 2.0).sin()).atan2((1.0 - e).sqrt() * (ea / 2.0).cos())
 }
 
 fn rotate_z(v: DVec3, a: f64) -> DVec3 {
@@ -191,6 +317,39 @@ pub const HALF_TURN: f64 = PI;
 mod tests {
     use super::*;
 
+    /// The ISS's elements from a TLE come back from the state SGP4 predicts at its epoch, while
+    /// the osculating ones from that state are kilometres off.
+    #[test]
+    fn mean_elements_recover_a_tle() {
+        let deg = |d: f64| d.to_radians();
+        // 2 25544  51.6461 221.2784 0001413  89.1723 280.4612 15.49507896236008
+        let orbit = sgp4::Orbit::from_kozai_elements(
+            &sgp4::WGS72,
+            deg(51.6461),
+            deg(221.2784),
+            0.000_141_3,
+            deg(89.1723),
+            deg(280.4612),
+            15.495_078_96 * TAU / 1440.0,
+        )
+        .expect("valid elements");
+        let n = orbit.mean_motion;
+        let p = sgp4::Constants::new(sgp4::WGS72, sgp4::iau_epoch_to_sidereal_time, 20.5, 0.0, orbit)
+            .expect("valid orbit")
+            .propagate(sgp4::MinutesSinceEpoch(0.0))
+            .expect("propagates");
+        let (r, v) = (DVec3::from(p.position) * 1000.0, DVec3::from(p.velocity) * 1000.0);
+        let mean = mean_elements(r, v).expect("converges");
+        let a = (sgp4::WGS72.ke / n).powf(2.0 / 3.0) * sgp4::WGS72.ae * 1000.0;
+        assert!((mean.semi_major_axis - a).abs() < 1e-3, "{mean:?}");
+        assert!((mean.eccentricity - 0.000_141_3).abs() < 1e-10, "{mean:?}");
+        assert!((mean.inclination - 51.6461).abs() < 1e-8, "{mean:?}");
+        assert!((mean.raan - 221.2784).abs() < 1e-8, "{mean:?}");
+        assert!((mean.arg_perigee - 89.1723).abs() < 1e-5, "{mean:?}");
+        let osc = Elements::from_state(r, v);
+        assert!((osc.apogee_km - mean.apogee_km).abs() > 3.0, "{osc:?}");
+    }
+
     #[test]
     fn elements_round_trip() {
         let el = Elements {
@@ -203,6 +362,7 @@ mod tests {
             perigee_km: 0.0,
             apogee_km: 0.0,
             period_min: 0.0,
+            mean: false,
         };
         let (r, v) = el.to_state(MU_EARTH);
         let back = Elements::from_state(r, v);
@@ -228,6 +388,7 @@ mod tests {
             perigee_km: 0.0,
             apogee_km: 0.0,
             period_min: 0.0,
+            mean: false,
         };
         let (r, v) = el.to_state(MU_EARTH);
         let same = required_velocity(r, v, rp, ra, 36.1_f64.to_radians(), MU_EARTH);

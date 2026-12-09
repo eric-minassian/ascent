@@ -66,7 +66,7 @@ export function Telemetry() {
       </dl>
       {alt > 80_000 && orbit.e < 1 && (
         <dl className="flex flex-col gap-1 border-t pt-2">
-          <Row label="Orbit" value={`${number(orbit.perigeeKm)} × ${number(orbit.apogeeKm)}`} unit="km" />
+          <Row label="Osculating orbit" value={`${number(orbit.perigeeKm)} × ${number(orbit.apogeeKm)}`} unit="km" />
           <Row label="Inclination" value={number(orbit.inclination, 2)} unit="°" />
           <Row label="Period" value={number(orbit.periodMin, 1)} unit="min" />
         </dl>
