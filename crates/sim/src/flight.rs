@@ -177,7 +177,8 @@ struct BoosterRun {
 #[derive(Clone, Copy, PartialEq)]
 enum Stage {
     BeforeEntry,
-    Entry,
+    /// In the entry burn, holding this tilt off retrograde for the rest of it.
+    Entry(DVec3),
     Glide,
     Landing,
 }
@@ -301,7 +302,7 @@ impl<'m> Plan<'m> {
             throttle_max: s2.engine.throttle_max,
             throttle_min: s2.engine.throttle_min,
             accel_limit: v.flight_profile.upper_max_accel_g * G0,
-            fairing: Some((v.fairing.mass, v.flight_profile.fairing_separation_km * 1000.0)),
+            fairing: Some((v.fairing.mass, v.flight_profile.fairing_heating_limit)),
         }
     }
 
@@ -709,8 +710,8 @@ impl<'m> Plan<'m> {
                     );
                 }
             }
-            if let Some((mass, alt)) = up.fairing
-                && altitude(s.r) >= alt
+            if let Some((mass, limit)) = up.fairing
+                && guidance::fairing_heating(&s) <= limit
             {
                 up.cfg.fixed_mass -= mass;
                 up.fairing = None;
@@ -773,7 +774,7 @@ impl<'m> Plan<'m> {
             out.summary.outcome = "failure".into();
         }
         if let Some((mass, _)) = up.fairing.take() {
-            // Never reached the fairing altitude (a very low orbit): drop it at cutoff.
+            // Heating never fell far enough (a very low orbit): drop it at cutoff.
             up.cfg.fixed_mass -= mass;
             out.event(t, upper, "fairingSep", "Fairing separation", "");
             out.reshape(upper, t, vec![self.stage_part(1), self.payload_stack_part()]);
@@ -1259,8 +1260,12 @@ impl<'m> Plan<'m> {
         let v_rel = relative_velocity(s.r, s.v);
         let v_down = -v_rel.dot(up);
         let h_agl = (alt - ground).max(0.1);
-        let g_loc = self.env.gravity.acceleration(s.r).length();
-        let a_vert = v_down * v_down / (2.0 * h_agl) + g_loc;
+        // Drag does much of the braking low down (about 2 g at 3 km and 360 m/s); the engine
+        // supplies only the rest.
+        let (deriv, diag) = evaluate(&self.env, cfg, &Command::coast(Steering::Retrograde), t, s);
+        let a_aero = deriv.dv - diag.gravity;
+        let g_loc = diag.gravity.length();
+        let a_vert = v_down * v_down / (2.0 * h_agl) + g_loc - a_aero.dot(up);
         let t_go = (2.0 * h_agl / v_down.max(0.5)).max(0.5);
         let v_h = v_rel + up * v_down;
         let mut a_h = -v_h * (2.0 / t_go);
@@ -1271,8 +1276,11 @@ impl<'m> Plan<'m> {
             let e = ecef_to_eci(d - up_t * d.dot(up_t), self.env.theta(t));
             a_h = -e * (6.0 / (t_go * t_go)) - v_h * (4.0 / t_go);
         }
-        // Gimbal and attitude keep the thrust within about 15° of vertical.
-        let max_h = a_vert * 0.27;
+        a_h -= a_aero - up * a_aero.dot(up);
+        let a_vert = a_vert.max(0.0);
+        // The burn starts close to retrograde (the booster comes in at 50-60° below the horizon)
+        // and stands up as the drift dies: allow up to 35° off vertical.
+        let max_h = a_vert * 0.7;
         if a_h.length() > max_h {
             a_h = a_h.normalize() * max_h;
         }
@@ -1307,20 +1315,20 @@ impl<'m> Plan<'m> {
                 Stage::BeforeEntry => {
                     match &rec.entry_burn {
                         Some(eb) if v_down > 0.0 && alt <= eb.start_km * 1000.0 && v_rel.length() > eb.end_speed => {
-                            stage = Stage::Entry
+                            stage = Stage::Entry(DVec3::ZERO)
                         }
                         None if v_down > 0.0 && alt < 70_000.0 => stage = Stage::Glide,
                         _ => {}
                     }
                     Command::coast(Steering::Retrograde)
                 }
-                Stage::Entry => {
+                Stage::Entry(tilt) => {
                     let eb = rec.entry_burn.as_ref().expect("entry stage has a burn");
                     if v_rel.length() <= eb.end_speed || s.prop <= 0.0 {
                         stage = Stage::Glide;
                         Command::coast(Steering::Retrograde)
                     } else {
-                        Command::burn(eb.engines, 1.0, Steering::Retrograde)
+                        Command::burn(eb.engines, 1.0, Steering::RetrogradeWithTilt(tilt))
                     }
                 }
                 Stage::Glide => {
@@ -1339,8 +1347,7 @@ impl<'m> Plan<'m> {
             let h = match stage {
                 Stage::BeforeEntry if alt > 40_000.0 => 1.0,
                 Stage::BeforeEntry | Stage::Glide => 0.25,
-                Stage::Entry => 0.1,
-                Stage::Landing => 0.1,
+                Stage::Entry(_) | Stage::Landing => 0.1,
             };
             let (step, _) = dynamics::step_to_depletion(cfg, &cmd, &s, h, 0.0);
             let step = if step <= 1e-9 { h } else { step };
@@ -1354,6 +1361,31 @@ impl<'m> Plan<'m> {
             t += step;
         }
         (t, s.r)
+    }
+
+    /// The tilt off retrograde to hold for the rest of the entry burn so the booster comes down on
+    /// the target, given the `miss` with none. The burn is the last big lever on where it lands:
+    /// thin air lets the booster point well off its velocity, and the glide that follows has only
+    /// a few kilometres of authority. Drag below takes back much of the sideways velocity, so the
+    /// gain comes from flying the rest of the descent with a trial tilt rather than a formula.
+    fn entry_tilt(
+        &self,
+        rec: &BoosterRecovery,
+        cfg: &BodyConfig,
+        target: &Target,
+        now: (f64, State),
+        miss: DVec3,
+        (ignite_agl, ground): (f64, f64),
+    ) -> DVec3 {
+        const TRIAL: f64 = 0.05;
+        const MAX_TILT: f64 = 0.35;
+        let dir = -miss.normalize();
+        let (tl, rl) = self.predict_landing(rec, cfg, now, Stage::Entry(dir * TRIAL), ignite_agl, ground);
+        let moved = (miss - self.miss_vector(target, tl, rl, now.0)).dot(-dir);
+        if moved <= 1.0 {
+            return DVec3::ZERO;
+        }
+        dir * (miss.length() / moved * TRIAL).min(MAX_TILT)
     }
 
     /// Horizontal miss of an inertial impact point at `t_impact` from the target, expressed as an
@@ -1380,7 +1412,6 @@ impl<'m> Plan<'m> {
     ) -> BoosterRun {
         let v = &self.m.vehicle;
         let s1 = &v.stages[0];
-        let engine = &s1.engine;
         let cfg = self.booster_config();
         let ld = v.booster_lift_to_drag;
         let target = guided.map(|g| g.0);
@@ -1411,6 +1442,7 @@ impl<'m> Plan<'m> {
         let mut next_stop_check = f64::NEG_INFINITY;
         let mut landing_armed = false;
         let mut ignition_agl = None;
+        let mut entry_tilt = DVec3::ZERO;
 
         for _ in 0..400_000 {
             let (_, _, alt, _, _, up) = local_frame(s.r);
@@ -1458,17 +1490,24 @@ impl<'m> Plan<'m> {
 
             // Re-aim from a fresh prediction of where the rest of the recovery comes down.
             if let Some(tg) = &target {
-                let every = if alt > 40_000.0 { 2.0 } else { 1.0 };
+                let every = if alt > 40_000.0 && phase != Phase::Entry {
+                    2.0
+                } else {
+                    1.0
+                };
                 if t - last_predict >= every && phase != Phase::Landing {
                     last_predict = t;
                     let stage = match phase {
                         Phase::Flip | Phase::Boostback | Phase::Descent => Stage::BeforeEntry,
-                        Phase::Entry => Stage::Entry,
+                        Phase::Entry => Stage::Entry(DVec3::ZERO),
                         Phase::Glide | Phase::Landing => Stage::Glide,
                     };
                     let (tl, rl) = self.predict_landing(rec, &cfg, (t, s), stage, ignite_ref, ground);
                     t_land = tl;
                     miss = self.miss_vector(tg, tl, rl, t);
+                    if phase == Phase::Entry && miss.length() > 1.0 {
+                        entry_tilt = self.entry_tilt(rec, &cfg, tg, (t, s), miss, (ignite_ref, ground));
+                    }
                 }
             }
             let t_go = (t_land - t).max(1.0);
@@ -1542,18 +1581,7 @@ impl<'m> Plan<'m> {
                         ));
                         phase = Phase::Glide;
                     } else {
-                        let thrust = engine.thrust(1.0, atm.pressure) * eb.engines as f64;
-                        let tilt = if target.is_some() {
-                            let tilt = -miss * 3.0 / (t_go * t_go) / (thrust / mass);
-                            if tilt.length() > 0.08 {
-                                tilt.normalize() * 0.08
-                            } else {
-                                tilt
-                            }
-                        } else {
-                            DVec3::ZERO
-                        };
-                        cmd = Command::burn(eb.engines, 1.0, Steering::RetrogradeWithTilt(tilt));
+                        cmd = Command::burn(eb.engines, 1.0, Steering::RetrogradeWithTilt(entry_tilt));
                     }
                 }
                 Phase::Glide => {
@@ -1861,28 +1889,95 @@ mod tests {
     }
 
     #[test]
-    fn falcon9_starlink_reaches_its_orbit_and_lands() {
-        let r = run("starlink-6");
-        let s = &r.summary;
-        println!("{}", serde_json::to_string_pretty(s).unwrap());
-        for e in &r.events {
-            println!("T+{:>8.1}  {:<24} {}", e.t, e.label, e.detail);
+    fn every_preset_reaches_its_orbit_and_lands_on_its_ship() {
+        for m in catalog::missions() {
+            let r = simulate(&m).expect("simulates");
+            let s = &r.summary;
+            let ins = s.insertion.as_ref().expect("reaches orbit");
+            let o = &m.orbit;
+            assert!(
+                (ins.perigee_km - o.perigee_km).abs() < 2.0,
+                "{} perigee {}",
+                m.id,
+                ins.perigee_km
+            );
+            assert!(
+                (ins.apogee_km - o.apogee_km).abs() < 2.0,
+                "{} apogee {}",
+                m.id,
+                ins.apogee_km
+            );
+            assert!(
+                (ins.inclination - o.inclination_deg).abs() < 0.05,
+                "{} inclination {}",
+                m.id,
+                ins.inclination
+            );
+            let landing = s.landing.as_ref().expect("recovers the booster");
+            assert!(landing.success, "{} landing {landing:?}", m.id);
+            if let Some(BoosterRecovery {
+                target: LandingTarget::DroneShip {
+                    downrange_km: Some(km), ..
+                },
+                ..
+            }) = &m.recovery
+            {
+                assert!((landing.downrange_km - km).abs() < 1.0, "{} landed {landing:?}", m.id);
+            }
+            assert_eq!(s.outcome, "success", "{} warnings {:?}", m.id, s.warnings);
         }
-        let ins = s.insertion.as_ref().unwrap();
-        let o = catalog::mission("starlink-6").unwrap().orbit;
-        assert!(
-            (ins.perigee_km - o.perigee_km).abs() < 2.0,
-            "perigee {}",
-            ins.perigee_km
-        );
-        assert!((ins.apogee_km - o.apogee_km).abs() < 2.0, "apogee {}", ins.apogee_km);
-        assert!(
-            (ins.inclination - o.inclination_deg).abs() < 0.05,
-            "inclination {}",
-            ins.inclination
-        );
-        let landing = s.landing.as_ref().unwrap();
-        assert!(landing.success, "landing {landing:?}");
-        assert_eq!(s.outcome, "success");
+    }
+
+    /// SpaceX's published timelines for these flights, s after liftoff: MECO, stage separation,
+    /// second-stage ignition, fairing separation, entry burn, landing burn, landing, SECO-1.
+    const TIMELINES: [(&str, [f64; 8]); 4] = [
+        (
+            "starlink-10-50",
+            [146.0, 149.0, 156.0, 179.0, 360.0, 476.0, 499.0, 520.0],
+        ),
+        (
+            "starlink-6-100",
+            [144.0, 148.0, 156.0, 177.0, 368.0, 475.0, 500.0, 520.0],
+        ),
+        (
+            "starlink-17-52",
+            [145.0, 149.0, 156.0, 177.0, 359.0, 477.0, 499.0, 520.0],
+        ),
+        (
+            "starlink-15-18",
+            [146.0, 149.0, 156.0, 178.0, 361.0, 478.0, 500.0, 519.0],
+        ),
+    ];
+
+    #[test]
+    fn starlink_presets_follow_the_published_timelines() {
+        const KINDS: [&str; 8] = [
+            "meco",
+            "stageSep",
+            "ses1",
+            "fairingSep",
+            "entryBurn",
+            "landingBurn",
+            "landing",
+            "seco1",
+        ];
+        // Ascent events are set by the vehicle and hold to a few seconds; the booster's descent
+        // also depends on each flight's trajectory and drone-ship position.
+        const TOLERANCE: [f64; 8] = [3.0, 3.0, 3.0, 6.0, 20.0, 15.0, 15.0, 5.0];
+        for (id, times) in TIMELINES {
+            let r = run(id);
+            for ((kind, want), tol) in KINDS.iter().zip(times).zip(TOLERANCE) {
+                let got = r
+                    .events
+                    .iter()
+                    .find(|e| e.kind == *kind)
+                    .unwrap_or_else(|| panic!("{id}: no {kind} event"))
+                    .t;
+                assert!(
+                    (got - want).abs() <= tol,
+                    "{id}: {kind} at T+{got:.1}, published T+{want}"
+                );
+            }
+        }
     }
 }

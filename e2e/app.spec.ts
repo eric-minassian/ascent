@@ -17,7 +17,7 @@ test('simulates the default mission and plays it back', async ({ page }) => {
 
   await page.getByRole('tab', { name: 'Events' }).click();
   await page.getByRole('button', { name: /Payload deployment/ }).click();
-  await expect(page.getByTestId('clock')).toHaveText(/T\+00:5\d:\d\d/);
+  await expect(page.getByTestId('clock')).toHaveText(/T\+01:03:\d\d/);
   await expect(page.getByLabel('Telemetry').getByText('Coasting')).toBeVisible();
   expect(errors).toEqual([]);
 });

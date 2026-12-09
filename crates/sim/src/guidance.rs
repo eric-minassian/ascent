@@ -34,8 +34,16 @@ pub struct UpperStage {
     pub throttle_min: f64,
     /// Acceleration limit, m/s^2.
     pub accel_limit: f64,
-    /// Fairing still attached: (mass, separation altitude m).
+    /// Fairing still attached: (mass, heating limit for jettison W/m²).
     pub fairing: Option<(f64, f64)>,
+}
+
+/// Free-molecular heating on a surface facing the flow, ½ρv³ (W/m²): what payload fairings are
+/// kept on for.
+pub fn fairing_heating(s: &State) -> f64 {
+    let alt = crate::frames::ecef_to_geodetic(s.r).alt;
+    let v = crate::frames::relative_velocity(s.r, s.v).length();
+    0.5 * crate::atmosphere::ussa76(alt).density * v * v * v
 }
 
 impl UpperStage {
@@ -168,8 +176,8 @@ pub fn predict(p: &Problem, x: [f64; 4], t0: f64, s0: State) -> Prediction {
         };
     }
     for _ in 0..4000 {
-        if let Some((mass, alt)) = stage.fairing
-            && crate::frames::ecef_to_geodetic(s.r).alt >= alt
+        if let Some((mass, limit)) = stage.fairing
+            && fairing_heating(&s) <= limit
         {
             stage.cfg.fixed_mass -= mass;
             stage.fairing = None;

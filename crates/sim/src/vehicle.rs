@@ -214,8 +214,8 @@ pub struct FlightProfile {
     pub separation_delay: f64,
     /// Separation to upper-stage ignition, s.
     pub ignition_delay: f64,
-    /// Fairing separation altitude, km (free-molecular heating is low enough above it).
-    pub fairing_separation_km: f64,
+    /// The fairing is jettisoned once free-molecular heating (½ρv³) falls below this, W/m².
+    pub fairing_heating_limit: f64,
     /// Separation impulse between stages, m/s (pushers).
     pub separation_dv: f64,
 }
@@ -231,7 +231,7 @@ impl Default for FlightProfile {
             meco_altitude_km: 65.0,
             separation_delay: 3.0,
             ignition_delay: 7.0,
-            fairing_separation_km: 110.0,
+            fairing_heating_limit: 1_135.0,
             separation_dv: 1.0,
         }
     }
