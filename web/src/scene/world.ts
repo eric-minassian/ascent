@@ -304,7 +304,7 @@ export class World {
     if (!model) return;
     b.centre.copy(b.position).addScaledVector(b.axis, model.length / 2);
     const burning = t >= info.start && t <= info.end;
-    updatePlume(model, burning ? track.value('thrust', tc) : 0, track.value('alt', tc), model.radius);
+    updatePlume(model, burning ? track.value('thrust', tc) : 0, track.value('alt', tc));
     if (model.legs.length > 0) {
       // Legs swing out in the last seconds before touchdown.
       const deploy = info.endReason === 'Landed' ? (t - (info.end - 9)) / 2.5 : 0;

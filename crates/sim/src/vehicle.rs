@@ -99,6 +99,28 @@ pub struct SideBoosterSpec {
     /// motors can't throttle, so this is their grain's thrust curve. Mass flow follows thrust.
     #[serde(default)]
     pub thrust_curve: Vec<[f64; 2]>,
+    /// Nozzles canted outward from the core's axis, deg (the thrust lost is the cosine).
+    #[serde(default)]
+    pub cant_deg: f64,
+}
+
+impl SideBoosterSpec {
+    /// The thrust curve against the fraction of propellant burnt rather than of time, which is
+    /// what the propellant left in flight gives. Mass flow follows thrust, so the burnt fraction
+    /// at a time is the area under the curve so far.
+    pub fn curve_by_propellant(&self) -> Vec<[f64; 2]> {
+        let c = &self.thrust_curve;
+        if c.len() < 2 {
+            return c.clone();
+        }
+        let mut area = vec![0.0];
+        for w in c.windows(2) {
+            let last = area[area.len() - 1];
+            area.push(last + 0.5 * (w[0][1] + w[1][1]) * (w[1][0] - w[0][0]));
+        }
+        let total = area[area.len() - 1].max(1e-12);
+        c.iter().zip(area).map(|(p, a)| [a / total, p[1]]).collect()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -108,6 +130,13 @@ pub struct FairingSpec {
     pub mass: f64,
     pub diameter: f64,
     pub length: f64,
+    /// The fairing covers the upper stage too and sits on the first stage (Atlas V's 5-m
+    /// fairing), rather than on top of the upper stage.
+    #[serde(default)]
+    pub encloses_upper_stage: bool,
+    /// The halves come down under parafoils to be caught or fished out, rather than falling.
+    #[serde(default)]
+    pub recovered: bool,
 }
 
 /// Drag coefficient against Mach number, on the vehicle's largest cross-section.
@@ -118,22 +147,27 @@ pub struct DragCurve {
     pub points: Vec<[f64; 2]>,
 }
 
+/// Linear interpolation through (x, y) points in increasing x, held flat past either end; 0 with
+/// no points.
+pub fn interpolate(points: &[[f64; 2]], x: f64) -> f64 {
+    let Some(first) = points.first() else {
+        return 0.0;
+    };
+    if x <= first[0] {
+        return first[1];
+    }
+    for w in points.windows(2) {
+        let ([x0, y0], [x1, y1]) = (w[0], w[1]);
+        if x <= x1 {
+            return y0 + (y1 - y0) * (x - x0) / (x1 - x0);
+        }
+    }
+    points[points.len() - 1][1]
+}
+
 impl DragCurve {
     pub fn cd(&self, mach: f64) -> f64 {
-        let p = &self.points;
-        if p.is_empty() {
-            return 0.0;
-        }
-        if mach <= p[0][0] {
-            return p[0][1];
-        }
-        for w in p.windows(2) {
-            let ([m0, c0], [m1, c1]) = (w[0], w[1]);
-            if mach <= m1 {
-                return c0 + (c1 - c0) * (mach - m0) / (m1 - m0);
-            }
-        }
-        p[p.len() - 1][1]
+        interpolate(&self.points, mach)
     }
 
     pub fn constant(cd: f64) -> Self {
@@ -158,7 +192,8 @@ pub struct VehicleSpec {
     pub fairing: FairingSpec,
     /// Drag of the whole vehicle flying nose first.
     pub ascent_drag: DragCurve,
-    /// Drag of a recovered first stage falling engines first (grid fins out).
+    /// Drag of a first stage built to fly back, falling engines first (grid fins out). Only
+    /// these boosters can be recovered.
     #[serde(default)]
     pub booster_descent_drag: Option<DragCurve>,
     /// Lift-to-drag ratio the recovered booster can trim to with its grid fins.
@@ -200,11 +235,23 @@ pub struct FlightProfile {
     pub pitch_kick_time: f64,
     /// How long the kick takes, s.
     pub pitch_kick_duration: f64,
+    /// Pitch-over angle, deg, when the vehicle's open-loop program is known; otherwise it's
+    /// solved so the gravity turn reaches the cutoff altitude.
+    #[serde(default)]
+    pub pitch_kick_deg: Option<f64>,
+    /// Closed-loop guidance takes over the first stage this long after strap-on separation (or
+    /// liftoff, without strap-ons), s. Without it the first stage flies a gravity turn to cutoff.
+    #[serde(default)]
+    pub booster_guidance_after: Option<f64>,
     /// First-stage throttle schedule as (time after liftoff, throttle) steps, e.g. a bucket
     /// through max-Q. Empty means full throttle.
     pub throttle_schedule: Vec<[f64; 2]>,
     /// First-stage acceleration limit, g (throttles down near burnout).
     pub max_accel_g: f64,
+    /// First-stage acceleration limit while the fairing is still on, g: Atlas V's 500 series
+    /// holds 2.5 g until it drops the fairing during the booster phase.
+    #[serde(default)]
+    pub max_accel_g_with_fairing: Option<f64>,
     /// Upper-stage acceleration limit, g.
     pub upper_max_accel_g: f64,
     /// Altitude the kick is tuned to reach at first-stage cutoff, km. The kick angle is solved
@@ -225,8 +272,11 @@ impl Default for FlightProfile {
         Self {
             pitch_kick_time: 10.0,
             pitch_kick_duration: 8.0,
+            pitch_kick_deg: None,
+            booster_guidance_after: None,
             throttle_schedule: Vec::new(),
             max_accel_g: 6.0,
+            max_accel_g_with_fairing: None,
             upper_max_accel_g: 6.0,
             meco_altitude_km: 65.0,
             separation_delay: 3.0,

@@ -5,9 +5,11 @@
 //!
 //! The optional patch is merged into the mission's JSON first, to try parameters without editing
 //! the catalog: `'{"vehicle": {"flightProfile": {"mecoAltitudeKm": 65}}}'`.
+//!
+//! `TRACE=<seconds>` also prints the launch vehicle's state at that interval through the ascent.
 
 use ascent_sim::catalog;
-use ascent_sim::record::field;
+use ascent_sim::record::{BodyKind, field};
 use serde_json::Value;
 
 /// Merges `patch` into `base`: objects key by key, anything else replaced.
@@ -73,8 +75,23 @@ fn main() {
         });
         println!("T+{:7.1}  {:<28} {:<44} {}", e.t, e.label, state, e.detail);
     }
+    if let Some(step) = std::env::var("TRACE").ok().and_then(|v| v.parse::<f64>().ok()) {
+        let names = ["alt", "speed", "q", "throttle", "accel", "mass", "prop", "fpa"];
+        let cols: Vec<usize> = names.iter().map(|n| field(n)).collect();
+        println!("\n{:>7} {}", "t", names.map(|n| format!("{n:>10}")).join(""));
+        let track = &result.tracks[0];
+        let mut next = 0.0;
+        for r in 0..track.len() / stride {
+            let x = &track[r * stride..(r + 1) * stride];
+            if x[0] + 1e-9 >= next {
+                next = x[0] + step;
+                let row: String = cols.iter().map(|&c| format!("{:>10.2}", x[c])).collect();
+                println!("{:>7.1} {row}", x[0]);
+            }
+        }
+    }
     // Booster apogee.
-    if let Some(b) = result.bodies.iter().position(|b| b.name.contains("booster")) {
+    if let Some(b) = result.bodies.iter().position(|b| b.kind == BodyKind::Booster) {
         let track = &result.tracks[b];
         let best =
             (0..track.len() / stride).max_by(|&a, &c| track[a * stride + alt].total_cmp(&track[c * stride + alt]));

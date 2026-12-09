@@ -155,13 +155,16 @@ function satellite(part: Part): THREE.Group {
 }
 
 /**
- * A unit exhaust plume hanging below the nozzle (apex at the origin, widening to y = −1), white-hot
- * at the nozzle and fading out downstream. Additive blending turns the fade into transparency.
+ * A unit exhaust plume hanging below the nozzles (from y = 0 down to y = −1, radius 1 at the
+ * nozzles), white-hot at the top and fading out downstream; additive blending turns the fade into
+ * transparency. At sea level the air pinches it into a column that narrows downstream; its morph
+ * target is the near-vacuum shape, fanning out to several times the vehicle's width.
  */
 const plumeGeometry = (() => {
-  const g = new THREE.CylinderGeometry(1, 0.12, 1, 32, 12, true).translate(0, -0.5, 0);
+  const g = new THREE.CylinderGeometry(1, 0.55, 1, 32, 12, true).translate(0, -0.5, 0);
   const position = g.getAttribute('position');
   const colors = new Float32Array(position.count * 3);
+  const vacuum = new Float32Array(position.count * 3);
   const hot = new THREE.Color(0xfff4dc);
   const cool = new THREE.Color(0xff8a2a);
   const c = new THREE.Color();
@@ -171,8 +174,11 @@ const plumeGeometry = (() => {
       .lerp(cool, Math.min(1, f * 1.6))
       .multiplyScalar((1 - f) ** 1.6);
     colors.set([c.r, c.g, c.b], i * 3);
+    const spread = (1 + 5 * f ** 0.6) / (1 - 0.45 * f);
+    vacuum.set([position.getX(i) * spread, position.getY(i), position.getZ(i) * spread], i * 3);
   }
   g.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  g.morphAttributes.position = [new THREE.BufferAttribute(vacuum, 3)];
   return g;
 })();
 
@@ -187,7 +193,8 @@ const plumeMaterial = new THREE.MeshBasicMaterial({
 
 export interface VehicleModel {
   group: THREE.Group;
-  plume: THREE.Mesh;
+  /** One plume under the core and one under each attached strap-on, sized to its radius. */
+  plumes: { mesh: THREE.Mesh; radius: number }[];
   plumeMaterial: THREE.MeshBasicMaterial;
   /** Hinges of the landing legs, if any. */
   legs: THREE.Object3D[];
@@ -208,10 +215,15 @@ export function buildModel(parts: Part[], booster: boolean, recoverable: boolean
   const coreRadius = core[0] ? core[0].diameter / 2 : null;
   let radius = coreRadius ?? 1;
   let stageIndex = 0;
+  // Nozzles of strap-ons on the core: x, z and radius.
+  const strapOns: [number, number, number][] = [];
   for (const part of parts) {
     switch (part.kind) {
       case 'sideBoosters': {
-        group.add(sideBoosters(part, coreRadius));
+        const g = sideBoosters(part, coreRadius);
+        group.add(g);
+        if (coreRadius !== null)
+          for (const b of g.children) strapOns.push([b.position.x, b.position.z, part.diameter / 2]);
         if (coreRadius === null) {
           y = part.length;
           radius = part.diameter / 2;
@@ -263,10 +275,16 @@ export function buildModel(parts: Part[], booster: boolean, recoverable: boolean
   if (Number.isFinite(bounds.min.y)) for (const child of group.children) child.position.y -= bounds.min.y;
   y -= Math.min(0, bounds.min.y);
   const ownPlumeMaterial = plumeMaterial.clone();
-  const plume = new THREE.Mesh(plumeGeometry, ownPlumeMaterial);
-  plume.visible = false;
-  group.add(plume);
-  return { group, plume, plumeMaterial: ownPlumeMaterial, legs, length: Math.max(y, 1), radius };
+  const nozzles: [number, number, number][] = [[0, 0, coreRadius ?? radius], ...strapOns];
+  const plumes = nozzles.map(([x, z, r]) => {
+    const mesh = new THREE.Mesh(plumeGeometry, ownPlumeMaterial);
+    mesh.position.set(x, 0, z);
+    mesh.morphTargetInfluences = [0];
+    mesh.visible = false;
+    group.add(mesh);
+    return { mesh, radius: r };
+  });
+  return { group, plumes, plumeMaterial: ownPlumeMaterial, legs, length: Math.max(y, 1), radius };
 }
 
 /** Swings the landing legs out: 0 folded up against the body, 1 down and out at 30° from the axis. */
@@ -275,19 +293,19 @@ export function setLegs(model: VehicleModel, deployed: number): void {
 }
 
 /**
- * Sets the plume for the current thrust: longer with thrust, and fanning out as ambient pressure
- * falls (an under-expanded nozzle in near-vacuum makes a huge, faint plume).
+ * Sets the plumes for the current thrust, shared evenly between the core and any strap-ons:
+ * longer with thrust, and fanning out as ambient pressure falls (an under-expanded nozzle in
+ * near-vacuum makes a huge, faint plume).
  */
-export function updatePlume(model: VehicleModel, thrust: number, altitude: number, radius: number): void {
-  if (thrust <= 0) {
-    model.plume.visible = false;
-    return;
-  }
-  model.plume.visible = true;
+export function updatePlume(model: VehicleModel, thrust: number, altitude: number): void {
   const thin = Math.min(1, Math.max(0, (altitude - 5_000) / 60_000));
-  const length = (6 + Math.sqrt(thrust / 1e5) * 5) * (1 + thin * 3);
-  const width = radius * (0.95 + thin * 5);
-  model.plume.scale.set(width, length, width);
+  const each = thrust / model.plumes.length;
+  const length = (6 + Math.sqrt(each / 1e5) * 5) * (1 + thin * 3);
+  for (const { mesh, radius } of model.plumes) {
+    mesh.visible = thrust > 0;
+    mesh.scale.set(radius * 0.9, length, radius * 0.9);
+    if (mesh.morphTargetInfluences) mesh.morphTargetInfluences[0] = thin;
+  }
   // Dimmer as it spreads out in near-vacuum.
   model.plumeMaterial.color.setScalar(1 - thin * 0.6);
 }

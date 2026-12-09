@@ -143,6 +143,10 @@ struct Stage1 {
     cfg: BodyConfig,
     /// Strap-on separation, if any.
     side_sep: Option<(f64, State)>,
+    /// Fairing jettison during the first-stage burn, if any.
+    fairing_sep: Option<(f64, State)>,
+    /// The steering law in force at cutoff, when the first stage flew closed-loop.
+    guidance: Option<(Frame, [f64; 4])>,
     failure: Option<String>,
 }
 
@@ -192,6 +196,9 @@ impl<'m> Plan<'m> {
                 v.name,
                 v.stages.len()
             ));
+        }
+        if m.recovery.is_some() && v.booster_descent_drag.is_none() {
+            return Err(format!("{}'s first stage isn't built to land", v.name));
         }
         let epoch = Epoch::parse_iso(&m.launch_time)
             .ok_or_else(|| format!("Launch time {:?} isn't an ISO 8601 UTC time", m.launch_time))?;
@@ -279,7 +286,11 @@ impl<'m> Plan<'m> {
                 engine: b.engine.clone(),
                 count: b.count,
                 propellant: b.propellant * b.count as f64,
-                curve: b.thrust_curve.clone(),
+                curve: b.curve_by_propellant(),
+                axial: b.cant_deg.to_radians().cos(),
+                // Slender bodies with nose cones, like the core: the same drag coefficient over
+                // their own cross-sections.
+                area: b.count as f64 * PI * b.diameter * b.diameter / 4.0,
             }),
             drag: v.ascent_drag.clone(),
             ref_area: v.reference_area(),
@@ -302,20 +313,32 @@ impl<'m> Plan<'m> {
             throttle_max: s2.engine.throttle_max,
             throttle_min: s2.engine.throttle_min,
             accel_limit: v.flight_profile.upper_max_accel_g * G0,
+            accel_limit_with_fairing: None,
             fairing: Some((v.fairing.mass, v.flight_profile.fairing_heating_limit)),
         }
     }
 
-    fn stage1_command(&self, t: f64, s: &State, cfg: &BodyConfig, kick: f64, turning: &mut bool) -> Command {
+    fn stage1_command(
+        &self,
+        t: f64,
+        s: &State,
+        cfg: &BodyConfig,
+        kick: f64,
+        turning: &mut bool,
+        fairing_on: bool,
+    ) -> Command {
         let v = &self.m.vehicle;
         let p = &v.flight_profile;
         let s1 = &v.stages[0];
         let mass = cfg.mass(s);
-        let strap = cfg
-            .strap_ons
-            .as_ref()
-            .map_or(0.0, |so| so.engine.thrust_vac * so.level(s.aux) * so.count as f64);
-        let limit = (p.max_accel_g * G0 * mass - strap) / s1.thrust_vac();
+        let strap = cfg.strap_ons.as_ref().map_or(0.0, |so| {
+            so.engine.thrust_vac * so.level(s.aux) * so.count as f64 * so.axial
+        });
+        let max_g = match p.max_accel_g_with_fairing {
+            Some(g) if fairing_on => g.min(p.max_accel_g),
+            _ => p.max_accel_g,
+        };
+        let limit = (max_g * G0 * mass - strap) / s1.thrust_vac();
         let throttle = schedule(&p.throttle_schedule, t)
             .min(limit)
             .clamp(s1.engine.throttle_min, s1.engine.throttle_max);
@@ -350,8 +373,66 @@ impl<'m> Plan<'m> {
         Command::burn(s1.engine_count, throttle, steering)
     }
 
-    /// Flies the stack from liftoff to main engine cutoff.
-    fn fly_stage1(&self, kick: f64, mut track: Option<&mut Track>) -> Stage1 {
+    /// The first stage's remaining burn for guidance that starts before staging.
+    fn booster_leg(&self, cfg: &BodyConfig, fairing_on: bool) -> guidance::BoosterLeg {
+        let v = &self.m.vehicle;
+        let p = &v.flight_profile;
+        let s1 = &v.stages[0];
+        guidance::BoosterLeg {
+            stage: UpperStage {
+                cfg: BodyConfig {
+                    fixed_mass: cfg.fixed_mass + self.reserve,
+                    ..cfg.clone()
+                },
+                engines: s1.engine_count,
+                throttle_max: s1.engine.throttle_max,
+                throttle_min: s1.engine.throttle_min,
+                accel_limit: p.max_accel_g * G0,
+                accel_limit_with_fairing: p.max_accel_g_with_fairing.map(|g| g * G0),
+                fairing: fairing_on.then_some((v.fairing.mass, p.fairing_heating_limit)),
+            },
+            coast: p.separation_delay + p.ignition_delay,
+            upper_prop: v.stages[1].propellant,
+        }
+    }
+
+    /// Re-plans the steering law from (t, s) to insertion, through the rest of the first-stage
+    /// burn; warm-started from `prev` when there is one.
+    fn guide_booster(
+        &self,
+        cfg: &BodyConfig,
+        fairing_on: bool,
+        (t, s): (f64, State),
+        prev: Option<(Frame, [f64; 4])>,
+    ) -> (Frame, [f64; 4]) {
+        let leg = self.booster_leg(cfg, fairing_on);
+        let mut up = self.upper_stage();
+        if !fairing_on && let Some((mass, _)) = up.fairing.take() {
+            up.cfg.fixed_mass -= mass;
+        }
+        let frame = prev.map_or_else(|| Frame::new(s.r, self.target.normal, t), |p| p.0);
+        let problem = guidance::Problem {
+            env: &self.env,
+            stage: &up,
+            booster: Some(&leg),
+            frame: &frame,
+            target: &self.target,
+            h: GUIDANCE_CYCLE,
+        };
+        let usable = State {
+            prop: (s.prop - self.reserve).max(0.0),
+            ..s
+        };
+        let sol = match prev {
+            Some((_, x)) => guidance::solve(&problem, x, t, usable, 2),
+            None => guidance::initial_solve(&problem, t, usable),
+        };
+        (frame, sol.x)
+    }
+
+    /// Flies the stack from liftoff to main engine cutoff; `guided` lets closed-loop guidance
+    /// take over the first stage where the vehicle's profile says it does.
+    fn fly_stage1(&self, kick: f64, mut track: Option<&mut Track>, guided: bool) -> Stage1 {
         let v = &self.m.vehicle;
         let s1 = &v.stages[0];
         let mut cfg = self.stack_config();
@@ -364,6 +445,13 @@ impl<'m> Plan<'m> {
         let mut t = 0.0;
         let mut turning = false;
         let mut side_sep = None;
+        let mut fairing_sep = None;
+        // Free-molecular heating is low on the pad too: the fairing goes only once it has passed
+        // its peak.
+        let mut heating_peaked = false;
+        let mut law: Option<(Frame, [f64; 4])> = None;
+        let mut next_guidance = f64::NEG_INFINITY;
+        let guidance_after = v.flight_profile.booster_guidance_after.filter(|_| guided);
         let up = Steering::PitchAzimuth {
             pitch: 0.0,
             azimuth: self.azimuth,
@@ -386,11 +474,30 @@ impl<'m> Plan<'m> {
                 s,
                 cfg,
                 side_sep,
+                fairing_sep,
+                guidance: None,
                 failure: Some(failure),
             };
         }
+        let limit = v.flight_profile.fairing_heating_limit;
         loop {
-            let cmd = self.stage1_command(t, &s, &cfg, kick, &mut turning);
+            let start = guidance_after.map(|after| match (&v.side_boosters, side_sep) {
+                (None, _) => after,
+                (Some(_), Some((ts, _))) => ts + after,
+                (Some(_), None) => f64::INFINITY,
+            });
+            if start.is_some_and(|start| t >= start) && t >= next_guidance {
+                next_guidance = t + GUIDANCE_CYCLE;
+                // Hold the last plan through the final seconds before cutoff.
+                let left = (s.prop - self.reserve) / (s1.engine.mass_flow() * s1.engine_count as f64);
+                if law.is_none() || left > GUIDANCE_FREEZE {
+                    law = Some(self.guide_booster(&cfg, fairing_sep.is_none(), (t, s), law));
+                }
+            }
+            let mut cmd = self.stage1_command(t, &s, &cfg, kick, &mut turning, fairing_sep.is_none());
+            if let Some((frame, x)) = &law {
+                cmd.steering = frame.steering(*x);
+            }
             record_if_due(&self.env, track.as_deref_mut(), &cfg, &cmd, t, &s);
             let (h, cutoff) = dynamics::step_to_depletion(&cfg, &cmd, &s, H_FINE, self.reserve);
             if h <= 1e-9 {
@@ -398,13 +505,24 @@ impl<'m> Plan<'m> {
             }
             s = rk4(&self.env, &cfg, &cmd, t, &s, h);
             t += h;
-            if cfg.strap_ons.is_some()
-                && s.aux <= 0.0
+            // A solid motor's thrust tails off toward nothing rather than stopping: call it burnt
+            // out below 0.5% of peak, and the last sliver of propellant goes with the casings.
+            if let Some(so) = &cfg.strap_ons
+                && so.level(s.aux) <= 0.005
                 && let Some(sb) = &v.side_boosters
             {
                 cfg.fixed_mass -= sb.dry_mass * sb.count as f64;
                 cfg.strap_ons = None;
+                s.aux = 0.0;
                 side_sep = Some((t, s));
+            }
+            if fairing_sep.is_none() {
+                let heating = guidance::fairing_heating(&s);
+                heating_peaked |= heating > limit;
+                if heating_peaked && heating <= limit {
+                    cfg.fixed_mass -= v.fairing.mass;
+                    fairing_sep = Some((t, s));
+                }
             }
             if cutoff {
                 break;
@@ -415,6 +533,8 @@ impl<'m> Plan<'m> {
                     s,
                     cfg,
                     side_sep,
+                    fairing_sep,
+                    guidance: None,
                     failure: Some("The vehicle fell back before first-stage cutoff".into()),
                 };
             }
@@ -424,15 +544,21 @@ impl<'m> Plan<'m> {
             s,
             cfg,
             side_sep,
+            fairing_sep,
+            guidance: law,
             failure: None,
         }
     }
 
     /// Solves the pitch-over angle so the gravity turn reaches the profile's cutoff altitude.
     fn tune_kick(&self) -> (f64, Option<String>) {
-        let target = self.m.vehicle.flight_profile.meco_altitude_km * 1000.0;
+        let profile = &self.m.vehicle.flight_profile;
+        if let Some(deg) = profile.pitch_kick_deg {
+            return (deg.to_radians(), None);
+        }
+        let target = profile.meco_altitude_km * 1000.0;
         let alt_at = |kick: f64| {
-            let r = self.fly_stage1(kick, None);
+            let r = self.fly_stage1(kick, None, false);
             if r.failure.is_some() {
                 f64::NEG_INFINITY
             } else {
@@ -463,7 +589,8 @@ impl<'m> Plan<'m> {
         (0.5 * (lo + hi), None)
     }
 
-    fn parts_stack(&self, with_side: bool) -> Vec<Part> {
+    /// The whole stack, with or without its strap-ons and fairing.
+    fn parts_stack(&self, with_side: bool, with_fairing: bool) -> Vec<Part> {
         let v = &self.m.vehicle;
         let mut parts = Vec::new();
         if with_side && let Some(b) = &v.side_boosters {
@@ -476,17 +603,14 @@ impl<'m> Plan<'m> {
                 engines: 1,
             });
         }
-        for s in &v.stages {
-            parts.push(Part {
-                kind: "stage",
-                label: s.name.clone(),
-                diameter: s.diameter,
-                length: s.length,
-                count: 1,
-                engines: s.engine_count,
-            });
-        }
-        parts.push(self.fairing_part());
+        let enclosed = with_fairing && v.fairing.encloses_upper_stage;
+        let shown = if enclosed { 1 } else { v.stages.len() };
+        parts.extend((0..shown).map(|i| self.stage_part(i)));
+        parts.push(if with_fairing {
+            self.fairing_part()
+        } else {
+            self.payload_stack_part()
+        });
         parts
     }
 
@@ -577,7 +701,7 @@ impl<'m> Plan<'m> {
             None,
             0.0,
             Track::new(self.site, SAMPLE_FINE),
-            self.parts_stack(true),
+            self.parts_stack(true, true),
         );
         out.event(
             0.0,
@@ -587,20 +711,39 @@ impl<'m> Plan<'m> {
             format!("{} from {}", v.name, m.site.name),
         );
 
-        let st1 = self.fly_stage1(kick, Some(&mut out.tracks[upper]));
+        let st1 = self.fly_stage1(kick, Some(&mut out.tracks[upper]), true);
         let mut spawns = Vec::new();
-        if let Some((t, s)) = st1.side_sep {
-            out.event(
-                t,
-                upper,
-                "sideBoosterSep",
-                "Strap-on separation",
-                v.side_boosters
-                    .as_ref()
-                    .map_or(String::new(), |b| format!("{} × {}", b.count, b.name)),
-            );
-            out.reshape(upper, t, self.parts_stack(false));
-            spawns.push(Spawn::SideBoosters { t, s });
+        // Strap-ons and (on some vehicles) the fairing come off during the first-stage burn, in
+        // either order.
+        let mut drops: Vec<(f64, State, bool)> = st1.side_sep.map(|(t, s)| (t, s, true)).into_iter().collect();
+        drops.extend(st1.fairing_sep.map(|(t, s)| (t, s, false)));
+        drops.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (mut side_on, mut fairing_on) = (v.side_boosters.is_some(), true);
+        for (t, s, side) in drops {
+            if side {
+                side_on = false;
+                out.event(
+                    t,
+                    upper,
+                    "sideBoosterSep",
+                    "Strap-on separation",
+                    v.side_boosters
+                        .as_ref()
+                        .map_or(String::new(), |b| format!("{} × {}", b.count, b.name)),
+                );
+                spawns.push(Spawn::SideBoosters { t, s });
+            } else {
+                fairing_on = false;
+                out.event(
+                    t,
+                    upper,
+                    "fairingSep",
+                    "Fairing separation",
+                    format!("{:.0} km", altitude(s.r) / 1000.0),
+                );
+                spawns.push(Spawn::Fairings { t, s });
+            }
+            out.reshape(upper, t, self.parts_stack(side_on, fairing_on));
         }
         if let Some(f) = st1.failure {
             out.summary.outcome = "failure".into();
@@ -640,6 +783,9 @@ impl<'m> Plan<'m> {
 
         // Stage separation: pushers split the stack, momentum conserved.
         let mut up = self.upper_stage();
+        if !fairing_on && let Some((mass, _)) = up.fairing.take() {
+            up.cfg.fixed_mass -= mass;
+        }
         let booster_mass = v.stages[0].dry_mass + s.prop;
         let upper_mass = up.cfg.fixed_mass + v.stages[1].propellant;
         let axis = relative_velocity(s.r, s.v).normalize_or(s.r.normalize());
@@ -657,7 +803,18 @@ impl<'m> Plan<'m> {
             aux: 0.0,
         };
         out.event(t, upper, "stageSep", "Stage separation", "");
-        out.reshape(upper, t, vec![self.stage_part(1), self.fairing_part()]);
+        out.reshape(
+            upper,
+            t,
+            vec![
+                self.stage_part(1),
+                if fairing_on {
+                    self.fairing_part()
+                } else {
+                    self.payload_stack_part()
+                },
+            ],
+        );
         spawns.push(Spawn::Booster { t, s: booster_state });
 
         // Upper-stage ignition after the booster has cleared.
@@ -676,19 +833,22 @@ impl<'m> Plan<'m> {
             v.stages[1].engine.name.clone(),
         );
 
-        // Closed-loop insertion.
-        let frame = Frame::new(s.r, self.target.normal, t);
-        let mut sol = guidance::initial_solve(
-            &guidance::Problem {
-                env: &self.env,
-                stage: &up,
-                frame: &frame,
-                target: &self.target,
-                h: GUIDANCE_CYCLE,
-            },
-            t,
-            s,
-        );
+        // Closed-loop insertion, carrying on with the first stage's plan if it had one.
+        let frame = st1
+            .guidance
+            .map_or_else(|| Frame::new(s.r, self.target.normal, t), |g| g.0);
+        let problem = guidance::Problem {
+            env: &self.env,
+            stage: &up,
+            booster: None,
+            frame: &frame,
+            target: &self.target,
+            h: GUIDANCE_CYCLE,
+        };
+        let mut sol = match st1.guidance {
+            Some((_, x)) => guidance::solve(&problem, x, t, s, 10),
+            None => guidance::initial_solve(&problem, t, s),
+        };
         let mut next_update = t + GUIDANCE_CYCLE;
         let reached;
         loop {
@@ -699,6 +859,7 @@ impl<'m> Plan<'m> {
                         &guidance::Problem {
                             env: &self.env,
                             stage: &up,
+                            booster: None,
                             frame: &frame,
                             target: &self.target,
                             h: GUIDANCE_CYCLE,
@@ -1165,7 +1326,7 @@ impl<'m> Plan<'m> {
     fn fly_booster_recorded(&self, out: &mut Output, upper: usize, t: f64, s: State) {
         let v = &self.m.vehicle;
         let id = out.add_body(
-            format!("{} booster", v.stages[0].name),
+            v.stages[0].name.clone(),
             BodyKind::Booster,
             Some(upper),
             t,
@@ -1615,7 +1776,7 @@ impl<'m> Plan<'m> {
                         // Grid fins: trim for lift toward the target, up to the vehicle's L/D.
                         let speed = v_rel.length().max(1e-6);
                         let q = 0.5 * atm.density * speed * speed;
-                        let drag = q * cfg.drag.cd(speed / atm.speed_of_sound) * cfg.ref_area / mass;
+                        let drag = q * cfg.drag.cd(speed / atm.speed_of_sound) * cfg.drag_area() / mass;
                         let along = v_rel / speed;
                         let mut want = -miss * 3.0 / (t_go * t_go);
                         want -= along * want.dot(along);
@@ -1783,17 +1944,18 @@ impl<'m> Plan<'m> {
             );
             let mut chute = false;
             let mut cmd = Command::coast(Steering::Retrograde);
+            let label = if f.recovered { "splashdown" } else { "impact" };
             for _ in 0..2_000_000 {
                 let (_, _, alt, _, _, up) = local_frame(s.r);
                 let cfg = if chute { &canopy } else { &tumbling };
                 if alt <= 0.0 || t >= self.m.duration {
                     record(&self.env, &mut out.tracks[id], cfg, &cmd, t, &s);
-                    out.event(t, id, "splashdown", format!("Fairing half {} splashdown", i + 1), "");
-                    out.end(id, t, "Splashdown");
+                    out.event(t, id, label, format!("Fairing half {} {label}", i + 1), "");
+                    out.end(id, t, if f.recovered { "Splashdown" } else { "Impact" });
                     break;
                 }
                 let v_rel = relative_velocity(s.r, s.v);
-                if !chute && alt < 10_000.0 && v_rel.dot(up) < 0.0 && v_rel.length() < 250.0 {
+                if f.recovered && !chute && alt < 10_000.0 && v_rel.dot(up) < 0.0 && v_rel.length() < 250.0 {
                     chute = true;
                     cmd = Command::coast(Steering::Inertial(up));
                     out.event(
@@ -1882,6 +2044,7 @@ impl<'m> Plan<'m> {
 mod tests {
     use super::*;
     use crate::catalog;
+    use crate::mission::TargetOrbit;
 
     fn run(id: &str) -> SimResult {
         let m = catalog::mission(id).expect("preset exists");
@@ -1889,7 +2052,7 @@ mod tests {
     }
 
     #[test]
-    fn every_preset_reaches_its_orbit_and_lands_on_its_ship() {
+    fn every_preset_reaches_its_orbit_and_recovers_what_it_should() {
         for m in catalog::missions() {
             let r = simulate(&m).expect("simulates");
             let s = &r.summary;
@@ -1913,6 +2076,11 @@ mod tests {
                 m.id,
                 ins.inclination
             );
+            if m.recovery.is_none() {
+                assert!(s.landing.is_none(), "{} expends its booster", m.id);
+                assert_eq!(s.outcome, "success", "{} warnings {:?}", m.id, s.warnings);
+                continue;
+            }
             let landing = s.landing.as_ref().expect("recovers the booster");
             assert!(landing.success, "{} landing {landing:?}", m.id);
             if let Some(BoosterRecovery {
@@ -1979,5 +2147,57 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// ULA's timeline for Amazon Leo 7. Its max-Q (T+53) is left out: the model's comes at
+    /// T+44, the one event the calibrated throttle and pitch-over don't reproduce.
+    #[test]
+    fn atlas_v_follows_the_published_amazon_leo_timeline() {
+        let r = run("amazon-leo-la-07");
+        let published = [
+            ("sideBoosterSep", 107.0, 2.0),
+            ("fairingSep", 185.0, 4.0),
+            ("meco", 262.0, 4.0),
+            ("stageSep", 268.0, 4.0),
+            ("ses1", 278.0, 4.0),
+            ("seco1", 1_101.0, 5.0),
+            ("burn", 3_293.0, 0.5),
+            ("burnEnd", 3_302.0, 1.0),
+        ];
+        for (kind, want, tol) in published {
+            let got = r
+                .events
+                .iter()
+                .find(|e| e.kind == kind)
+                .unwrap_or_else(|| panic!("no {kind} event"))
+                .t;
+            assert!((got - want).abs() <= tol, "{kind} at T+{got:.1}, published T+{want}");
+        }
+    }
+
+    /// The fact sheet's figure for the 551: 18,510 kg to a 400 km circular orbit at 28.5° with
+    /// the short fairing, at a 2.33-sigma guidance-commanded shutdown. The Centaur should get
+    /// there holding about the reserve that confidence level takes (~60 m/s, ~300 kg).
+    #[test]
+    fn atlas_v_551_lifts_its_published_capacity() {
+        let mut m = catalog::mission("amazon-leo-la-07").expect("preset exists");
+        m.payload.mass = 18_510.0;
+        m.payload.count = 1;
+        m.payload.adapter_mass = 0.0;
+        // The 5-m short fairing (3,524 kg) with the Centaur forward load reactor.
+        m.vehicle.fairing.mass = 3_799.0;
+        m.vehicle.fairing.length = 20.7;
+        m.orbit = TargetOrbit {
+            perigee_km: 400.0,
+            apogee_km: 400.0,
+            inclination_deg: 28.5,
+            insertion_km: None,
+            northbound: true,
+        };
+        m.disposal = None;
+        m.duration = 2_000.0;
+        let r = simulate(&m).expect("simulates");
+        let left = r.summary.upper_prop_at_seco.expect("reaches orbit");
+        assert!((100.0..700.0).contains(&left), "{left:.0} kg left");
     }
 }
