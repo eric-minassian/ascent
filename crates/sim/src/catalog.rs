@@ -3,6 +3,7 @@
 //! Numbers are from published specifications where they exist (SpaceX's vehicle pages and user's
 //! guides, FCC filings) and otherwise from careful public estimates; comments say which.
 
+use crate::atmosphere::Sounding;
 use crate::mission::{
     BoosterRecovery, BurnGoal, BurnPlan, BurnTrigger, EntryBurn, LandingIgnition, LandingTarget, LaunchSite,
     MissionSpec, TargetOrbit,
@@ -264,9 +265,9 @@ pub fn atlas_v_551() -> VehicleSpec {
         booster_descent_drag: None,
         booster_lift_to_drag: 0.0,
         // ULA doesn't publish the 551's pitch program or RD-180 throttle profile. These are
-        // solved together so Amazon Leo 7, carrying ULA's payload figure, reaches max-Q at
-        // T+0:53, separates its fairing at T+3:05, cuts off the booster at T+4:22 and the
-        // Centaur at T+18:21. With them the model also matches the fact sheet's capacity:
+        // solved together so Amazon Leo 7, carrying ULA's payload figure, separates its fairing
+        // at T+3:05, cuts off the booster at T+4:22 and the Centaur at T+18:21, with dynamic
+        // pressure on its broad peak at ULA's max-Q, T+0:53. With them the model also matches the fact sheet's capacity:
         // 18,510 kg to a 400 km circular orbit at 28.5° leaves the Centaur about its 2.33-sigma
         // reserve. Holding the core at full thrust beside the solids instead overshoots both by
         // about 1.5 t, and reaches max-Q 15 s early.
@@ -727,8 +728,9 @@ pub fn new_glenn(block: NewGlenn) -> VehicleSpec {
         flight_profile: FlightProfile {
             pitch_kick_time: 12.0,
             pitch_kick_duration: 8.0,
-            // Solved for the MECO altitude. Blue Origin calls max-Q at T+1:35; at full throttle the
-            // model passes it at T+1:21, and a throttle bucket only moves it to the throttle-down.
+            // Solved for the MECO altitude. Blue Origin calls max-Q at T+1:35 on NG-2 and T+1:36 on
+            // NG-3; in each day's air the model passes it at T+1:27 and T+1:23, and a throttle
+            // bucket only moves it to the throttle-down.
             pitch_kick_deg: None,
             booster_guidance_after: None,
             throttle_schedule: Vec::new(),
@@ -871,6 +873,7 @@ impl Starlink {
                 throttle: 1.0,
             }),
             duration: 3.0 * 3600.0,
+            weather: weather(self.id),
         }
     }
 }
@@ -916,6 +919,7 @@ impl AtlasLeo {
                 throttle: 1.0,
             }),
             duration: 2.5 * 3600.0,
+            weather: weather(self.id),
         }
     }
 }
@@ -1093,6 +1097,7 @@ fn vulcan_cert1() -> MissionSpec {
             throttle: 1.0,
         }),
         duration: 4.5 * 3600.0,
+        weather: weather("vulcan-cert-1"),
     }
 }
 
@@ -1145,6 +1150,7 @@ fn amazon_leo_lv01() -> MissionSpec {
             throttle: 1.0,
         }),
         duration: 2.5 * 3600.0,
+        weather: weather("amazon-leo-lv-01"),
     }
 }
 
@@ -1206,8 +1212,8 @@ fn ng2() -> MissionSpec {
                 end_speed: 1_000.0,
             }),
             landing_engines: 1,
-            // A 45 s landing burn; NG-2's took 42 s.
-            landing_throttle: 0.5,
+            // NG-2's landing burn took 42 s.
+            landing_throttle: 0.52,
             landing_ignition: None,
         }),
         // SES-2 at T+25:00, SECO-2 at T+26:44: GCAT's elements for both probes, 199 x 3,971,603 km
@@ -1231,6 +1237,7 @@ fn ng2() -> MissionSpec {
             throttle: 1.0,
         }),
         duration: 6_120.0,
+        weather: weather("ng-2"),
     }
 }
 
@@ -1280,7 +1287,7 @@ fn ng3() -> MissionSpec {
         // waits where the booster comes down on its own. The landing burn lit three engines at
         // T+8:45, shut the outer two at T+9:03, and the last one hovered the booster down to
         // touchdown at T+9:23. Here the three brake at their lowest setting and hand over at
-        // 60 m/s, and the last engine flies 19 s of the 20. The entry burn matches the flight's
+        // 60 m/s, and the last engine flies the 20 s. The entry burn matches the flight's
         // but the booster falls more slowly after it, lighting the landing burn 9 s late, so its
         // three engines need only 15 s of the 18.
         recovery: Some(BoosterRecovery {
@@ -1297,7 +1304,7 @@ fn ng3() -> MissionSpec {
                 end_speed: 950.0,
             }),
             landing_engines: 1,
-            landing_throttle: 0.54,
+            landing_throttle: 0.53,
             landing_ignition: Some(LandingIgnition {
                 engines: 3,
                 throttle: 0.344,
@@ -1326,7 +1333,29 @@ fn ng3() -> MissionSpec {
             throttle: 1.0,
         }),
         duration: 11_400.0,
+        weather: weather("ng-3"),
     }
+}
+
+/// The sounding released nearest each launch, from NOAA's IGRA2 archive (scripts/sounding.py).
+/// Cape Canaveral's own releases have a gap through April and May 2026; Tampa Bay's fill it.
+fn weather(id: &str) -> Option<Sounding> {
+    let json = match id {
+        "starlink-10-50" => include_str!("../data/weather/starlink-10-50.json"),
+        "starlink-6-100" => include_str!("../data/weather/starlink-6-100.json"),
+        "starlink-17-52" => include_str!("../data/weather/starlink-17-52.json"),
+        "starlink-15-18" => include_str!("../data/weather/starlink-15-18.json"),
+        "amazon-leo-la-05" => include_str!("../data/weather/amazon-leo-la-05.json"),
+        "amazon-leo-la-06" => include_str!("../data/weather/amazon-leo-la-06.json"),
+        "amazon-leo-la-07" => include_str!("../data/weather/amazon-leo-la-07.json"),
+        "amazon-leo-la-08" => include_str!("../data/weather/amazon-leo-la-08.json"),
+        "vulcan-cert-1" => include_str!("../data/weather/vulcan-cert-1.json"),
+        "amazon-leo-lv-01" => include_str!("../data/weather/amazon-leo-lv-01.json"),
+        "ng-2" => include_str!("../data/weather/ng-2.json"),
+        "ng-3" => include_str!("../data/weather/ng-3.json"),
+        _ => return None,
+    };
+    Some(serde_json::from_str(json).expect("weather data is valid"))
 }
 
 pub fn mission(id: &str) -> Option<MissionSpec> {

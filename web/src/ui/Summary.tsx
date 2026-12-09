@@ -1,7 +1,7 @@
 import { Alert, AlertDescription } from '@eric-minassian/design/alert';
 import { Badge } from '@eric-minassian/design/badge';
 import type { ReactNode } from 'react';
-import { duration, mass, number, shortTime } from '../sim/format.ts';
+import { duration, mass, number, shortTime, utcDateTime } from '../sim/format.ts';
 import type { Elements } from '../sim/types.ts';
 import { useStore } from '../state/store.ts';
 
@@ -71,6 +71,22 @@ export function Summary() {
           <Item label="Peak acceleration">
             {number(s.maxAccelG.value, 2)} g at {shortTime(s.maxAccelG.t)}
           </Item>
+        )}
+      </Section>
+      <Section title="Atmosphere">
+        {s.weather ? (
+          <>
+            {/* The station id (in parentheses) is on the mission form. */}
+            <Item label="Sounding">{s.weather.station.replace(/\s*\(.*\)$/, '')}</Item>
+            <Item label="Released">{utcDateTime(s.weather.released)}</Item>
+            {s.weather.maxQWind && (
+              <Item label="Wind at max-Q">
+                {number(s.weather.maxQWind[0])} m/s from {number(s.weather.maxQWind[1])}°
+              </Item>
+            )}
+          </>
+        ) : (
+          <Item label="Model">US Standard 1976</Item>
         )}
       </Section>
       {s.meco && (

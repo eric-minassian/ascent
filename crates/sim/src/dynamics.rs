@@ -1,7 +1,7 @@
 //! Equations of motion for one body: gravity, thrust (with back-pressure loss), aerodynamic drag
 //! and lift, and propellant flow, integrated with classical RK4.
 
-use crate::atmosphere::{AtmosphereState, ussa76};
+use crate::atmosphere::{Atmosphere, AtmosphereState};
 use crate::frames::{OMEGA_VEC, ecef_to_geodetic, enu_basis, relative_velocity};
 use crate::gravity::GravityModel;
 use crate::time::Epoch;
@@ -16,6 +16,7 @@ pub struct Environment {
     pub epoch: Epoch,
     /// Earth rotation angle at t = 0, rad.
     pub theta0: f64,
+    pub atmosphere: Atmosphere,
 }
 
 impl Environment {
@@ -24,7 +25,19 @@ impl Environment {
             gravity: GravityModel::default(),
             epoch,
             theta0: epoch.gmst(),
+            atmosphere: Atmosphere::default(),
         }
+    }
+
+    /// Velocity relative to the air: the Earth's rotation and the wind taken out.
+    pub fn air_velocity(&self, r: DVec3, v: DVec3) -> DVec3 {
+        let (_, _, alt, east, north, _) = local_frame(r);
+        self.air_velocity_in(r, v, alt, east, north)
+    }
+
+    fn air_velocity_in(&self, r: DVec3, v: DVec3, alt: f64, east: DVec3, north: DVec3) -> DVec3 {
+        let (we, wn) = self.atmosphere.wind(alt.max(0.0));
+        relative_velocity(r, v) - east * we - north * wn
     }
 
     /// Earth rotation angle at mission time `t`.
@@ -174,6 +187,7 @@ pub struct Diagnostics {
     pub lon_inertial: f64,
     pub alt: f64,
     pub atm: AtmosphereState,
+    /// Velocity relative to the ground (the air's is in `q` and `mach`).
     pub v_rel: DVec3,
     pub mach: f64,
     pub q: f64,
@@ -221,16 +235,18 @@ pub fn steering_direction(steering: &Steering, t: f64, r: DVec3, v: DVec3) -> DV
 
 pub fn evaluate(env: &Environment, cfg: &BodyConfig, cmd: &Command, t: f64, s: &State) -> (Derivative, Diagnostics) {
     let mass = cfg.mass(s);
-    let (lat, lon, alt, _, _, _) = local_frame(s.r);
-    let atm = ussa76(alt.max(0.0));
+    let (lat, lon, alt, east, north, _) = local_frame(s.r);
+    let atm = env.atmosphere.at(alt.max(0.0));
     let v_rel = s.v - OMEGA_VEC.cross(s.r);
-    let speed = v_rel.length();
+    let v_air = env.air_velocity_in(s.r, s.v, alt, east, north);
+    let speed = v_air.length();
     let mach = if atm.speed_of_sound > 0.0 {
         speed / atm.speed_of_sound
     } else {
         0.0
     };
     let q = 0.5 * atm.density * speed * speed;
+    // Steering follows the path over the ground; the wind puts the air at an angle to it.
     let attitude = steering_direction(&cmd.steering, t, s.r, s.v);
 
     let (mut thrust, mdot) = match (&cfg.engine, cmd.engines > 0 && cmd.throttle > 0.0 && s.prop > 0.0) {
@@ -254,7 +270,7 @@ pub fn evaluate(env: &Environment, cfg: &BodyConfig, cmd: &Command, t: f64, s: &
     }
 
     let drag = if speed > 1e-9 {
-        -v_rel / speed * (q * cfg.drag.cd(mach) * cfg.drag_area())
+        -v_air / speed * (q * cfg.drag.cd(mach) * cfg.drag_area())
     } else {
         DVec3::ZERO
     };

@@ -4,6 +4,7 @@ import { Input } from '@eric-minassian/design/input';
 import { NativeSelect, NativeSelectOption } from '@eric-minassian/design/native-select';
 import { Spinner } from '@eric-minassian/design/spinner';
 import { useId, useState } from 'react';
+import { utcDateTime } from '../sim/format.ts';
 import type { MissionSpec } from '../sim/types.ts';
 import { useStore } from '../state/store.ts';
 
@@ -92,6 +93,7 @@ export function MissionEditor() {
     payload: useId(),
     site: useId(),
     time: useId(),
+    atmosphere: useId(),
     direction: useId(),
     recovery: useId(),
   };
@@ -103,6 +105,8 @@ export function MissionEditor() {
   const preset = catalog.missions.find((m) => m.id === draft.id);
   // Only boosters built to fly back (grid fins, restartable engines, legs) can land.
   const reusable = draft.vehicle.boosterDescentDrag != null;
+  // A balloon sounding describes the air over its own launch site only.
+  const sounding = draft.weather ?? (preset?.site.id === draft.site.id ? preset.weather : null) ?? null;
 
   return (
     // NumberInput commits only valid values itself; the browser's step check would refuse to
@@ -206,7 +210,7 @@ export function MissionEditor() {
               value={draft.site.id}
               onChange={(e) => {
                 const site = catalog.sites.find((s) => s.id === e.target.value);
-                if (site) update({ site });
+                if (site) update({ site, weather: null });
               }}
             >
               {catalog.sites.map((s) => (
@@ -229,6 +233,22 @@ export function MissionEditor() {
                 if (e.target.value) update({ launchTime: fromLocalInput(e.target.value) });
               }}
             />
+          </Field>
+          <Field>
+            <FieldLabel htmlFor={ids.atmosphere}>Atmosphere</FieldLabel>
+            <NativeSelect
+              id={ids.atmosphere}
+              size="compact"
+              value={draft.weather ? 'sounding' : 'standard'}
+              disabled={!sounding}
+              onChange={(e) => update({ weather: e.target.value === 'sounding' ? sounding : null })}
+            >
+              {sounding && (
+                <NativeSelectOption value="sounding">Sounding, {utcDateTime(sounding.released)}</NativeSelectOption>
+              )}
+              <NativeSelectOption value="standard">US Standard Atmosphere 1976</NativeSelectOption>
+            </NativeSelect>
+            {draft.weather && <FieldDescription>Radiosonde from {draft.weather.station}.</FieldDescription>}
           </Field>
         </FieldGroup>
       </FieldSet>

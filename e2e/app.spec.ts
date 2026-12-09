@@ -104,3 +104,23 @@ test('turns NG-3 onto BlueBird 7’s plane and lands on one engine', async ({ pa
   await expect(page.getByTestId('clock')).toHaveText(/T\+00:09:\d\d/);
   expect(errors).toEqual([]);
 });
+
+test('flies in the launch-day sounding or the standard atmosphere', async ({ page }) => {
+  await page.goto('/');
+  await expect(page.getByText('Success', { exact: true })).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByText('Wind at max-Q')).toBeVisible();
+  await page.getByRole('tab', { name: 'Mission' }).click();
+  await expect(page.getByLabel('Atmosphere')).toHaveValue('sounding');
+  await page.getByLabel('Atmosphere').selectOption('standard');
+  await page.getByRole('button', { name: 'Simulate' }).click();
+  await page.getByRole('tab', { name: 'Summary' }).click();
+  await expect(page.getByText('US Standard 1976')).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByText('Wind at max-Q')).toHaveCount(0);
+
+  // A sounding belongs to its own launch site.
+  await page.getByRole('tab', { name: 'Mission' }).click();
+  await page.getByLabel('Atmosphere').selectOption('sounding');
+  await page.getByLabel('Site').selectOption('slc-4e');
+  await expect(page.getByLabel('Atmosphere')).toBeDisabled();
+  await expect(page.getByLabel('Atmosphere')).toHaveValue('standard');
+});

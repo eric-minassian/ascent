@@ -1,9 +1,12 @@
-//! The U.S. Standard Atmosphere, 1976.
+//! The air a flight climbs through: the U.S. Standard Atmosphere, 1976, or a radiosonde sounding
+//! from near the launch blended into it.
 //!
 //! Below 86 km: the standard's seven geopotential layers, computed exactly. From 86 to 1000 km:
 //! its tabulated temperature, pressure and density, interpolated log-linearly. The upper
 //! atmosphere really varies by an order of magnitude with solar activity; the standard sits
 //! between solar minimum and maximum.
+
+use serde::{Deserialize, Serialize};
 
 const R_AIR: f64 = 287.053_07; // J/(kg K): R* / M0 = 8314.32 / 28.9644
 const GAMMA: f64 = 1.4;
@@ -113,6 +116,102 @@ pub fn ussa76(altitude: f64) -> AtmosphereState {
     }
 }
 
+/// A radiosonde profile from near the launch: the temperature, pressure and wind the vehicle
+/// actually climbed through, up to where the balloon burst (about 30 km).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Sounding {
+    /// Where the balloon went up, e.g. "Cape Canaveral (USM00074794)".
+    pub station: String,
+    /// When it went up, UTC.
+    pub released: String,
+    /// Geometric altitude (m), temperature (K) and pressure (Pa), rising.
+    pub levels: Vec<[f64; 3]>,
+    /// Geometric altitude (m) and the wind's speed toward east and toward north (m/s), rising.
+    pub winds: Vec<[f64; 3]>,
+}
+
+/// Height over which a sounding's departure from the standard fades out above its top, m.
+const BLEND: f64 = 5_000.0;
+
+/// The atmosphere a flight flies through.
+#[derive(Clone, Debug, Default)]
+pub struct Atmosphere {
+    sounding: Option<Sounding>,
+}
+
+impl Atmosphere {
+    /// The standard atmosphere, or this sounding blended into it (one with fewer than two levels
+    /// is ignored).
+    pub fn new(sounding: Option<Sounding>) -> Self {
+        Self {
+            sounding: sounding.filter(|s| s.levels.len() >= 2),
+        }
+    }
+
+    /// The air at a geometric altitude (m) above the ellipsoid.
+    pub fn at(&self, altitude: f64) -> AtmosphereState {
+        let Some(s) = &self.sounding else {
+            return ussa76(altitude);
+        };
+        let [z0, t0, p0] = s.levels[0];
+        let [zt, tt, pt] = s.levels[s.levels.len() - 1];
+        let (t, p) = if altitude <= z0 {
+            (t0, p0 * (-G0 * (altitude - z0) / (R_AIR * t0)).exp())
+        } else if altitude <= zt {
+            let i = s
+                .levels
+                .partition_point(|l| l[0] <= altitude)
+                .clamp(1, s.levels.len() - 1);
+            let ([za, ta, pa], [zb, tb, pb]) = (s.levels[i - 1], s.levels[i]);
+            let f = (altitude - za) / (zb - za);
+            (ta + (tb - ta) * f, (pa.ln() + (pb / pa).ln() * f).exp())
+        } else {
+            // Above the burst the standard takes over, the sounding's offset from it at the top
+            // fading out.
+            let f = (-(altitude - zt) / BLEND).exp();
+            if f < 1e-9 {
+                return ussa76(altitude);
+            }
+            let (std, top) = (ussa76(altitude), ussa76(zt));
+            (
+                std.temperature + (tt - top.temperature) * f,
+                std.pressure * (pt / top.pressure).powf(f),
+            )
+        };
+        AtmosphereState {
+            temperature: t,
+            pressure: p,
+            density: p / (R_AIR * t),
+            speed_of_sound: (GAMMA * R_AIR * t).sqrt(),
+        }
+    }
+
+    /// The wind toward east and toward north (m/s) at a geometric altitude: none without a
+    /// sounding, and above its top level fading out over `BLEND`.
+    pub fn wind(&self, altitude: f64) -> (f64, f64) {
+        let Some(w) = self.sounding.as_ref().map(|s| &s.winds).filter(|w| !w.is_empty()) else {
+            return (0.0, 0.0);
+        };
+        let [zt, et, nt] = w[w.len() - 1];
+        if altitude >= zt {
+            let f = (-(altitude - zt) / BLEND).exp();
+            return (et * f, nt * f);
+        }
+        if altitude <= w[0][0] {
+            return (w[0][1], w[0][2]);
+        }
+        let i = w.partition_point(|l| l[0] <= altitude).clamp(1, w.len() - 1);
+        let ([za, ea, na], [zb, eb, nb]) = (w[i - 1], w[i]);
+        let f = (altitude - za) / (zb - za);
+        (ea + (eb - ea) * f, na + (nb - na) * f)
+    }
+
+    pub fn sounding(&self) -> Option<&Sounding> {
+        self.sounding.as_ref()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,6 +251,44 @@ mod tests {
             above.density
         );
         assert!(close(below.pressure, above.pressure, 0.02));
+    }
+
+    fn sounding() -> Sounding {
+        Sounding {
+            station: "Test".into(),
+            released: "2025-01-01T00:00Z".into(),
+            levels: vec![
+                [0.0, 300.0, 101_000.0],
+                [10_000.0, 240.0, 27_000.0],
+                [30_000.0, 225.0, 1_200.0],
+            ],
+            winds: vec![[0.0, 2.0, 0.0], [12_000.0, 40.0, -10.0], [30_000.0, 10.0, 0.0]],
+        }
+    }
+
+    #[test]
+    fn sounding_interpolates_and_hands_back_to_the_standard() {
+        let a = Atmosphere::new(Some(sounding()));
+        let mid = a.at(5_000.0);
+        assert!(close(mid.temperature, 270.0, 1e-9));
+        assert!(close(mid.pressure, (101_000.0_f64 * 27_000.0).sqrt(), 1e-9));
+        assert!(close(mid.density, mid.pressure / (R_AIR * 270.0), 1e-12));
+        // Continuous through the top, and the standard again well above it.
+        let (below, above) = (a.at(29_999.0), a.at(30_001.0));
+        assert!(close(below.pressure, above.pressure, 1e-3));
+        assert!(close(below.temperature, above.temperature, 1e-3));
+        assert_eq!(a.at(150_000.0), ussa76(150_000.0));
+        assert_eq!(Atmosphere::new(None).at(12_345.0), ussa76(12_345.0));
+    }
+
+    #[test]
+    fn sounding_winds_interpolate_and_fade_above_the_top() {
+        let a = Atmosphere::new(Some(sounding()));
+        assert_eq!(a.wind(6_000.0), (21.0, -5.0));
+        assert_eq!(a.wind(-10.0), (2.0, 0.0));
+        let (e, n) = a.wind(30_000.0 + BLEND);
+        assert!(close(e, 10.0 / std::f64::consts::E, 1e-12) && n == 0.0);
+        assert_eq!(Atmosphere::new(None).wind(10_000.0), (0.0, 0.0));
     }
 
     #[test]
