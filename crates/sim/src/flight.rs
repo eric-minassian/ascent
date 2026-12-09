@@ -170,8 +170,9 @@ struct Stage1 {
     /// Fairing jettison during the first-stage burn, if any.
     fairing_sep: Option<(f64, State)>,
     /// The steering law in force at cutoff, when the first stage flew closed-loop.
-    guidance: Option<(Frame, [f64; 4])>,
+    guidance: Option<(Frame, guidance::Params)>,
     failure: Option<String>,
+    warning: Option<String>,
 }
 
 /// Everything separated from the upper stage, flown after it.
@@ -646,8 +647,18 @@ impl<'m> Plan<'m> {
         (per_engine + d.atm.pressure * s1.engine.exit_area()) / s1.engine.thrust_vac
     }
 
+    /// Where the range has the first stage come down, Earth-fixed, if it comes down at all.
+    fn drop_point(&self) -> Option<DVec3> {
+        let g = self.m.orbit.first_stage_drop.filter(|_| self.m.recovery.is_none())?;
+        Some(geodetic_to_ecef(Geodetic {
+            lat: g.lat.to_radians(),
+            lon: g.lon.to_radians(),
+            alt: 0.0,
+        }))
+    }
+
     /// The first stage's remaining burn for guidance that starts before staging.
-    fn booster_leg(&self, cfg: &BodyConfig, fairing_on: bool) -> guidance::BoosterLeg {
+    fn booster_leg(&self, cfg: &BodyConfig, fairing_on: bool, drop: Option<DVec3>) -> guidance::BoosterLeg {
         let v = &self.m.vehicle;
         let p = &v.flight_profile;
         let s1 = &v.stages[0];
@@ -675,19 +686,22 @@ impl<'m> Plan<'m> {
             coast: p.separation_delay + p.ignition_delay,
             upper_prop: v.stages[1].propellant,
             fairing_after_ignition: p.fairing_after_ignition,
+            drop,
         }
     }
 
     /// Re-plans the steering law from (t, s) to insertion, through the rest of the first-stage
-    /// burn; warm-started from `prev` when there is one.
+    /// burn and over its drop point if it has one; warm-started from `prev` when there is one.
+    /// Also says whether the plan meets the drop point.
     fn guide_booster(
         &self,
         cfg: &BodyConfig,
         fairing_on: bool,
+        drop: Option<DVec3>,
         (t, s): (f64, State),
-        prev: Option<(Frame, [f64; 4])>,
-    ) -> (Frame, [f64; 4]) {
-        let leg = self.booster_leg(cfg, fairing_on);
+        prev: Option<(Frame, guidance::Params)>,
+    ) -> (Frame, guidance::Params, bool) {
+        let leg = self.booster_leg(cfg, fairing_on, drop);
         let mut up = self.upper_stage();
         if !fairing_on && let Some(f) = up.fairing.take() {
             up.cfg.fixed_mass -= f.mass;
@@ -711,7 +725,7 @@ impl<'m> Plan<'m> {
             None => guidance::initial_solve(&problem, t, usable),
         };
         self.retarget(&sol.prediction, &up.after_cutoff());
-        (frame, sol.x)
+        (frame, sol.x, guidance::meets_drop(&problem, &sol))
     }
 
     /// Flies the stack from liftoff to main engine cutoff; `guided` lets closed-loop guidance
@@ -733,7 +747,9 @@ impl<'m> Plan<'m> {
         // Free-molecular heating is low on the pad too: the fairing goes only once it has passed
         // its peak.
         let mut heating_peaked = false;
-        let mut law: Option<(Frame, [f64; 4])> = None;
+        let mut law: Option<(Frame, guidance::Params)> = None;
+        let mut drop = self.drop_point();
+        let mut warning = None;
         let mut next_guidance = f64::NEG_INFINITY;
         let guidance_after = v.flight_profile.booster_guidance_after.filter(|_| guided);
         let up = Steering::PitchAzimuth {
@@ -761,6 +777,7 @@ impl<'m> Plan<'m> {
                 fairing_sep,
                 guidance: None,
                 failure: Some(failure),
+                warning: None,
             };
         }
         let limit = v.flight_profile.fairing_heating_limit;
@@ -776,12 +793,21 @@ impl<'m> Plan<'m> {
                 // Hold the last plan through the final seconds before cutoff.
                 let left = (s.prop - self.reserve) / (s1.engine.mass_flow() * s1.engine_count as f64);
                 if law.is_none() || left > GUIDANCE_FREEZE {
-                    law = Some(self.guide_booster(&cfg, fairing_on(fairing_sep), (t, s), law));
+                    let first = law.is_none();
+                    let (frame, x, met) = self.guide_booster(&cfg, fairing_on(fairing_sep), drop, (t, s), law);
+                    law = Some((frame, x));
+                    // A drop point out of reach from the outset is given up rather than chased.
+                    if first && !met && drop.take().is_some() {
+                        warning = Some(
+                            "The first stage can't come down at its drop point: guidance flew to orbit without it"
+                                .into(),
+                        );
+                    }
                 }
             }
             let mut cmd = self.stage1_command(t, &s, &cfg, kick, &mut turning, fairing_on(fairing_sep));
             if let Some((frame, x)) = &law {
-                cmd.steering = frame.steering(*x);
+                cmd.steering = frame.booster_steering(*x);
             }
             record_if_due(&self.env, track.as_deref_mut(), &cfg, &cmd, t, &s);
             let (h, cutoff) = dynamics::step_to_depletion(&cfg, &cmd, &s, H_FINE, self.reserve);
@@ -824,6 +850,7 @@ impl<'m> Plan<'m> {
                     fairing_sep,
                     guidance: None,
                     failure: Some("The vehicle fell back before first-stage cutoff".into()),
+                    warning,
                 };
             }
         }
@@ -835,6 +862,7 @@ impl<'m> Plan<'m> {
             fairing_sep,
             guidance: law,
             failure: None,
+            warning,
         }
     }
 
@@ -1022,6 +1050,7 @@ impl<'m> Plan<'m> {
         );
 
         let st1 = self.fly_stage1(kick, Some(&mut out.tracks[upper]), true);
+        out.summary.warnings.extend(st1.warning.clone());
         let mut spawns = Vec::new();
         // Strap-ons and (on some vehicles) the fairing come off during the first-stage burn, in
         // either order.
@@ -3325,6 +3354,104 @@ mod tests {
         assert!((7_020.0..7_920.0).contains(&down), "stage down at T+{down:.0}");
     }
 
+    /// H3's third flight (H3-22S, ALOS-4): the times as flown, from JAXA's report to MEXT, and
+    /// the states its launch plan gives: 120 km and 2.1 km/s at T+3:30, 278 km and 3.6 km/s at
+    /// MECO (T+5:03), 324 km and 3.5 km/s at second-stage ignition (T+5:24), the speeds to the
+    /// nearest 0.1 km/s. Only the pitch-over is fitted to them; the rest follows from the orbit
+    /// and the first stage's drop point. The vehicle leaves MECO climbing at 27°, where the
+    /// plan's heights have it near 39° at the same speed, so it's 18 km low by ignition and the
+    /// spent stage comes down at T+15:26, before the plan's window opens. It releases ALOS-4
+    /// 1.5° farther along the orbit than JAXA's elements put it. The solids come down a few
+    /// kilometres north of their zone, as on F7, and the fairing halves 30 km east of theirs.
+    #[test]
+    fn h3_follows_the_published_alos_4_flight() {
+        let r = run("alos-4");
+        check(
+            "alos-4",
+            &r,
+            &[
+                ("sideBoosterSep", 0, 2.5),
+                ("fairingSep", 0, 1.5),
+                ("meco", 0, 1.0),
+                ("stageSep", 0, 1.5),
+                ("ses1", 0, 1.5),
+                ("seco1", 0, 4.0),
+                ("burnEnd", 0, 1.0),
+            ],
+        );
+        let field = |name: &str| FIELDS.iter().position(|f| *f == name).expect("field");
+        let (tf, alt, speed) = (field("t"), field("alt"), field("inertialSpeed"));
+        let (lat, lon) = (field("lat"), field("lon"));
+        for (t, km, kms, km_tol) in [
+            (210.0, 120.0, 2.1, 3.0),
+            (303.0, 278.0, 3.6, 6.0),
+            (324.0, 324.0, 3.5, 20.0),
+        ] {
+            let x = r.tracks[0]
+                .chunks(FIELDS.len())
+                .min_by(|a, b| (a[tf] - t).abs().total_cmp(&(b[tf] - t).abs()))
+                .expect("track");
+            assert!((x[alt] / 1e3 - km).abs() < km_tol, "T+{t} at {:.1} km", x[alt] / 1e3);
+            assert!(
+                (x[speed] / 1e3 - kms).abs() <= 0.05,
+                "T+{t} at {:.3} km/s",
+                x[speed] / 1e3
+            );
+        }
+        let el = r.summary.deploy.as_ref().expect("deploys ALOS-4");
+        assert!(
+            (el.perigee_km - 607.0).abs() < 1.0 && (el.apogee_km - 609.0).abs() < 1.0,
+            "{el:?}"
+        );
+        assert!((el.inclination - 97.885).abs() < 0.01, "inclination {}", el.inclination);
+        assert!((el.raan - 283.74).abs() < 0.02, "node {}", el.raan);
+
+        // The plan's zones, corners as (lat, lon), and when each part reaches the sea, s.
+        let solids = [
+            (30.0167, 132.35),
+            (30.4833, 132.4167),
+            (30.3, 133.55),
+            (30.0056, 133.4992),
+            (29.8494, 133.2828),
+        ];
+        let fairing = [
+            (27.2667, 134.4333),
+            (28.1333, 135.3),
+            (26.8167, 136.6),
+            (25.95, 135.7333),
+        ];
+        let first = [
+            (14.7167, 132.6667),
+            (13.2, 134.1667),
+            (10.8, 131.7333),
+            (12.3167, 130.2333),
+        ];
+        let zones = [
+            (BodyKind::SideBooster, &solids[..], 10.0, (300.0, 540.0)),
+            (BodyKind::Fairing, &fairing[..], 30.0, (660.0, 1_440.0)),
+            // The window opens at T+17 min.
+            (BodyKind::Booster, &first[..], 0.0, (900.0, 1_980.0)),
+        ];
+        for (kind, zone, slack_km, (from, to)) in zones {
+            for (i, _) in r.bodies.iter().enumerate().filter(|(_, b)| b.kind == kind) {
+                let end = &r.tracks[i][r.tracks[i].len() - FIELDS.len()..];
+                let off = outside_km(zone, (end[lat], end[lon]));
+                assert!(off <= slack_km, "{kind:?} down {off:.0} km outside its zone");
+                assert!((from..to).contains(&end[tf]), "{kind:?} down at T+{:.0}", end[tf]);
+            }
+        }
+        // The stage passes 80 km a few minutes before its debris reaches the sea, from T+129 min.
+        let second = [(-37.0, 93.0), (-39.0, 99.0), (-51.0, 96.0), (-49.0, 90.0)];
+        let end = &r.tracks[0][r.tracks[0].len() - FIELDS.len()..];
+        assert_eq!(
+            outside_km(&second, (end[lat], end[lon])),
+            0.0,
+            "stage enters at {end:?}"
+        );
+        let down = stage_down(&r);
+        assert!((7_440.0..11_220.0).contains(&down), "stage down at T+{down:.0}");
+    }
+
     /// The user's guide's ISS figures (407 km circular at 51.6°, one Centaur burn): 16.3 t on a
     /// VC2S and 21.4 t on a VC4L. They assume the Centaur loaded for the payload, which for this
     /// orbit is about 36 t of its 54.4: each tonne more costs the booster more velocity than it
@@ -3348,6 +3475,7 @@ mod tests {
                 apogee_at: None,
                 raan_deg: None,
                 launch_azimuth_deg: None,
+                first_stage_drop: None,
                 northbound: true,
             };
             m.burns.clear();
@@ -3383,6 +3511,7 @@ mod tests {
             apogee_at: None,
             raan_deg: None,
             launch_azimuth_deg: None,
+            first_stage_drop: None,
             northbound: true,
         };
         m.disposal = None;

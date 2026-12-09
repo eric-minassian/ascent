@@ -111,7 +111,15 @@ export interface TargetOrbit {
   raanDeg?: number | null;
   /** Pitch-over azimuth the range sets, deg; guidance yaws into the plane on the way up. */
   launchAzimuthDeg?: number | null;
+  /** Where the range has the spent first stage come down; a closed-loop first stage shapes its burn to drop it there. */
+  firstStageDrop?: GroundPoint | null;
   northbound: boolean;
+}
+
+/** A place on the ground, geodetic deg. */
+export interface GroundPoint {
+  lat: number;
+  lon: number;
 }
 
 export type LandingTarget =

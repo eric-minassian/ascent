@@ -103,9 +103,10 @@ export function MissionEditor() {
   // or clock makes it another flight, but the same flight through another atmosphere still compares.
   const update = (patch: Partial<MissionSpec>) =>
     setDraft({ ...draft, ...patch, ...(Object.keys(patch).every((k) => k === 'weather') ? {} : { published: null }) });
-  // A plane fixed in space (a station's) and an azimuth the range sets hold for this pad at this
-  // moment only: another site, clock, inclination or direction flies the plane through the pad.
-  const throughPad = { ...draft.orbit, raanDeg: null, launchAzimuthDeg: null };
+  // A plane fixed in space (a station's), and the azimuth and drop zone the range sets, hold for
+  // this pad at this moment only: another site, clock, inclination or direction flies the plane
+  // through the pad.
+  const throughPad = { ...draft.orbit, raanDeg: null, launchAzimuthDeg: null, firstStageDrop: null };
   const recovery = draft.recovery;
   const ship = recovery?.target.kind === 'droneShip' ? recovery.target : null;
   const preset = catalog.missions.find((m) => m.id === draft.id);
