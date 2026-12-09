@@ -1,16 +1,30 @@
-// The 3D view of a run: Earth, every body's model, trail and marker, the ground objects and the
-// camera, drawn in the Earth-fixed frame at the store's playback time.
+// The 3D view of a run: Earth, Moon and stars where they stood on the day, every body's model, trail
+// and marker, the ground objects and the camera, drawn in the Earth-fixed frame at the store's
+// playback time and lit by the Sun and Moon through the flight's own air.
 import * as THREE from 'three';
 import { eciToEcef, R_EQ } from '../sim/geo.ts';
 import { Track, type Vec3 } from '../sim/track.ts';
-import type { BodyInfo, BodyKind, SimRun } from '../sim/types.ts';
+import type { BodyInfo, BodyKind, SimRun, SkyData } from '../sim/types.ts';
 import { activeBody, type CameraMode } from '../state/store.ts';
 import { CameraRig } from './camera.ts';
 import { disposeGeometries, disposeMaterial } from './dispose.ts';
-import { createEarth, type EarthObjects } from './earth.ts';
+import { DEFAULT_SEA_WIND, Earth } from './earth.ts';
 import { createDroneShip, createLandingZone, createPad, placeOnSurface } from './sites.ts';
+import { Air, stretch } from './sky/air.ts';
+import { Environment } from './sky/environment.ts';
+import { Moon, moonlight } from './sky/moon.ts';
+import { LAYER_OVERLAY, LAYER_SKY, Pipeline } from './sky/pipeline.ts';
+import { Stars } from './sky/stars.ts';
 import { OrbitRing, Trail } from './trails.ts';
-import { buildModel, setLegs, shapeAt, updatePlume, type VehicleModel } from './vehicles.ts';
+import {
+  buildModel,
+  type ExhaustRadiance,
+  exhaustRadiance,
+  setLegs,
+  shapeAt,
+  updatePlume,
+  type VehicleModel,
+} from './vehicles.ts';
 
 const KIND_COLORS: Record<BodyKind, number> = {
   upper: 0x6cb6ff,
@@ -22,6 +36,11 @@ const KIND_COLORS: Record<BodyKind, number> = {
 
 /** Bodies that stay where they ended rather than vanishing. */
 const RESTS = new Set(['Landed', 'Splashdown']);
+
+const J2000 = Date.UTC(2000, 0, 1, 12);
+const JULIAN_YEAR = 365.25 * 86_400_000;
+/** Shadow map resolution, texels a side. */
+const SHADOW_MAP = 2048;
 
 interface BodyView {
   info: BodyInfo;
@@ -40,6 +59,9 @@ interface BodyView {
   /** Middle of the model, which the camera looks at. */
   centre: THREE.Vector3;
   visible: boolean;
+  /** Thrust (N) and altitude (m) this frame, for the exhaust. */
+  thrust: number;
+  altitude: number;
 }
 
 function dotTexture(): THREE.Texture {
@@ -60,10 +82,39 @@ function dotTexture(): THREE.Texture {
   return texture;
 }
 
+/** Puts an object and its children on the overlay: drawn after the exposure, in their own colours. */
+function onOverlay(object: THREE.Object3D): void {
+  object.traverse((o) => {
+    o.layers.set(LAYER_OVERLAY);
+    if (o instanceof THREE.Line || o instanceof THREE.Points || o instanceof THREE.Mesh) {
+      const materials: unknown = o.material;
+      for (const m of Array.isArray(materials) ? materials : [materials])
+        if (m instanceof THREE.Material) m.toneMapped = false;
+    }
+  });
+}
+
+/** Inertial → Earth-fixed for Earth rotation angle `theta`, in place. */
+function toEarthFixed(v: THREE.Vector3, theta: number): THREE.Vector3 {
+  const c = Math.cos(theta);
+  const s = Math.sin(theta);
+  return v.set(c * v.x + s * v.y, -s * v.x + c * v.y, v.z);
+}
+
+/** Years from J2000 to the run's launch. */
+function yearsSinceJ2000(run: SimRun): number {
+  const years = (Date.parse(run.info.epoch) - J2000) / JULIAN_YEAR;
+  return Number.isFinite(years) ? years : 0;
+}
+
 export interface WorldState {
   run: SimRun | null;
   tracks: Track[];
+  sky: SkyData | null;
   time: number;
+  playing: boolean;
+  /** Flight seconds per second of playback. */
+  rate: number;
   selected: number;
   camera: CameraMode;
 }
@@ -71,21 +122,48 @@ export interface WorldState {
 export class World {
   private readonly renderer: THREE.WebGLRenderer;
   private readonly scene = new THREE.Scene();
-  private readonly earth: EarthObjects;
+  private readonly pipeline: Pipeline;
+  /** The camera's exposure, shared by every material that draws light of its own. */
+  private readonly exposure: THREE.IUniform<number> = { value: 1 };
+  private readonly earth: Earth;
+  private readonly stars: Stars;
+  private readonly moon: Moon;
+  private readonly environment: Environment;
+  private readonly sunLight = new THREE.DirectionalLight(0xffffff, 0);
+  private readonly moonLight = new THREE.DirectionalLight(0xffffff, 0);
   private readonly rig: CameraRig;
   private readonly overlay: HTMLDivElement;
   private readonly dotMap = dotTexture();
   private readonly ring = new OrbitRing(0x9cc8ff);
-  private readonly ambient = new THREE.AmbientLight(0xffffff, 0.12);
-  private readonly fog = new THREE.FogExp2(0x000000, 0);
-  /** Skylight in the lower atmosphere, re-aimed every frame at the local zenith. */
-  private readonly skylight = new THREE.HemisphereLight(0x9cc4ff, 0x52504a, 0);
   private bodies: BodyView[] = [];
   private ground: THREE.Group[] = [];
   private run: SimRun | null = null;
+  private sky: SkyData | null = null;
+  private air: Air | null = null;
+  private exhaust: ExhaustRadiance | null = null;
+  /** Wind over the sea, m/s, from the flight's sounding. */
+  private wind = DEFAULT_SEA_WIND;
+  /** Earth-fixed pole of the ecliptic at liftoff, before the Earth turns. */
+  private readonly eclipticPole = new THREE.Vector3(0, 0, 1);
   private followed = -1;
-  private readonly scratch = { r: [0, 0, 0] as Vec3, v: [0, 0, 0] as Vec3, a: [0, 0, 0] as Vec3 };
-  private readonly sky = new THREE.Color();
+  private mode: CameraMode | null = null;
+  /** The flight time and the followed body's place last frame, to tell a seek from playback. */
+  private lastTime = Number.NaN;
+  private readonly lastCentre = new THREE.Vector3();
+  private readonly scratch = {
+    r: [0, 0, 0] as Vec3,
+    v: [0, 0, 0] as Vec3,
+    a: [0, 0, 0] as Vec3,
+    sun: new THREE.Vector3(1, 0, 0),
+    moon: new THREE.Vector3(),
+    moonDir: new THREE.Vector3(),
+    moonlight: new THREE.Vector3(),
+    north: new THREE.Vector3(),
+    light: new THREE.Vector3(),
+    stretched: new THREE.Vector3(),
+    idle: new THREE.Vector3(R_EQ * 3, 0, 0),
+    size: new THREE.Vector2(),
+  };
   private readonly onSelect: (body: number) => void;
 
   constructor(canvasHost: HTMLElement, overlay: HTMLDivElement, onSelect: (body: number) => void) {
@@ -98,13 +176,34 @@ export class World {
     });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
     canvasHost.appendChild(this.renderer.domElement);
     this.renderer.domElement.style.touchAction = 'none';
     this.renderer.domElement.style.display = 'block';
-    this.earth = createEarth(this.renderer);
-    this.scene.add(this.earth.group, this.earth.stars, this.ambient, this.skylight, this.ring.line);
-    // Haze between the camera and distant ground, only while low in the atmosphere.
-    this.scene.fog = this.fog;
+    this.pipeline = new Pipeline(this.renderer);
+    this.earth = new Earth(this.renderer, this.exposure);
+    this.stars = new Stars(this.exposure);
+    this.moon = new Moon(this.exposure);
+    this.stars.points.layers.set(LAYER_SKY);
+    this.moon.mesh.layers.set(LAYER_SKY);
+    this.environment = new Environment(this.renderer, this.earth.dayMap);
+
+    // The Sun's shadows, cast in a box around the followed vehicle (see `aimLights`).
+    this.sunLight.castShadow = true;
+    this.sunLight.shadow.mapSize.set(SHADOW_MAP, SHADOW_MAP);
+    this.sunLight.shadow.bias = -0.0002;
+    onOverlay(this.ring.line);
+    this.scene.add(
+      this.earth.group,
+      this.stars.points,
+      this.moon.mesh,
+      this.sunLight,
+      this.sunLight.target,
+      this.moonLight,
+      this.moonLight.target,
+      this.ring.line,
+    );
     this.rig = new CameraRig(this.renderer.domElement);
   }
 
@@ -113,12 +212,21 @@ export class World {
     this.renderer.domElement.style.width = `${width}px`;
     this.renderer.domElement.style.height = `${height}px`;
     this.rig.resize(width, height);
+    const size = this.renderer.getDrawingBufferSize(this.scratch.size);
+    this.pipeline.resize(size.x, size.y);
   }
 
-  setRun(run: SimRun | null, tracks: Track[]): void {
+  setRun(run: SimRun | null, tracks: Track[], sky: SkyData | null): void {
     this.clearRun();
+    this.setSky(sky);
     this.run = run;
     if (!run) return;
+    const years = yearsSinceJ2000(run);
+    if (this.air) this.stars.setAir(this.air, years);
+    const obliquity = THREE.MathUtils.degToRad(23.439_291 - 0.013_004_2 * (years / 100));
+    this.eclipticPole.set(0, -Math.sin(obliquity), Math.cos(obliquity));
+    const surface = run.mission.weather?.winds[0];
+    this.wind = surface ? Math.hypot(surface[1], surface[2]) : DEFAULT_SEA_WIND;
     const recoverable = run.mission.recovery != null;
     this.bodies = run.bodies.map((info, i) => {
       const track = tracks[i] ?? new Track(new Float64Array(0), run.info.fields);
@@ -138,9 +246,13 @@ export class World {
         }),
       );
       dot.frustumCulled = false;
+      onOverlay(dot);
       const showTrail = info.kind !== 'payload' && info.kind !== 'fairing';
       const trail = track.length > 1 ? new Trail(track, run.info.theta0, run.info.omega, color) : null;
-      if (trail) trail.group.visible = showTrail;
+      if (trail) {
+        trail.group.visible = showTrail;
+        onOverlay(trail.group);
+      }
       const label = document.createElement('button');
       label.type = 'button';
       label.className = 'scene-label';
@@ -164,6 +276,8 @@ export class World {
         axis: new THREE.Vector3(0, 1, 0),
         centre: new THREE.Vector3(),
         visible: false,
+        thrust: 0,
+        altitude: 0,
       };
     });
 
@@ -185,9 +299,27 @@ export class World {
       this.ground.push(site);
       this.earth.addPatch(lat, lon, 60_000);
     }
-    for (const g of this.ground) this.scene.add(g);
+    for (const g of this.ground) {
+      g.traverse((o) => {
+        if (o instanceof THREE.Mesh) o.castShadow = o.receiveShadow = true;
+      });
+      this.scene.add(g);
+    }
     this.placeObserver(run);
     this.followed = -1;
+    this.pipeline.cut();
+  }
+
+  /** The flight's air: rebuilds everything that draws with it when it changes. */
+  private setSky(sky: SkyData | null): void {
+    if (sky === this.sky) return;
+    this.sky = sky;
+    this.air?.dispose();
+    this.air = sky ? new Air(sky) : null;
+    this.pipeline.setAir(this.air);
+    this.earth.setAir(this.air);
+    this.environment.setAir(this.air);
+    this.exhaust = this.air ? exhaustRadiance(this.air) : null;
   }
 
   /** A viewing site 7 km from the pad, off to the side of the flight path. */
@@ -225,21 +357,54 @@ export class World {
     this.earth.clearPatches();
   }
 
+  /**
+   * The Sun (unit vector) and Moon (m) at run time `t`, Earth-fixed, from the run's ephemeris.
+   * Ten minutes apart, the samples are close enough to interpolate in straight lines.
+   */
+  private bodiesInSky(run: SimRun, t: number, theta: number): void {
+    const { sun, moon } = this.scratch;
+    const e = run.info.ephemeris;
+    const first = e[0];
+    if (!first) {
+      sun.set(...run.info.sun);
+      moon.set(0, 0, 0);
+    } else {
+      const second = e[1] ?? first;
+      const step = second[0] - first[0] || 1;
+      const x = Math.min(Math.max((t - first[0]) / step, 0), e.length - 1);
+      const i = Math.min(Math.floor(x), Math.max(e.length - 2, 0));
+      const a = e[i] ?? first;
+      const b = e[i + 1] ?? a;
+      const f = x - i;
+      sun.set(a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f, a[3] + (b[3] - a[3]) * f).normalize();
+      moon.set(a[4] + (b[4] - a[4]) * f, a[5] + (b[5] - a[5]) * f, a[6] + (b[6] - a[6]) * f);
+    }
+    toEarthFixed(sun, theta);
+    toEarthFixed(moon, theta);
+  }
+
   render(dt: number, state: WorldState): void {
     const run = this.run;
-    const width = this.renderer.domElement.clientWidth;
-    const height = this.renderer.domElement.clientHeight;
-    if (!run) {
-      this.rig.update(dt, { position: new THREE.Vector3(R_EQ * 3, 0, 0), size: 1e6 });
-      this.renderer.render(this.scene, this.rig.camera);
+    const air = this.air;
+    const camera = this.rig.camera;
+    const s = this.scratch;
+    const exposure = this.pipeline.exposure;
+    this.exposure.value = exposure;
+    if (!run || !air) {
+      this.rig.update(dt, { position: s.idle, size: 1e6 });
+      this.pipeline.render(dt, this.scene, camera, s.sun, false);
       return;
     }
     const { time } = state;
     const { theta0, omega } = run.info;
     const theta = theta0 + omega * time;
-    const sun = new THREE.Vector3(...eciToEcef([...run.info.sun], theta));
-    this.earth.setSun(sun);
-    this.earth.stars.rotation.z = -theta;
+    this.bodiesInSky(run, time, theta);
+    air.setSun(s.sun, run.info.sunDistance);
+    moonlight(s.moon, s.sun, air.sunIlluminance, s.moonlight);
+    s.moonDir.copy(s.moon).normalize();
+    this.earth.setLights(s.sun, s.moonDir, s.moonlight, this.wind);
+    toEarthFixed(s.north.copy(this.eclipticPole), theta);
+    this.moon.update(s.moon, s.north, s.sun, air.sunIlluminance);
 
     for (const b of this.bodies) this.updateBody(b, time, theta0, omega, b.info.id === state.selected);
 
@@ -249,17 +414,81 @@ export class World {
     if (followed) {
       if (this.followed >= 0 && this.followed !== active) {
         const before = this.bodies[this.followed];
-        if (before) this.rig.retarget(before.centre, followed.centre);
+        if (before) {
+          this.rig.retarget(before.centre, followed.centre);
+          if (before.centre.distanceTo(followed.centre) > 20_000) this.pipeline.cut();
+        }
       }
+      // A seek that carries the body far is a cut too, as much as switching to another body is.
+      const played = state.playing ? dt * state.rate : 0;
+      const seeked = Math.abs(time - this.lastTime - played) > Math.max(1, played);
+      if (seeked && this.followed === active && this.lastCentre.distanceTo(followed.centre) > 20_000)
+        this.pipeline.cut();
+      this.lastTime = time;
+      this.lastCentre.copy(followed.centre);
       this.followed = active;
       const target = { position: followed.centre, size: followed.model?.length ?? 50 };
       this.rig.setMode(state.camera, target);
+      if (this.mode !== state.camera) this.pipeline.cut();
+      this.mode = state.camera;
       this.rig.update(dt, target);
       this.updateRing(followed, time, theta);
+      this.aimLights(followed, exposure);
+      this.scene.environment = this.environment.update(dt, followed.centre, s.sun);
+      this.scene.environmentIntensity = exposure;
     }
-    this.updateSky(sun);
-    this.updateMarkers(width, height, state.selected);
-    this.renderer.render(this.scene, this.rig.camera);
+    const glow = this.updatePlumes(camera.position, exposure);
+    this.stars.update(theta, camera, this.pipeline.renderHeight);
+    this.updateMarkers(this.renderer.domElement.clientWidth, this.renderer.domElement.clientHeight, state.selected);
+    this.pipeline.render(dt, this.scene, camera, s.sun, glow);
+  }
+
+  /**
+   * Sunlight and moonlight on the followed vehicle, as they arrive through the air there, with the
+   * Sun's shadow box fitted around it (and the pad, while it stands there).
+   */
+  private aimLights(b: BodyView, exposure: number): void {
+    const air = this.air;
+    if (!air) return;
+    const { sun, moonDir, moonlight: moon, light, stretched } = this.scratch;
+    air.sunlightAt(b.centre, light);
+    this.sunLight.color.setRGB(light.x, light.y, light.z);
+    this.sunLight.intensity = exposure;
+    air.transmittedAt(b.centre, stretch(stretched.copy(moonDir)).normalize(), light).multiply(moon);
+    this.moonLight.color.setRGB(light.x, light.y, light.z);
+    this.moonLight.intensity = exposure;
+    this.moonLight.position.copy(b.centre).addScaledVector(moonDir, 1_000);
+    this.moonLight.target.position.copy(b.centre);
+
+    const extent = Math.max(b.model?.length ?? 50, 20) * 1.2;
+    const shadow = this.sunLight.shadow.camera;
+    this.sunLight.position.copy(b.centre).addScaledVector(sun, extent * 4);
+    this.sunLight.target.position.copy(b.centre);
+    shadow.left = -extent;
+    shadow.right = extent;
+    shadow.top = extent;
+    shadow.bottom = -extent;
+    shadow.near = extent * 2;
+    shadow.far = extent * 6;
+    shadow.updateProjectionMatrix();
+    this.sunLight.shadow.normalBias = (2 * extent) / SHADOW_MAP;
+  }
+
+  /**
+   * The exhaust of every burning body, seen through the air between it and the camera; whether
+   * any shows.
+   */
+  private updatePlumes(camera: THREE.Vector3, exposure: number): boolean {
+    const air = this.air;
+    const seen = this.scratch.light;
+    let any = false;
+    for (const b of this.bodies) {
+      if (!b.model || !b.visible) continue;
+      if (air) air.transmittanceBetween(camera, b.centre, seen).multiplyScalar(exposure);
+      else seen.setScalar(exposure);
+      if (updatePlume(b.model, b.thrust, b.altitude, this.exhaust, seen)) any = true;
+    }
+    return any;
   }
 
   private updateBody(b: BodyView, t: number, theta0: number, omega: number, selected: boolean): void {
@@ -304,7 +533,8 @@ export class World {
     if (!model) return;
     b.centre.copy(b.position).addScaledVector(b.axis, model.length / 2);
     const burning = t >= info.start && t <= info.end;
-    updatePlume(model, burning ? track.value('thrust', tc) : 0, track.value('alt', tc));
+    b.thrust = burning ? track.value('thrust', tc) : 0;
+    b.altitude = track.value('alt', tc);
     if (model.legs.length > 0) {
       // Legs swing out in the last seconds before touchdown.
       const deploy = info.endReason === 'Landed' ? (t - (info.end - 9)) / 2.5 : 0;
@@ -321,28 +551,6 @@ export class World {
     const { r, v } = this.scratch;
     b.track.state(Math.min(Math.max(t, b.info.start), b.info.end), r, v);
     this.ring.update(r, v, theta);
-  }
-
-  /** Daylight sky low in the atmosphere, fading to black with height and after sunset. */
-  private updateSky(sun: THREE.Vector3): void {
-    const p = this.rig.camera.position;
-    const radius = p.length();
-    const alt = radius - R_EQ * (1 - (1 / 298.257) * (p.z / radius) ** 2);
-    const elevation = p.dot(sun) / radius;
-    const day = THREE.MathUtils.smoothstep(elevation, -0.12, 0.08);
-    const air = Math.exp(-Math.max(0, alt) / 9_000);
-    const amount = day * air;
-    const dusk = THREE.MathUtils.smoothstep(elevation, -0.05, 0.25);
-    this.sky
-      .setRGB(0.32 + 0.22 * (1 - dusk), 0.52 - 0.12 * (1 - dusk), 0.82 - 0.3 * (1 - dusk), THREE.SRGBColorSpace)
-      .multiplyScalar(amount);
-    this.renderer.setClearColor(this.sky);
-    this.earth.starMaterial.opacity = 1 - Math.min(1, amount * 3);
-    this.ambient.intensity = 0.1;
-    this.skylight.position.copy(p).normalize();
-    this.skylight.intensity = 1.6 * amount;
-    this.fog.color.copy(this.sky);
-    this.fog.density = air / 120_000;
   }
 
   /**
@@ -400,8 +608,15 @@ export class World {
     this.clearRun();
     this.rig.dispose();
     this.earth.dispose();
+    this.stars.dispose();
+    this.moon.dispose();
+    this.environment.dispose();
+    this.pipeline.dispose();
+    this.air?.dispose();
     this.ring.dispose();
     this.dotMap.dispose();
+    this.sunLight.dispose();
+    this.moonLight.dispose();
     this.renderer.dispose();
     this.renderer.domElement.remove();
   }

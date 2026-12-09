@@ -1,5 +1,5 @@
-import { decodeCatalog, decodeRun } from './decode.ts';
-import type { Catalog, MissionSpec, SimRun } from './types.ts';
+import { decodeCatalog, decodeRun, decodeSkyLayout } from './decode.ts';
+import type { Catalog, MissionSpec, SimRun, SkyData, Sounding } from './types.ts';
 import type { WorkerRequest, WorkerResponse } from './worker.ts';
 
 /** `Omit` over each member of a union, not the union as a whole. */
@@ -41,6 +41,14 @@ export class SimClient {
     const response = await this.request({ type: 'catalog' });
     if (response.type !== 'catalog') throw new Error('Unexpected response');
     return decodeCatalog(response.catalog);
+  }
+
+  /** The sky tables for a flight's weather (the standard atmosphere's without one). */
+  async sky(weather: Sounding | null): Promise<SkyData> {
+    const response = await this.request({ type: 'sky', weather });
+    if (response.type !== 'sky') throw new Error('Unexpected response');
+    const { layout, ...tables } = response.sky;
+    return { layout: decodeSkyLayout(layout), ...tables };
   }
 
   async simulate(mission: MissionSpec): Promise<SimRun> {

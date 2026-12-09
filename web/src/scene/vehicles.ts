@@ -1,8 +1,35 @@
 // Vehicle models built from the simulator's parts list: stages, fairings, strap-ons, satellites and
 // capsules stacked along +y (the vehicle's long axis), with an exhaust plume that grows as the air
-// thins.
+// thins and glows as hot as its propellant burns.
 import * as THREE from 'three';
-import type { BodyInfo, Part } from '../sim/types.ts';
+import type { BodyInfo, Part, Propellant } from '../sim/types.ts';
+import type { Air } from './sky/air.ts';
+import { LAYER_GLOW } from './sky/pipeline.ts';
+
+/**
+ * What makes each propellant's exhaust visible near the nozzle: the temperature of the emitter and
+ * its emissivity across the visible. Alumina droplets from a solid motor's aluminised grain glow
+ * almost as a grey body; kerosene's soot glows strongly as it afterburns; methane burns nearly free
+ * of soot; and hydrogen's water vapour hardly emits in the visible at all.
+ */
+const EXHAUST: Record<Propellant, { kelvin: number; emissivity: number }> = {
+  solid: { kelvin: 2_400, emissivity: 0.6 },
+  kerolox: { kelvin: 1_900, emissivity: 0.4 },
+  methalox: { kelvin: 2_000, emissivity: 0.03 },
+  hydrolox: { kelvin: 2_500, emissivity: 0.003 },
+};
+
+/** Exhaust radiance near the nozzle for each propellant, cd/m², linear sRGB. */
+export type ExhaustRadiance = Record<Propellant, THREE.Vector3>;
+
+export function exhaustRadiance(air: Air): ExhaustRadiance {
+  const glow = (p: Propellant) =>
+    air.blackbody(EXHAUST[p].kelvin, new THREE.Vector3()).multiplyScalar(EXHAUST[p].emissivity);
+  return { solid: glow('solid'), kerolox: glow('kerolox'), methalox: glow('methalox'), hydrolox: glow('hydrolox') };
+}
+
+/** Largest exposed radiance a plume face may add (two faces overlap; the target holds 6e4). */
+const PLUME_CEILING = 2.5e4;
 
 const white = new THREE.MeshStandardMaterial({ color: 0xf2f2f0, roughness: 0.55, metalness: 0.05 });
 const soot = new THREE.MeshStandardMaterial({ color: 0x2a2a2c, roughness: 0.7, metalness: 0.2 });
@@ -202,24 +229,19 @@ function capsule(part: Part): THREE.Group {
 
 /**
  * A unit exhaust plume hanging below the nozzles (from y = 0 down to y = −1, radius 1 at the
- * nozzles), white-hot at the top and fading out downstream; additive blending turns the fade into
- * transparency. At sea level the air pinches it into a column that narrows downstream; its morph
- * target is the near-vacuum shape, fanning out to several times the vehicle's width.
+ * nozzles), brightest at the top and fading out downstream as it cools and mixes; additive blending
+ * turns the fade into transparency. At sea level the air pinches it into a column that narrows
+ * downstream; its morph target is the near-vacuum shape, fanning out to several times the vehicle's
+ * width.
  */
 const plumeGeometry = (() => {
   const g = new THREE.CylinderGeometry(1, 0.55, 1, 32, 12, true).translate(0, -0.5, 0);
   const position = g.getAttribute('position');
   const colors = new Float32Array(position.count * 3);
   const vacuum = new Float32Array(position.count * 3);
-  const hot = new THREE.Color(0xfff4dc);
-  const cool = new THREE.Color(0xff8a2a);
-  const c = new THREE.Color();
   for (let i = 0; i < position.count; i++) {
     const f = -position.getY(i);
-    c.copy(hot)
-      .lerp(cool, Math.min(1, f * 1.6))
-      .multiplyScalar((1 - f) ** 1.6);
-    colors.set([c.r, c.g, c.b], i * 3);
+    colors.fill((1 - f) ** 1.6, i * 3, i * 3 + 3);
     const spread = (1 + 5 * f ** 0.6) / (1 - 0.45 * f);
     vacuum.set([position.getX(i) * spread, position.getY(i), position.getZ(i) * spread], i * 3);
   }
@@ -228,20 +250,28 @@ const plumeGeometry = (() => {
   return g;
 })();
 
-const plumeMaterial = new THREE.MeshBasicMaterial({
-  vertexColors: true,
-  transparent: true,
-  blending: THREE.AdditiveBlending,
-  depthWrite: false,
-  side: THREE.DoubleSide,
-  fog: false,
-});
+function plumeMaterial(): THREE.MeshBasicMaterial {
+  return new THREE.MeshBasicMaterial({
+    vertexColors: true,
+    transparent: true,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    fog: false,
+  });
+}
+
+export interface Plume {
+  mesh: THREE.Mesh;
+  radius: number;
+  propellant: Propellant;
+  material: THREE.MeshBasicMaterial;
+}
 
 export interface VehicleModel {
   group: THREE.Group;
   /** One plume under the core and one under each attached strap-on, sized to its radius. */
-  plumes: { mesh: THREE.Mesh; radius: number }[];
-  plumeMaterial: THREE.MeshBasicMaterial;
+  plumes: Plume[];
   /** Hinges of the landing legs, if any. */
   legs: THREE.Object3D[];
   /** Length along the long axis (for camera distance). */
@@ -261,18 +291,22 @@ export function buildModel(parts: Part[], booster: boolean, recoverable: boolean
   const coreRadius = core[0] ? core[0].diameter / 2 : null;
   let radius = coreRadius ?? 1;
   let stageIndex = 0;
-  // Nozzles of strap-ons on the core: x, z and radius.
-  const strapOns: [number, number, number][] = [];
+  // Nozzles of strap-ons on the core: x, z, radius and what they burn.
+  const strapOns: [number, number, number, Propellant][] = [];
+  // The core's engines are the lowest stage's (or a lone strap-on's).
+  let corePropellant: Propellant = core[0]?.propellant ?? 'kerolox';
   for (const part of parts) {
     switch (part.kind) {
       case 'sideBoosters': {
         const g = sideBoosters(part, coreRadius);
         group.add(g);
         if (coreRadius !== null)
-          for (const b of g.children) strapOns.push([b.position.x, b.position.z, part.diameter / 2]);
+          for (const b of g.children)
+            strapOns.push([b.position.x, b.position.z, part.diameter / 2, part.propellant ?? 'solid']);
         if (coreRadius === null) {
           y = part.length;
           radius = part.diameter / 2;
+          corePropellant = part.propellant ?? 'solid';
         }
         break;
       }
@@ -328,17 +362,27 @@ export function buildModel(parts: Part[], booster: boolean, recoverable: boolean
   const bounds = new THREE.Box3().setFromObject(group);
   if (Number.isFinite(bounds.min.y)) for (const child of group.children) child.position.y -= bounds.min.y;
   y -= Math.min(0, bounds.min.y);
-  const ownPlumeMaterial = plumeMaterial.clone();
-  const nozzles: [number, number, number][] = [[0, 0, coreRadius ?? radius], ...strapOns];
-  const plumes = nozzles.map(([x, z, r]) => {
-    const mesh = new THREE.Mesh(plumeGeometry, ownPlumeMaterial);
+  // Paint and metal throw and take shadows; the exhaust is light, not matter in the way.
+  group.traverse((o) => {
+    if (o instanceof THREE.Mesh) o.castShadow = o.receiveShadow = true;
+  });
+  const materials = new Map<Propellant, THREE.MeshBasicMaterial>();
+  const nozzles: [number, number, number, Propellant][] = [[0, 0, coreRadius ?? radius, corePropellant], ...strapOns];
+  const plumes = nozzles.map(([x, z, r, propellant]) => {
+    let material = materials.get(propellant);
+    if (!material) {
+      material = plumeMaterial();
+      materials.set(propellant, material);
+    }
+    const mesh = new THREE.Mesh(plumeGeometry, material);
     mesh.position.set(x, 0, z);
     mesh.morphTargetInfluences = [0];
     mesh.visible = false;
+    mesh.layers.set(LAYER_GLOW);
     group.add(mesh);
-    return { mesh, radius: r };
+    return { mesh, radius: r, propellant, material };
   });
-  return { group, plumes, plumeMaterial: ownPlumeMaterial, legs, length: Math.max(y, 1), radius };
+  return { group, plumes, legs, length: Math.max(y, 1), radius };
 }
 
 /** Swings the landing legs out: 0 folded up against the body, 1 down and out at 30° from the axis. */
@@ -349,19 +393,36 @@ export function setLegs(model: VehicleModel, deployed: number): void {
 /**
  * Sets the plumes for the current thrust, shared evenly between the core and any strap-ons:
  * longer with thrust, and fanning out as ambient pressure falls (an under-expanded nozzle in
- * near-vacuum makes a huge, faint plume).
+ * near-vacuum makes a huge, faint plume). Their glow is `radiance` for what they burn, times
+ * `seen` (the camera's exposure and the air's transmittance on the way to it, per channel).
+ * Returns whether any plume shows.
  */
-export function updatePlume(model: VehicleModel, thrust: number, altitude: number): void {
+export function updatePlume(
+  model: VehicleModel,
+  thrust: number,
+  altitude: number,
+  radiance: ExhaustRadiance | null,
+  seen: THREE.Vector3,
+): boolean {
   const thin = Math.min(1, Math.max(0, (altitude - 5_000) / 60_000));
   const each = thrust / model.plumes.length;
   const length = (6 + Math.sqrt(each / 1e5) * 5) * (1 + thin * 3);
-  for (const { mesh, radius } of model.plumes) {
-    mesh.visible = thrust > 0;
+  for (const { mesh, radius, propellant, material } of model.plumes) {
+    mesh.visible = thrust > 0 && radiance !== null;
     mesh.scale.set(radius * 0.9, length, radius * 0.9);
     if (mesh.morphTargetInfluences) mesh.morphTargetInfluences[0] = thin;
+    const glow = radiance?.[propellant];
+    if (!glow) continue;
+    // With no air to afterburn in, the expanding exhaust cools and fades fast past the nozzle.
+    const k = 1 - thin * 0.85;
+    const r = glow.x * seen.x * k;
+    const g = glow.y * seen.y * k;
+    const b = glow.z * seen.z * k;
+    const peak = Math.max(r, g, b);
+    const scale = peak > PLUME_CEILING ? PLUME_CEILING / peak : 1;
+    material.color.setRGB(r * scale, g * scale, b * scale);
   }
-  // Dimmer as it spreads out in near-vacuum.
-  model.plumeMaterial.color.setScalar(1 - thin * 0.6);
+  return thrust > 0 && radiance !== null;
 }
 
 export function shapeAt(body: BodyInfo, t: number): number {

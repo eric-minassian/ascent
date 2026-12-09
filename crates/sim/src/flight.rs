@@ -920,6 +920,7 @@ impl<'m> Plan<'m> {
                 length: b.length,
                 count: b.count,
                 engines: 1,
+                propellant: Some(b.engine.propellant),
             });
         }
         let enclosed = with_fairing && v.fairing.as_ref().is_some_and(|f| f.encloses_upper_stage);
@@ -945,6 +946,7 @@ impl<'m> Plan<'m> {
             length: f.length,
             count: 1,
             engines: 0,
+            propellant: None,
         }
     }
 
@@ -957,6 +959,7 @@ impl<'m> Plan<'m> {
             length: s.length,
             count: 1,
             engines: s.engine_count,
+            propellant: Some(s.engine.propellant),
         }
     }
 
@@ -975,6 +978,7 @@ impl<'m> Plan<'m> {
             length: height,
             count,
             engines: 0,
+            propellant: None,
         }
     }
 
@@ -991,6 +995,7 @@ impl<'m> Plan<'m> {
             length,
             count: 1,
             engines: 0,
+            propellant: None,
         }
     }
 
@@ -1765,6 +1770,8 @@ impl<'m> Plan<'m> {
                 theta0: self.env.theta0,
                 omega: OMEGA_EARTH,
                 sun: [sun.x, sun.y, sun.z],
+                sun_distance: self.env.epoch.sun_distance_au(),
+                ephemeris: ephemeris(self.env.epoch, duration),
                 site: [self.m.site.lat, self.m.site.lon, self.m.site.alt],
                 fields: FIELDS.to_vec(),
                 duration,
@@ -2434,6 +2441,7 @@ impl<'m> Plan<'m> {
                     length: b.length,
                     count: 1,
                     engines: 1,
+                    propellant: Some(b.engine.propellant),
                 }],
             );
             self.fly_debris(
@@ -2472,6 +2480,7 @@ impl<'m> Plan<'m> {
                     length: f.length,
                     count: 1,
                     engines: 0,
+                    propellant: None,
                 }],
             );
             // Pneumatic pushers open the clamshell sideways at a couple of m/s.
@@ -2603,6 +2612,22 @@ fn missing_label(kind: &str) -> String {
         other => other,
     }
     .into()
+}
+
+/// Seconds between ephemeris samples: the Moon moves 0.09° in that time, which linear
+/// interpolation follows to a tenth of a kilometre.
+const EPHEMERIS_STEP: f64 = 600.0;
+
+/// The Sun's direction and the Moon's position over a flight (see `RunInfo::ephemeris`).
+fn ephemeris(epoch: Epoch, duration: f64) -> Vec<[f64; 7]> {
+    (0..=(duration / EPHEMERIS_STEP).ceil() as usize + 1)
+        .map(|i| {
+            let t = i as f64 * EPHEMERIS_STEP;
+            let at = epoch.plus(t);
+            let (s, m) = (at.sun_direction(), crate::ephemeris::moon_position(at));
+            [t, s.x, s.y, s.z, m.x, m.y, m.z]
+        })
+        .collect()
 }
 
 #[cfg(test)]

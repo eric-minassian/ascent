@@ -4,10 +4,25 @@
 use crate::constants::{G0, P_SL};
 use serde::{Deserialize, Serialize};
 
+/// What an engine burns, which sets how its exhaust looks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Propellant {
+    /// Kerosene and liquid oxygen.
+    Kerolox,
+    /// Methane and liquid oxygen.
+    Methalox,
+    /// Hydrogen and liquid oxygen.
+    Hydrolox,
+    /// Aluminized ammonium perchlorate composite.
+    Solid,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineSpec {
     pub name: String,
+    pub propellant: Propellant,
     /// Vacuum thrust of one engine, N.
     pub thrust_vac: f64,
     /// Vacuum specific impulse, s.
@@ -434,6 +449,7 @@ mod tests {
     #[test]
     fn thrust_falls_with_pressure() {
         let e = EngineSpec {
+            propellant: Propellant::Kerolox,
             name: "test".into(),
             thrust_vac: 914_000.0,
             isp_vac: 311.0,
@@ -489,6 +505,7 @@ mod tests {
             propellant: 40_000.0,
             engine: EngineSpec {
                 name: "test".into(),
+                propellant: Propellant::Solid,
                 thrust_vac: 1_000_000.0,
                 isp_vac: 250.0,
                 thrust_sl: None,

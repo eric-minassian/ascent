@@ -1,7 +1,10 @@
 // The simulator's JSON, as crates/sim serializes it (camelCase).
 
+export type Propellant = 'kerolox' | 'methalox' | 'hydrolox' | 'solid';
+
 export interface EngineSpec {
   name: string;
+  propellant: Propellant;
   thrustVac: number;
   ispVac: number;
   thrustSl?: number | null;
@@ -223,6 +226,10 @@ export interface RunInfo {
   theta0: number;
   omega: number;
   sun: [number, number, number];
+  /** Earth–Sun distance at liftoff, AU. */
+  sunDistance: number;
+  /** Every 600 s from liftoff: [t, Sun unit vector, Moon position m], inertial. */
+  ephemeris: [number, number, number, number, number, number, number][];
   site: [number, number, number];
   fields: string[];
   duration: number;
@@ -237,6 +244,7 @@ export interface Part {
   length: number;
   count: number;
   engines: number;
+  propellant: Propellant | null;
 }
 
 export type BodyKind = 'upper' | 'booster' | 'sideBooster' | 'fairing' | 'payload';
@@ -341,4 +349,35 @@ export interface SimRun {
   summary: Summary;
   /** Wall-clock time the simulation took, ms. */
   elapsedMs: number;
+}
+
+/** The sizes and constants of the sky tables (crates/wasm `skyLayout`). */
+export interface SkyLayout {
+  top: number;
+  transmittance: [number, number];
+  multipleScattering: number;
+  irradiance: [number, number];
+  densitySamples: number;
+  sunRadius: number;
+  aerosolAsymmetry: number;
+  aerosolScaleHeight: number;
+  groundAlbedo: number;
+  /** The Sun's illuminance above the air at 1 AU, lux, linear sRGB. */
+  sunAt1Au: [number, number, number];
+  blackbodySamples: number;
+  blackbodyRange: [number, number];
+}
+
+/** How sunlight crosses one flight's air (crates/sim `optics`). */
+export interface SkyData {
+  layout: SkyLayout;
+  transmittance: Float32Array;
+  multipleScattering: Float32Array;
+  irradiance: Float32Array;
+  /** ln(n / n_standard) from the surface to the top. */
+  density: Float32Array;
+  /** Rayleigh, aerosol scattering, aerosol extinction and ozone, m⁻¹, three channels each. */
+  coefficients: number[];
+  /** Blackbody luminance by temperature, RGBA. */
+  blackbody: Float32Array;
 }

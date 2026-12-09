@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import { SimClient } from '../sim/client.ts';
 import { Track } from '../sim/track.ts';
-import type { Catalog, MissionSpec, SimRun } from '../sim/types.ts';
+import type { Catalog, MissionSpec, SimRun, SkyData, Sounding } from '../sim/types.ts';
 
 export type CameraMode = 'follow' | 'ground' | 'earth';
 
@@ -10,6 +10,8 @@ export interface Store {
   /** The mission as edited; runs when changed. */
   mission: MissionSpec | null;
   run: SimRun | null;
+  /** How sunlight crosses the run's air. */
+  sky: SkyData | null;
   tracks: Track[];
   status: 'loading' | 'running' | 'ready' | 'error';
   error: string | null;
@@ -30,10 +32,25 @@ export interface Store {
 let client: SimClient | null = null;
 const sim = () => (client ??= new SimClient());
 
+// The sky tables come from a second worker, so they're ready about when the flight is.
+let skyClient: SimClient | null = null;
+const skies = new Map<string, Promise<SkyData>>();
+function skyFor(weather: Sounding | null | undefined): Promise<SkyData> {
+  const key = weather ? `${weather.station} ${weather.released}` : 'standard';
+  let sky = skies.get(key);
+  if (!sky) {
+    sky = (skyClient ??= new SimClient()).sky(weather ?? null);
+    sky.catch(() => skies.delete(key));
+    skies.set(key, sky);
+  }
+  return sky;
+}
+
 export const useStore = create<Store>((set, get) => ({
   catalog: null,
   mission: null,
   run: null,
+  sky: null,
   tracks: [],
   status: 'loading',
   error: null,
@@ -57,10 +74,10 @@ export const useStore = create<Store>((set, get) => ({
   simulate: async (mission) => {
     set({ mission, status: 'running', error: null });
     try {
-      const run = await sim().simulate(mission);
+      const [run, sky] = await Promise.all([sim().simulate(mission), skyFor(mission.weather)]);
       if (get().mission !== mission) return;
       const tracks = run.tracks.map((data) => new Track(data, run.info.fields));
-      set({ run, tracks, status: 'ready', time: -10, playing: false, selected: 0 });
+      set({ run, sky, tracks, status: 'ready', time: -10, playing: false, selected: 0 });
     } catch (error) {
       if (get().mission !== mission) return;
       set({ status: 'error', error: error instanceof Error ? error.message : String(error) });

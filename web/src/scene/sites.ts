@@ -7,7 +7,7 @@ const concrete = new THREE.MeshStandardMaterial({ color: 0x9a9890, roughness: 0.
 const steel = new THREE.MeshStandardMaterial({ color: 0x6b6f76, roughness: 0.6, metalness: 0.4 });
 const deck = new THREE.MeshStandardMaterial({ color: 0x4b4d50, roughness: 0.8, metalness: 0.3 });
 const hull = new THREE.MeshStandardMaterial({ color: 0x23252a, roughness: 0.7, metalness: 0.3 });
-const marking = new THREE.MeshBasicMaterial({ color: 0xf2f2f0 });
+const marking = new THREE.MeshStandardMaterial({ color: 0xf2f2f0, roughness: 0.8 });
 
 /** Places `object` on the surface with x east, y up and z south. */
 export function placeOnSurface(object: THREE.Object3D, latDeg: number, lonDeg: number, alt: number): void {
