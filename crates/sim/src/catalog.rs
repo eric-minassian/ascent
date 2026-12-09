@@ -1034,10 +1034,10 @@ pub fn srb3(count: u32) -> SideBoosterSpec {
     const CURVE: [[f64; 2]; 10] = [
         [0.0, 2_050.0],
         [1.5, 2_300.0],
-        [15.0, 2_200.0],
-        [40.0, 1_900.0],
-        [70.0, 1_600.0],
-        [95.0, 1_350.0],
+        [15.0, 2_180.0],
+        [40.0, 1_880.0],
+        [70.0, 1_580.0],
+        [95.0, 1_330.0],
         [102.0, 1_100.0],
         [106.0, 700.0],
         [110.0, 180.0],
@@ -1156,10 +1156,10 @@ pub fn h3(solids: u32, fairing: H3Fairing) -> VehicleSpec {
             pitch_kick_time: 8.0,
             pitch_kick_duration: 8.0,
             // Fitted to each reference flight's plan. F7's puts the vehicle at 127 km at fairing
-            // separation, 216 km at MECO and 228 km at second-stage ignition; 15° flies through
-            // all three within 2 km. F3's has 120 km at T+3:30 and 278 km at MECO; 9° gives 122
-            // and 273.
-            pitch_kick_deg: Some(if lighter { 9.0 } else { 15.0 }),
+            // separation, 216 km at MECO and 228 km at second-stage ignition; 14.6° flies
+            // through all three within 2 km. F3's has 120 km at T+3:30 and 278 km at MECO; 9°
+            // gives 122 and 274.
+            pitch_kick_deg: Some(if lighter { 9.0 } else { 14.6 }),
             booster_guidance_after: Some(4.0),
             // "About 66% for about the last 20 s" of the first-stage burn on H3-22, to ease the
             // load on the satellite as the stage empties; F7's heavier payload flew without it.

@@ -5,7 +5,7 @@ use crate::atmosphere::{Atmosphere, AtmosphereState};
 use crate::frames::{OMEGA_VEC, ecef_to_geodetic, enu_basis, relative_velocity};
 use crate::gravity::GravityModel;
 use crate::time::Epoch;
-use crate::vehicle::{DragCurve, EngineSpec, interpolate};
+use crate::vehicle::{BurnCurve, DragCurve, EngineSpec};
 use glam::DVec3;
 
 /// The physical world bodies move in.
@@ -120,8 +120,7 @@ pub struct StrapOns {
     pub count: u32,
     /// Propellant of all boosters at ignition, kg.
     pub propellant: f64,
-    /// (fraction of propellant burnt, fraction of rated thrust).
-    pub curve: Vec<[f64; 2]>,
+    pub curve: BurnCurve,
     /// Share of the thrust along the core's axis (cosine of the nozzle cant).
     pub axial: f64,
     /// Frontal area of all the boosters, m²: it adds to the body's drag area while they're on.
@@ -133,10 +132,7 @@ impl StrapOns {
         if aux <= 0.0 {
             return 0.0;
         }
-        if self.curve.is_empty() {
-            return 1.0;
-        }
-        interpolate(&self.curve, 1.0 - aux / self.propellant)
+        self.curve.level(1.0 - aux / self.propellant)
     }
 }
 
