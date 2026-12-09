@@ -141,6 +141,7 @@ export interface MissionSpec {
   recovery?: BoosterRecovery | null;
   burns: BurnPlan[];
   deployTime?: number | null;
+  deployDuration?: number;
   disposal?: BurnPlan | null;
   duration: number;
 }

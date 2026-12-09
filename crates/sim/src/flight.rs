@@ -152,10 +152,20 @@ struct Stage1 {
 
 /// Everything separated from the upper stage, flown after it.
 enum Spawn {
-    SideBoosters { t: f64, s: State },
-    Booster { t: f64, s: State },
-    Fairings { t: f64, s: State },
-    Payloads { t: f64, s: State },
+    SideBoosters {
+        t: f64,
+        s: State,
+    },
+    Booster {
+        t: f64,
+        s: State,
+    },
+    Fairings {
+        t: f64,
+        s: State,
+    },
+    /// Each satellite's release.
+    Payloads(Vec<(f64, State)>),
 }
 
 #[derive(Clone, Copy)]
@@ -609,7 +619,7 @@ impl<'m> Plan<'m> {
         parts.push(if with_fairing {
             self.fairing_part()
         } else {
-            self.payload_stack_part()
+            self.payload_stack_part(self.m.payload.count)
         });
         parts
     }
@@ -638,17 +648,18 @@ impl<'m> Plan<'m> {
         }
     }
 
-    fn payload_stack_part(&self) -> Part {
+    /// The satellites still on the stage.
+    fn payload_stack_part(&self, count: u32) -> Part {
         let p = &self.m.payload;
         let f = &self.m.vehicle.fairing;
         // Flat-panel satellites stack face to face; anything else sits in the fairing's volume.
-        let height = (p.size[2] * p.count as f64).min(f.length * 0.8);
+        let height = (p.size[2] * count as f64).min(f.length * 0.8);
         Part {
             kind: "payload",
             label: p.name.clone(),
             diameter: p.size[0].max(p.size[1]).min(f.diameter * 0.9),
             length: height,
-            count: p.count,
+            count,
             engines: 0,
         }
     }
@@ -811,7 +822,7 @@ impl<'m> Plan<'m> {
                 if fairing_on {
                     self.fairing_part()
                 } else {
-                    self.payload_stack_part()
+                    self.payload_stack_part(self.m.payload.count)
                 },
             ],
         );
@@ -883,7 +894,11 @@ impl<'m> Plan<'m> {
                     "Fairing separation",
                     format!("{:.0} km", altitude(s.r) / 1000.0),
                 );
-                out.reshape(upper, t, vec![self.stage_part(1), self.payload_stack_part()]);
+                out.reshape(
+                    upper,
+                    t,
+                    vec![self.stage_part(1), self.payload_stack_part(self.m.payload.count)],
+                );
                 spawns.push(Spawn::Fairings { t, s });
             }
             let cmd = Command::burn(up.engines, up.throttle(&s), frame.steering(sol.x));
@@ -938,7 +953,11 @@ impl<'m> Plan<'m> {
             // Heating never fell far enough (a very low orbit): drop it at cutoff.
             up.cfg.fixed_mass -= mass;
             out.event(t, upper, "fairingSep", "Fairing separation", "");
-            out.reshape(upper, t, vec![self.stage_part(1), self.payload_stack_part()]);
+            out.reshape(
+                upper,
+                t,
+                vec![self.stage_part(1), self.payload_stack_part(self.m.payload.count)],
+            );
             spawns.push(Spawn::Fairings { t, s });
         }
 
@@ -961,6 +980,12 @@ impl<'m> Plan<'m> {
         {
             let Leg { t, s, .. } = leg;
             let el = Elements::from_state(s.r, s.v);
+            let n = m.payload.count.max(1);
+            let gap = if n > 1 {
+                m.deploy_duration.max(0.0) / (n - 1) as f64
+            } else {
+                0.0
+            };
             out.event(
                 t,
                 upper,
@@ -974,9 +999,45 @@ impl<'m> Plan<'m> {
             record(&self.env, &mut out.tracks[upper], &leg.cfg, &after, t, &s);
             out.summary.deploy = Some(el);
             out.summary.deploy_time = Some(t);
-            leg.cfg.fixed_mass -= m.payload.mass * m.payload.count as f64;
-            out.reshape(upper, t, vec![self.stage_part(1)]);
-            spawns.push(Spawn::Payloads { t, s });
+            // One at a time over the release window, the stage coasting and lightening between.
+            let mut releases = Vec::new();
+            for i in 0..n {
+                if gap > 0.0
+                    && i > 0
+                    && !self.coast_to_trigger(
+                        &mut out,
+                        &mut leg,
+                        &BurnTrigger::At {
+                            t: deploy_at + gap * i as f64,
+                        },
+                        m.duration,
+                    )
+                {
+                    break;
+                }
+                releases.push((leg.t, leg.s));
+                leg.cfg.fixed_mass -= m.payload.mass;
+                if gap > 0.0 || i == n - 1 {
+                    let left = n - 1 - i;
+                    let mut parts = vec![self.stage_part(1)];
+                    if left > 0 {
+                        parts.push(self.payload_stack_part(left));
+                    }
+                    out.reshape(upper, leg.t, parts);
+                }
+            }
+            if gap > 0.0
+                && let Some(&(t_last, _)) = releases.last()
+            {
+                out.event(
+                    t_last,
+                    upper,
+                    "deployEnd",
+                    "Deployment complete",
+                    format!("{} × {} released", releases.len(), m.payload.name),
+                );
+            }
+            spawns.push(Spawn::Payloads(releases));
             if let Some(plan) = &m.disposal
                 && self.coast_to_trigger(&mut out, &mut leg, &plan.trigger, m.duration)
             {
@@ -1190,7 +1251,7 @@ impl<'m> Plan<'m> {
                 Spawn::Booster { t, s } => self.fly_booster_recorded(&mut out, upper, t, s),
                 Spawn::SideBoosters { t, s } => self.fly_side_boosters(&mut out, upper, t, s),
                 Spawn::Fairings { t, s } => self.fly_fairings(&mut out, upper, t, s),
-                Spawn::Payloads { t, s } => self.fly_payloads(&mut out, upper, t, s),
+                Spawn::Payloads(releases) => self.fly_payloads(&mut out, upper, &releases),
             }
         }
         self.finish(out)
@@ -1984,14 +2045,14 @@ impl<'m> Plan<'m> {
         }
     }
 
-    fn fly_payloads(&self, out: &mut Output, upper: usize, t0: f64, s0: State) {
+    fn fly_payloads(&self, out: &mut Output, upper: usize, releases: &[(f64, State)]) {
         let p = &self.m.payload;
-        let r_hat = s0.r.normalize();
-        let along = s0.v.normalize();
-        let normal = r_hat.cross(along).normalize();
         let n = p.count.max(1);
         let golden = 2.399_963_229_728_653;
-        for i in 0..n {
+        for (i, &(t0, s0)) in releases.iter().enumerate() {
+            let r_hat = s0.r.normalize();
+            let along = s0.v.normalize();
+            let normal = r_hat.cross(along).normalize();
             // Released together, the satellites drift apart at a few cm/s to tenths of a m/s
             // and string out along the orbit over the following hours.
             let f = if n > 1 { i as f64 / (n - 1) as f64 - 0.5 } else { 0.0 };
@@ -2173,6 +2234,28 @@ mod tests {
                 .t;
             assert!((got - want).abs() <= tol, "{kind} at T+{got:.1}, published T+{want}");
         }
+    }
+
+    #[test]
+    fn amazon_leo_satellites_leave_one_by_one() {
+        let r = run("amazon-leo-la-07");
+        let starts: Vec<f64> = r
+            .bodies
+            .iter()
+            .filter(|b| b.kind == BodyKind::Payload)
+            .map(|b| b.start)
+            .collect();
+        assert_eq!(starts.len(), 29);
+        // Evenly over the published window, T+21:10 to T+37:41.
+        for (i, t) in starts.iter().enumerate() {
+            let want = 1_270.0 + (2_261.0 - 1_270.0) * i as f64 / 28.0;
+            assert!((t - want).abs() < 1e-6, "satellite {i} at T+{t:.1}");
+        }
+        // Starlink's stack goes at once.
+        let starlink = run("starlink-10-50");
+        let mut payloads = starlink.bodies.iter().filter(|b| b.kind == BodyKind::Payload);
+        let first = payloads.next().expect("satellites").start;
+        assert!(payloads.all(|b| b.start == first));
     }
 
     /// The fact sheet's figure for the 551: 18,510 kg to a 400 km circular orbit at 28.5° with

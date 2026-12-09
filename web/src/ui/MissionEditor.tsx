@@ -275,15 +275,27 @@ export function MissionEditor() {
               </NativeSelect>
             </Field>
           </div>
-          <NumberField
-            label="Deploy at"
-            unit="min after liftoff"
-            value={Math.round(((draft.deployTime ?? 0) / 60) * 10) / 10}
-            min={0}
-            max={draft.duration / 60}
-            step={0.5}
-            onChange={(min) => update({ deployTime: min * 60 })}
-          />
+          <div className="grid grid-cols-2 gap-3">
+            <NumberField
+              label="Deploy at"
+              unit="min"
+              value={Math.round(((draft.deployTime ?? 0) / 60) * 10) / 10}
+              min={0}
+              max={draft.duration / 60}
+              step={0.5}
+              onChange={(min) => update({ deployTime: min * 60 })}
+            />
+            <NumberField
+              label="Release over"
+              unit="min"
+              value={Math.round(((draft.deployDuration ?? 0) / 60) * 10) / 10}
+              min={0}
+              max={draft.duration / 60}
+              step={0.5}
+              onChange={(min) => update({ deployDuration: min * 60 })}
+            />
+          </div>
+          <FieldDescription>After liftoff; 0 releases the whole stack at once.</FieldDescription>
         </FieldGroup>
       </FieldSet>
 

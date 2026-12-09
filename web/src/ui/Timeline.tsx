@@ -22,6 +22,7 @@ const MARKED = new Set([
   'seco1',
   'burn',
   'deploy',
+  'deployEnd',
   'landing',
   'entryBurn',
   'landingBurn',
