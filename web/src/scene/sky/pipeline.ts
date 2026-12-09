@@ -45,10 +45,13 @@ const ISO = 100;
 /** How fast the exposure follows the scene, s. */
 const ADAPTATION = 0.5;
 /**
- * Pre-exposed luminance below which the meter takes a pixel for unlit: some 13 stops under middle
- * grey, black once tone mapped.
+ * Luminance below which the meter takes a pixel for unlit, cd/m²: where a camera's meter stops
+ * reading, EV −3 at ISO 100 (L = K·2^EV/ISO), brighter than a night sky even under a full Moon.
+ * It's fixed in the scene's light rather than the exposure's, so the meter settles on the same
+ * exposure for a view wherever it starts from: a floor that moved with the exposure counted a night
+ * sky from a long exposure and not from a short one, and a night launch came out either way.
  */
-const METER_FLOOR = 2 ** -14;
+const METER_FLOOR = (METER_K * 2 ** -3) / ISO;
 /** Below this share of the frame lit, the meter has nothing to read and opens up this many stops. */
 const METER_MIN_LIT = 0.002;
 const METER_STEP = 6;
@@ -324,6 +327,7 @@ const METER = /* glsl */ `
 ${FINITE_GLSL}
 uniform sampler2D source;
 uniform vec2 block;
+uniform float threshold;
 varying vec2 vUv;
 void main() {
   float sum = 0.0;
@@ -332,7 +336,7 @@ void main() {
     for (int j = 0; j < 4; j++) {
       vec2 uv = vUv + (vec2(float(i), float(j)) / 4.0 - 0.375) * block;
       float y = dot(finite(texture2D(source, uv).rgb), vec3(0.2126, 0.7152, 0.0722));
-      if (y > ${METER_FLOOR.toExponential(2)}) {
+      if (y > threshold) {
         sum += log2(y);
         lit += 1.0;
       }
@@ -437,6 +441,8 @@ export class Pipeline {
   private readonly meterUniforms = {
     source: { value: null as THREE.Texture | null },
     block: { value: new THREE.Vector2(1 / METER_SIZE, 1 / METER_SIZE) },
+    /** The floor as the frame being metered holds it, pre-exposed. */
+    threshold: { value: 0 },
   };
   private readonly meter = new THREE.ShaderMaterial({
     vertexShader: VERTEX,
@@ -713,6 +719,7 @@ export class Pipeline {
       return;
     }
     this.meterUniforms.source.value = this.litTarget.texture;
+    this.meterUniforms.threshold.value = METER_FLOOR * this.exposure;
     this.quad.material = this.meter;
     r.setRenderTarget(this.meterTarget);
     this.quad.render(r);
