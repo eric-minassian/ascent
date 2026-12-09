@@ -1,0 +1,51 @@
+{
+  "name": "ascent",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:wasm": "bash scripts/build-wasm.sh",
+    "dev": "pnpm build:wasm && vite --config web/vite.config.ts",
+    "build": "pnpm build:wasm && vite build --config web/vite.config.ts",
+    "typecheck": "pnpm build:wasm && tsc --noEmit -p web/tsconfig.json && tsc --noEmit -p tsconfig.json && tsc --noEmit -p e2e/tsconfig.json",
+    "lint": "oxlint --type-aware --report-unused-disable-directives-severity=error && cargo clippy --workspace --all-targets -- -D warnings",
+    "format": "oxfmt && cargo fmt --all",
+    "format:check": "oxfmt --check && cargo fmt --all --check",
+    "test": "cargo test --workspace --release && vitest run",
+    "test:e2e": "playwright test"
+  },
+  "dependencies": {
+    "@eric-minassian/design": "github:eric-minassian/design#release",
+    "@ericminassian/platform": "^0.13.0",
+    "lucide-react": "^1.88.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "three": "^0.187.0",
+    "uplot": "^1.6.32",
+    "zustand": "^5.1.0"
+  },
+  "devDependencies": {
+    "@ericminassian/plat": "^0.13.0",
+    "@playwright/test": "^1.65.2",
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/node": "^26.6.11",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@types/three": "^0.187.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "oxfmt": "^0.82.0",
+    "oxlint": "^1.97.0",
+    "oxlint-tsgolint": "^7.0.2009",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1",
+    "vitest": "^5.1.2"
+  },
+  "devEngines": {
+    "runtime": {
+      "name": "node",
+      "version": "^26.0.0"
+    }
+  },
+  "packageManager": "pnpm@12.28.0"
+}

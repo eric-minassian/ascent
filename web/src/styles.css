@@ -1,0 +1,28 @@
+@import 'tailwindcss';
+@import '@eric-minassian/design/styles.css';
+
+/* Names of far-away bodies, drawn over the 3D view at their projected positions. */
+.scene-label {
+  position: absolute;
+  left: 0;
+  top: 0;
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: -9px 0 0 10px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+  color: rgb(255 255 255 / 0.82);
+  background: rgb(0 0 0 / 0.45);
+  border: 1px solid rgb(255 255 255 / 0.08);
+  cursor: pointer;
+  will-change: transform;
+}
+.scene-label[data-selected='true'] {
+  color: #fff;
+  border-color: color-mix(in srgb, var(--dot) 60%, transparent);
+}

@@ -1,0 +1,25 @@
+# Test, build and deploy on the platform. PRs get a preview at
+# https://ascent--pr-<n>.ericminassian.com (removed when the PR closes);
+# main deploys https://ascent.ericminassian.com.
+name: platform
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+
+permissions:
+  id-token: write
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: platform-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action != 'closed' }}
+
+jobs:
+  platform:
+    uses: eric-minassian/platform/.github/workflows/app.yml@main
+    with:
+      node-version: '26'

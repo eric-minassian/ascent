@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+members = ["crates/sim", "crates/wasm"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/eric-minassian/ascent"
+
+[workspace.dependencies]
+glam = { version = "0.34", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+
+# The simulation is numeric work in tight loops; tests run it end to end, so optimize them too.
+[profile.test]
+opt-level = 3
+
+[profile.dev]
+opt-level = 1

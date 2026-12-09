@@ -1,0 +1,38 @@
+const pad = (n: number) => String(n).padStart(2, '0');
+
+/** Mission time as launch broadcasts show it: T+00:02:28, T-00:00:10. */
+export function missionTime(t: number): string {
+  const sign = t < 0 ? '-' : '+';
+  const s = Math.floor(Math.abs(t));
+  return `T${sign}${pad(Math.floor(s / 3600))}:${pad(Math.floor((s % 3600) / 60))}:${pad(s % 60)}`;
+}
+
+/** Compact T+ for lists: T+2:28, T+1:05:00. */
+export function shortTime(t: number): string {
+  const sign = t < 0 ? '−' : '+';
+  const s = Math.round(Math.abs(t));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  return h > 0 ? `T${sign}${h}:${pad(m)}:${pad(s % 60)}` : `T${sign}${m}:${pad(s % 60)}`;
+}
+
+export function number(value: number, digits = 0): string {
+  if (!Number.isFinite(value)) return '—';
+  // Values that round to zero print as 0, not −0.
+  if (Math.abs(value) < 0.5 * 10 ** -digits) value = 0;
+  return value.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+}
+
+export function mass(kg: number): string {
+  return kg >= 10_000 ? `${number(kg / 1000, 1)} t` : `${number(kg)} kg`;
+}
+
+/** A duration in compact form: 42 s, 8 min 30 s, 1 h 05 min. */
+export function duration(seconds: number): string {
+  const s = Math.round(Math.abs(seconds));
+  if (s < 90) return `${s} s`;
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (h > 0) return `${h} h ${pad(m)} min`;
+  return s % 60 === 0 ? `${m} min` : `${m} min ${s % 60} s`;
+}

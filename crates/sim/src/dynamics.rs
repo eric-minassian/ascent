@@ -1,0 +1,399 @@
+//! Equations of motion for one body: gravity, thrust (with back-pressure loss), aerodynamic drag
+//! and lift, and propellant flow, integrated with classical RK4.
+
+use crate::atmosphere::{AtmosphereState, ussa76};
+use crate::frames::{OMEGA_VEC, ecef_to_geodetic, enu_basis, relative_velocity};
+use crate::gravity::GravityModel;
+use crate::time::Epoch;
+use crate::vehicle::{DragCurve, EngineSpec};
+use glam::DVec3;
+
+/// The physical world bodies move in.
+#[derive(Clone, Debug)]
+pub struct Environment {
+    pub gravity: GravityModel,
+    /// Liftoff epoch (t = 0).
+    pub epoch: Epoch,
+    /// Earth rotation angle at t = 0, rad.
+    pub theta0: f64,
+}
+
+impl Environment {
+    pub fn new(epoch: Epoch) -> Self {
+        Self {
+            gravity: GravityModel::default(),
+            epoch,
+            theta0: epoch.gmst(),
+        }
+    }
+
+    /// Earth rotation angle at mission time `t`.
+    pub fn theta(&self, t: f64) -> f64 {
+        self.theta0 + crate::constants::OMEGA_EARTH * t
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct State {
+    /// Inertial position and velocity.
+    pub r: DVec3,
+    pub v: DVec3,
+    /// Propellant left in the burning core stage, kg.
+    pub prop: f64,
+    /// Propellant left in strap-on boosters, kg (all of them together).
+    pub aux: f64,
+}
+
+/// Where the thrust (and the vehicle's long axis) points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Steering {
+    /// A fixed inertial direction.
+    Inertial(DVec3),
+    /// Pitch from local vertical and azimuth from north, both rad, in the local horizon frame.
+    PitchAzimuth { pitch: f64, azimuth: f64 },
+    /// Along the velocity relative to the air (zero angle of attack).
+    Prograde,
+    /// Against the velocity relative to the air.
+    Retrograde,
+    /// Along inertial velocity.
+    InertialPrograde,
+    /// Against inertial velocity.
+    InertialRetrograde,
+    /// u(t) ∝ λ + λ̇ (t − t_ref): the linear-tangent law of optimal powered flight.
+    LinearTangent {
+        lambda: DVec3,
+        lambda_dot: DVec3,
+        t_ref: f64,
+    },
+    /// An explicit inertial direction blended toward retrograde with a lateral tilt vector.
+    RetrogradeWithTilt(DVec3),
+}
+
+/// Controls held over an integration step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Command {
+    pub throttle: f64,
+    pub engines: u32,
+    pub steering: Steering,
+    /// Aerodynamic control acceleration (grid fins, lift), inertial, m/s^2.
+    pub aero_accel: DVec3,
+}
+
+impl Command {
+    pub fn coast(steering: Steering) -> Self {
+        Self {
+            throttle: 0.0,
+            engines: 0,
+            steering,
+            aero_accel: DVec3::ZERO,
+        }
+    }
+
+    pub fn burn(engines: u32, throttle: f64, steering: Steering) -> Self {
+        Self {
+            throttle,
+            engines,
+            steering,
+            aero_accel: DVec3::ZERO,
+        }
+    }
+}
+
+/// Strap-on boosters burning alongside the core: they can't throttle and follow their thrust
+/// curve, indexed by how much of their propellant is gone.
+#[derive(Clone, Debug)]
+pub struct StrapOns {
+    pub engine: EngineSpec,
+    pub count: u32,
+    /// Propellant of all boosters at ignition, kg.
+    pub propellant: f64,
+    /// (fraction of propellant burnt, fraction of rated thrust).
+    pub curve: Vec<[f64; 2]>,
+}
+
+impl StrapOns {
+    pub fn level(&self, aux: f64) -> f64 {
+        if aux <= 0.0 {
+            return 0.0;
+        }
+        let burnt = 1.0 - aux / self.propellant;
+        if self.curve.is_empty() {
+            return 1.0;
+        }
+        DragCurve {
+            points: self.curve.clone(),
+        }
+        .cd(burnt)
+    }
+}
+
+/// The parts of a body that set its mass, thrust and drag.
+#[derive(Clone, Debug)]
+pub struct BodyConfig {
+    /// Mass besides the burning propellant, kg.
+    pub fixed_mass: f64,
+    pub engine: Option<EngineSpec>,
+    pub strap_ons: Option<StrapOns>,
+    pub drag: DragCurve,
+    pub ref_area: f64,
+}
+
+impl BodyConfig {
+    pub fn mass(&self, s: &State) -> f64 {
+        self.fixed_mass + s.prop.max(0.0) + s.aux.max(0.0)
+    }
+
+    pub fn coasting(fixed_mass: f64, drag: DragCurve, ref_area: f64) -> Self {
+        Self {
+            fixed_mass,
+            engine: None,
+            strap_ons: None,
+            drag,
+            ref_area,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Derivative {
+    pub dr: DVec3,
+    pub dv: DVec3,
+    pub dprop: f64,
+    pub daux: f64,
+}
+
+/// Everything worth recording about a body at an instant.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Diagnostics {
+    pub lat: f64,
+    pub lon_inertial: f64,
+    pub alt: f64,
+    pub atm: AtmosphereState,
+    pub v_rel: DVec3,
+    pub mach: f64,
+    pub q: f64,
+    pub thrust: f64,
+    pub throttle: f64,
+    pub engines: u32,
+    pub mass: f64,
+    /// Non-gravitational acceleration (what an accelerometer reads), m/s^2.
+    pub sensed: DVec3,
+    pub attitude: DVec3,
+    pub gravity: DVec3,
+}
+
+pub fn local_frame(r: DVec3) -> (f64, f64, f64, DVec3, DVec3, DVec3) {
+    // Geodetic latitude and height don't depend on longitude, so the inertial vector can be used
+    // directly; its "longitude" is then the inertial one, which is what the ENU basis needs here.
+    let g = ecef_to_geodetic(r);
+    let (e, n, u) = enu_basis(g.lat, g.lon);
+    (g.lat, g.lon, g.alt, e, n, u)
+}
+
+pub fn steering_direction(steering: &Steering, t: f64, r: DVec3, v: DVec3) -> DVec3 {
+    match *steering {
+        Steering::Inertial(d) => d.normalize_or(DVec3::Z),
+        Steering::PitchAzimuth { pitch, azimuth } => {
+            let (_, _, _, e, n, u) = local_frame(r);
+            let (sp, cp) = pitch.sin_cos();
+            let (sa, ca) = azimuth.sin_cos();
+            (u * cp + (n * ca + e * sa) * sp).normalize()
+        }
+        Steering::Prograde => relative_velocity(r, v).normalize_or(r.normalize()),
+        Steering::Retrograde => -relative_velocity(r, v).normalize_or(r.normalize()),
+        Steering::InertialPrograde => v.normalize_or(r.normalize()),
+        Steering::InertialRetrograde => -v.normalize_or(r.normalize()),
+        Steering::LinearTangent {
+            lambda,
+            lambda_dot,
+            t_ref,
+        } => (lambda + lambda_dot * (t - t_ref)).normalize_or(lambda),
+        Steering::RetrogradeWithTilt(tilt) => {
+            (-relative_velocity(r, v).normalize_or(r.normalize()) + tilt).normalize_or(r.normalize())
+        }
+    }
+}
+
+pub fn evaluate(env: &Environment, cfg: &BodyConfig, cmd: &Command, t: f64, s: &State) -> (Derivative, Diagnostics) {
+    let mass = cfg.mass(s);
+    let (lat, lon, alt, _, _, _) = local_frame(s.r);
+    let atm = ussa76(alt.max(0.0));
+    let v_rel = s.v - OMEGA_VEC.cross(s.r);
+    let speed = v_rel.length();
+    let mach = if atm.speed_of_sound > 0.0 {
+        speed / atm.speed_of_sound
+    } else {
+        0.0
+    };
+    let q = 0.5 * atm.density * speed * speed;
+    let attitude = steering_direction(&cmd.steering, t, s.r, s.v);
+
+    let (mut thrust, mdot) = match (&cfg.engine, cmd.engines > 0 && cmd.throttle > 0.0 && s.prop > 0.0) {
+        (Some(engine), true) => {
+            let n = cmd.engines as f64;
+            (
+                engine.thrust(cmd.throttle, atm.pressure) * n,
+                engine.mass_flow() * cmd.throttle * n,
+            )
+        }
+        _ => (0.0, 0.0),
+    };
+    let mut aux_flow = 0.0;
+    if let Some(so) = &cfg.strap_ons {
+        let level = so.level(s.aux);
+        if level > 0.0 {
+            let n = so.count as f64;
+            thrust += so.engine.thrust(level, atm.pressure) * n;
+            aux_flow = so.engine.mass_flow() * level * n;
+        }
+    }
+
+    let drag = if speed > 1e-9 {
+        -v_rel / speed * (q * cfg.drag.cd(mach) * cfg.ref_area)
+    } else {
+        DVec3::ZERO
+    };
+    let gravity = env.gravity.acceleration(s.r);
+    let sensed = (attitude * thrust + drag) / mass + cmd.aero_accel;
+    let deriv = Derivative {
+        dr: s.v,
+        dv: gravity + sensed,
+        dprop: -mdot,
+        daux: -aux_flow,
+    };
+    let diag = Diagnostics {
+        lat,
+        lon_inertial: lon,
+        alt,
+        atm,
+        v_rel,
+        mach,
+        q,
+        thrust,
+        throttle: if mdot > 0.0 { cmd.throttle } else { 0.0 },
+        engines: if mdot > 0.0 { cmd.engines } else { 0 },
+        mass,
+        sensed,
+        attitude,
+        gravity,
+    };
+    (deriv, diag)
+}
+
+/// Mass flow (kg/s) a command draws.
+pub fn mass_flow(cfg: &BodyConfig, cmd: &Command) -> f64 {
+    match &cfg.engine {
+        Some(e) if cmd.engines > 0 && cmd.throttle > 0.0 => e.mass_flow() * cmd.throttle * cmd.engines as f64,
+        _ => 0.0,
+    }
+}
+
+fn add(s: &State, d: &Derivative, h: f64) -> State {
+    State {
+        r: s.r + d.dr * h,
+        v: s.v + d.dv * h,
+        prop: s.prop + d.dprop * h,
+        aux: s.aux + d.daux * h,
+    }
+}
+
+/// One classical Runge–Kutta step.
+pub fn rk4(env: &Environment, cfg: &BodyConfig, cmd: &Command, t: f64, s: &State, h: f64) -> State {
+    let (k1, _) = evaluate(env, cfg, cmd, t, s);
+    let (k2, _) = evaluate(env, cfg, cmd, t + h / 2.0, &add(s, &k1, h / 2.0));
+    let (k3, _) = evaluate(env, cfg, cmd, t + h / 2.0, &add(s, &k2, h / 2.0));
+    let (k4, _) = evaluate(env, cfg, cmd, t + h, &add(s, &k3, h));
+    State {
+        r: s.r + (k1.dr + 2.0 * k2.dr + 2.0 * k3.dr + k4.dr) * (h / 6.0),
+        v: s.v + (k1.dv + 2.0 * k2.dv + 2.0 * k3.dv + k4.dv) * (h / 6.0),
+        prop: (s.prop + (k1.dprop + 2.0 * k2.dprop + 2.0 * k3.dprop + k4.dprop) * (h / 6.0)).max(0.0),
+        aux: (s.aux + (k1.daux + 2.0 * k2.daux + 2.0 * k3.daux + k4.daux) * (h / 6.0)).max(0.0),
+    }
+}
+
+/// A step that ends exactly when the propellant runs out, if it would within `h`.
+pub fn step_to_depletion(cfg: &BodyConfig, cmd: &Command, s: &State, h: f64, reserve: f64) -> (f64, bool) {
+    let mdot = mass_flow(cfg, cmd);
+    if mdot <= 0.0 {
+        return (h, false);
+    }
+    let left = (s.prop - reserve).max(0.0) / mdot;
+    if left <= h { (left, true) } else { (h, false) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::constants::{MU_EARTH, R_EQ};
+    use crate::orbit::Elements;
+
+    fn coast_cfg() -> BodyConfig {
+        BodyConfig::coasting(1000.0, DragCurve::constant(0.0), 0.0)
+    }
+
+    #[test]
+    fn two_body_orbit_conserves_energy() {
+        let mut env = Environment::new(Epoch::from_j2000_seconds(0.0));
+        env.gravity = GravityModel::point_mass();
+        let r0 = R_EQ + 500_000.0;
+        let v0 = (MU_EARTH / r0).sqrt();
+        let mut s = State {
+            r: DVec3::new(r0, 0.0, 0.0),
+            v: DVec3::new(0.0, v0 * 0.6, v0 * 0.8),
+            prop: 0.0,
+            aux: 0.0,
+        };
+        let cfg = coast_cfg();
+        let cmd = Command::coast(Steering::InertialPrograde);
+        let e0 = 0.5 * s.v.length_squared() - MU_EARTH / s.r.length();
+        let period = std::f64::consts::TAU * (r0.powi(3) / MU_EARTH).sqrt();
+        let n = (period / 5.0).ceil() as usize;
+        let h = period / n as f64;
+        for i in 0..n {
+            s = rk4(&env, &cfg, &cmd, i as f64 * h, &s, h);
+        }
+        let e1 = 0.5 * s.v.length_squared() - MU_EARTH / s.r.length();
+        assert!(((e1 - e0) / e0).abs() < 1e-9, "energy drift {}", (e1 - e0) / e0);
+        assert!((s.r - DVec3::new(r0, 0.0, 0.0)).length() < 1.0, "closure {:?}", s.r);
+    }
+
+    #[test]
+    fn j2_regresses_the_node_at_the_analytic_rate() {
+        // Circular 500 km, 53°: dΩ/dt = -1.5 n J2 (Re/a)^2 cos i.
+        let env = Environment::new(Epoch::from_j2000_seconds(0.0));
+        let a = R_EQ + 500_000.0;
+        let el = Elements {
+            semi_major_axis: a,
+            eccentricity: 0.0,
+            inclination: 53.0,
+            raan: 0.0,
+            arg_perigee: 0.0,
+            true_anomaly: 0.0,
+            perigee_km: 0.0,
+            apogee_km: 0.0,
+            period_min: 0.0,
+        };
+        let (r, v) = el.to_state(MU_EARTH);
+        let mut s = State {
+            r,
+            v,
+            prop: 0.0,
+            aux: 0.0,
+        };
+        let cfg = coast_cfg();
+        let cmd = Command::coast(Steering::InertialPrograde);
+        let days = 1.0;
+        let h = 10.0;
+        let steps = (days * 86_400.0 / h) as usize;
+        for i in 0..steps {
+            s = rk4(&env, &cfg, &cmd, i as f64 * h, &s, h);
+        }
+        let back = Elements::from_state(s.r, s.v);
+        let n = (MU_EARTH / a.powi(3)).sqrt();
+        let rate = -1.5 * n * crate::constants::J2 * (R_EQ / a).powi(2) * 53f64.to_radians().cos();
+        let expected = (rate * days * 86_400.0).to_degrees();
+        let got = crate::orbit::normalize_angle_deg(back.raan);
+        // Osculating elements wobble; the mean rate must agree to a few percent.
+        assert!((got - expected).abs() < 0.1, "raan {got} expected {expected}");
+    }
+}

@@ -1,0 +1,118 @@
+import { Alert, AlertDescription } from '@eric-minassian/design/alert';
+import { Badge } from '@eric-minassian/design/badge';
+import type { ReactNode } from 'react';
+import { duration, mass, number, shortTime } from '../sim/format.ts';
+import type { Elements } from '../sim/types.ts';
+import { useStore } from '../state/store.ts';
+
+function Section({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <section className="flex flex-col gap-1">
+      <h3 className="text-xs font-medium text-muted-foreground">{title}</h3>
+      <dl className="flex flex-col gap-0.5">{children}</dl>
+    </section>
+  );
+}
+
+function Item({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className="flex items-baseline justify-between gap-3 text-sm">
+      <dt className="text-secondary-label">{label}</dt>
+      <dd className="text-right tabular-nums">{children}</dd>
+    </div>
+  );
+}
+
+const orbit = (e: Elements) => `${number(e.perigeeKm)} × ${number(e.apogeeKm)} km, ${number(e.inclination, 2)}°`;
+
+const OUTCOME = {
+  success: { label: 'Success', variant: 'success' },
+  partial: { label: 'Partial success', variant: 'warning' },
+  failure: { label: 'Failure', variant: 'error' },
+  '': { label: 'Incomplete', variant: 'secondary' },
+} as const;
+
+export function Summary() {
+  const run = useStore((s) => s.run);
+  if (!run) return null;
+  const s = run.summary;
+  const outcome = OUTCOME[s.outcome];
+  return (
+    <div className="flex flex-col gap-4">
+      <div className="flex items-center justify-between gap-2">
+        <Badge variant={outcome.variant}>{outcome.label}</Badge>
+        <span className="text-2xs text-muted-foreground">Simulated in {number(run.elapsedMs)} ms</span>
+      </div>
+      {s.warnings.length > 0 && (
+        <Alert variant="warning">
+          <AlertDescription>
+            <ul className="flex list-disc flex-col gap-1 pl-4">
+              {s.warnings.map((w) => (
+                <li key={w}>{w}</li>
+              ))}
+            </ul>
+          </AlertDescription>
+        </Alert>
+      )}
+      <Section title="Launch">
+        <Item label="Liftoff mass">{mass(s.liftoffMass)}</Item>
+        <Item label="Payload">{mass(s.payloadMass)}</Item>
+        <Item label="Launch azimuth">{number(s.launchAzimuthDeg, 1)}°</Item>
+        <Item label="Pitch kick">{number(s.pitchKickDeg, 2)}°</Item>
+        {s.maxQ && (
+          <Item label="Max-Q">
+            {number(s.maxQ.value / 1000, 1)} kPa at {shortTime(s.maxQ.t)}, {number(s.maxQ.altKm, 1)} km
+          </Item>
+        )}
+        {s.maxAccelG && (
+          <Item label="Peak acceleration">
+            {number(s.maxAccelG.value, 2)} g at {shortTime(s.maxAccelG.t)}
+          </Item>
+        )}
+      </Section>
+      {s.meco && (
+        <Section title="Main engine cutoff">
+          <Item label="Time">{shortTime(s.meco.t)}</Item>
+          <Item label="Altitude">{number(s.meco.altKm, 1)} km</Item>
+          <Item label="Speed">{number(s.meco.speed * 3.6)} km/h</Item>
+          <Item label="Downrange">{number(s.meco.downrangeKm)} km</Item>
+        </Section>
+      )}
+      {s.seco && (
+        <Section title="Second-stage cutoff">
+          <Item label="Time">{shortTime(s.seco.t)}</Item>
+          <Item label="Altitude">{number(s.seco.altKm, 1)} km</Item>
+          <Item label="Inertial speed">{number(s.seco.inertialSpeed)} m/s</Item>
+          {s.insertion && <Item label="Orbit">{orbit(s.insertion)}</Item>}
+          {s.upperPropAtSeco !== null && <Item label="Propellant left">{mass(s.upperPropAtSeco)}</Item>}
+        </Section>
+      )}
+      {s.deploy && s.deployTime !== null && (
+        <Section title="Deployment">
+          <Item label="Time">
+            {shortTime(s.deployTime)} ({duration(s.deployTime)})
+          </Item>
+          <Item label="Orbit">{orbit(s.deploy)}</Item>
+          <Item label="Period">{number(s.deploy.periodMin, 1)} min</Item>
+        </Section>
+      )}
+      {s.landing && (
+        <Section title="Booster landing">
+          <Item label="Result">
+            <Badge variant={s.landing.success ? 'success' : 'error'} size="sm">
+              {s.landing.success ? 'Landed' : 'Lost'}
+            </Badge>
+          </Item>
+          <Item label="Target">{s.landing.target}</Item>
+          <Item label="Time">{shortTime(s.landing.t)}</Item>
+          <Item label="Downrange">{number(s.landing.downrangeKm)} km</Item>
+          <Item label="Miss distance">{number(s.landing.missM, 1)} m</Item>
+          <Item label="Touchdown speed">
+            {number(s.landing.verticalSpeed, 1)} m/s down, {number(s.landing.horizontalSpeed, 1)} m/s across
+          </Item>
+          <Item label="Propellant left">{mass(s.landing.propLeft)}</Item>
+        </Section>
+      )}
+    </div>
+  );
+}

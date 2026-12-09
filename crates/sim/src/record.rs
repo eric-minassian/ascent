@@ -1,0 +1,276 @@
+//! What a run produces: a sampled track per body, the events, and a summary.
+
+use crate::dynamics::{Diagnostics, Environment, State};
+use crate::frames::{Geodetic, surface_distance, wrap_pi};
+use crate::orbit::Elements;
+use serde::Serialize;
+
+/// Columns of a track sample, in order. Positions and velocities are inertial (m, m/s);
+/// latitude and longitude are geodetic (deg); `speed` is relative to the ground, as launch
+/// webcasts show it; `accel` is what an accelerometer reads (m/s^2).
+pub const FIELDS: [&str; 25] = [
+    "t",
+    "x",
+    "y",
+    "z",
+    "vx",
+    "vy",
+    "vz",
+    "lat",
+    "lon",
+    "alt",
+    "speed",
+    "inertialSpeed",
+    "mass",
+    "prop",
+    "thrust",
+    "throttle",
+    "q",
+    "mach",
+    "accel",
+    "ax",
+    "ay",
+    "az",
+    "fpa",
+    "downrange",
+    "engines",
+];
+
+pub const STRIDE: usize = FIELDS.len();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BodyKind {
+    /// The upper stage, which is the whole vehicle until staging.
+    Upper,
+    Booster,
+    SideBooster,
+    Fairing,
+    Payload,
+}
+
+/// A piece of the vehicle for drawing: stacked bottom to top along the long axis.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Part {
+    pub kind: &'static str,
+    pub label: String,
+    pub diameter: f64,
+    pub length: f64,
+    /// Identical copies arranged around the core (strap-on boosters).
+    pub count: u32,
+    /// Engines at the base of each copy.
+    pub engines: u32,
+}
+
+/// The parts a body is made of from time `from` on.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Shape {
+    pub from: f64,
+    pub parts: Vec<Part>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BodyInfo {
+    pub id: usize,
+    pub name: String,
+    pub kind: BodyKind,
+    /// The body this one separated from.
+    pub parent: Option<usize>,
+    pub start: f64,
+    pub end: f64,
+    pub end_reason: String,
+    pub shapes: Vec<Shape>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Event {
+    pub t: f64,
+    pub body: usize,
+    pub kind: String,
+    pub label: String,
+    pub detail: String,
+}
+
+/// Samples a body's flight at a cadence plus at every event.
+#[derive(Clone, Debug)]
+pub struct Track {
+    pub data: Vec<f64>,
+    pub interval: f64,
+    next: f64,
+    site: Geodetic,
+}
+
+impl Track {
+    pub fn new(site: Geodetic, interval: f64) -> Self {
+        Self {
+            data: Vec::new(),
+            interval,
+            next: f64::NEG_INFINITY,
+            site,
+        }
+    }
+
+    pub fn due(&self, t: f64) -> bool {
+        t >= self.next - 1e-9
+    }
+
+    pub fn last_t(&self) -> Option<f64> {
+        self.data.len().checked_sub(STRIDE).map(|i| self.data[i])
+    }
+
+    pub fn push(&mut self, env: &Environment, t: f64, s: &State, d: &Diagnostics) {
+        if let Some(last) = self.last_t() {
+            if (t - last).abs() < 1e-6 {
+                // Same instant (an event right on a cadence sample): keep the later state.
+                self.data.truncate(self.data.len() - STRIDE);
+            } else if t < last {
+                return;
+            }
+        }
+        let lon = wrap_pi(d.lon_inertial - env.theta(t));
+        let here = Geodetic {
+            lat: d.lat,
+            lon,
+            alt: 0.0,
+        };
+        let speed = d.v_rel.length();
+        let (_, _, up) = crate::frames::enu_basis(d.lat, d.lon_inertial);
+        let fpa = if speed > 1e-6 {
+            (d.v_rel.dot(up) / speed).clamp(-1.0, 1.0).asin().to_degrees()
+        } else {
+            90.0
+        };
+        let row = [
+            t,
+            s.r.x,
+            s.r.y,
+            s.r.z,
+            s.v.x,
+            s.v.y,
+            s.v.z,
+            d.lat.to_degrees(),
+            lon.to_degrees(),
+            d.alt,
+            speed,
+            s.v.length(),
+            d.mass,
+            s.prop + s.aux,
+            d.thrust,
+            d.throttle,
+            d.q,
+            d.mach,
+            d.sensed.length(),
+            d.attitude.x,
+            d.attitude.y,
+            d.attitude.z,
+            fpa,
+            surface_distance(self.site, here),
+            d.engines as f64,
+        ];
+        self.data.extend_from_slice(&row);
+        self.next = t + self.interval;
+    }
+
+    pub fn len(&self) -> usize {
+        self.data.len() / STRIDE
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    pub fn get(&self, i: usize, field: usize) -> f64 {
+        self.data[i * STRIDE + field]
+    }
+}
+
+pub fn field(name: &str) -> usize {
+    FIELDS.iter().position(|f| *f == name).expect("known field")
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snapshot {
+    pub t: f64,
+    pub alt_km: f64,
+    /// Ground-relative speed, m/s.
+    pub speed: f64,
+    pub inertial_speed: f64,
+    /// Ground-relative flight-path angle, deg.
+    pub fpa: f64,
+    pub downrange_km: f64,
+    pub mass: f64,
+    pub prop: f64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Landing {
+    pub target: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub downrange_km: f64,
+    pub success: bool,
+    pub t: f64,
+    pub miss_m: f64,
+    pub vertical_speed: f64,
+    pub horizontal_speed: f64,
+    pub prop_left: f64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Peak {
+    pub t: f64,
+    pub value: f64,
+    pub alt_km: f64,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Summary {
+    pub outcome: String,
+    pub liftoff_mass: f64,
+    pub payload_mass: f64,
+    pub launch_azimuth_deg: f64,
+    pub pitch_kick_deg: f64,
+    pub max_q: Option<Peak>,
+    pub max_accel_g: Option<Peak>,
+    pub meco: Option<Snapshot>,
+    pub seco: Option<Snapshot>,
+    pub insertion: Option<Elements>,
+    pub deploy: Option<Elements>,
+    pub deploy_time: Option<f64>,
+    pub landing: Option<Landing>,
+    pub upper_prop_at_seco: Option<f64>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunInfo {
+    pub mission_id: String,
+    pub mission_name: String,
+    pub epoch: String,
+    /// Earth rotation angle at liftoff, rad: the Earth-fixed frame is the inertial one turned by
+    /// θ₀ + ωt about z.
+    pub theta0: f64,
+    pub omega: f64,
+    /// Unit vector to the Sun at liftoff (inertial).
+    pub sun: [f64; 3],
+    pub site: [f64; 3],
+    pub fields: Vec<&'static str>,
+    pub duration: f64,
+}
+
+pub struct SimResult {
+    pub info: RunInfo,
+    pub bodies: Vec<BodyInfo>,
+    pub tracks: Vec<Vec<f64>>,
+    pub events: Vec<Event>,
+    pub summary: Summary,
+}

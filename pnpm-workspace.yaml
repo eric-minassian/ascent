@@ -1,0 +1,6 @@
+# esbuild (used by `plat build`) installs its native binary with a build script.
+allowBuilds:
+  esbuild: true
+# The platform's own packages are installed as soon as they're released.
+minimumReleaseAgeExclude:
+  - '@ericminassian/*'

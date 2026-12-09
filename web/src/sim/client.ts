@@ -1,0 +1,51 @@
+import { decodeCatalog, decodeRun } from './decode.ts';
+import type { Catalog, MissionSpec, SimRun } from './types.ts';
+import type { WorkerRequest, WorkerResponse } from './worker.ts';
+
+/** `Omit` over each member of a union, not the union as a whole. */
+type WithoutId<T> = T extends unknown ? Omit<T, 'id'> : never;
+
+type Pending = { resolve: (value: WorkerResponse) => void; reject: (error: Error) => void };
+
+/** The simulator, running in a Web Worker. */
+export class SimClient {
+  private readonly worker = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' });
+  private readonly pending = new Map<number, Pending>();
+  private nextId = 1;
+
+  constructor() {
+    this.worker.addEventListener('message', (event: MessageEvent<WorkerResponse>) => {
+      const response = event.data;
+      const pending = this.pending.get(response.id);
+      if (!pending) return;
+      this.pending.delete(response.id);
+      if (response.type === 'error') pending.reject(new Error(response.message));
+      else pending.resolve(response);
+    });
+    this.worker.addEventListener('error', (event) => {
+      for (const p of this.pending.values()) p.reject(new Error(event.message || 'The simulator stopped'));
+      this.pending.clear();
+    });
+  }
+
+  private request(message: WithoutId<WorkerRequest>): Promise<WorkerResponse> {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      const request: WorkerRequest = { ...message, id };
+      this.worker.postMessage(request, []);
+    });
+  }
+
+  async catalog(): Promise<Catalog> {
+    const response = await this.request({ type: 'catalog' });
+    if (response.type !== 'catalog') throw new Error('Unexpected response');
+    return decodeCatalog(response.catalog);
+  }
+
+  async simulate(mission: MissionSpec): Promise<SimRun> {
+    const response = await this.request({ type: 'simulate', mission });
+    if (response.type !== 'simulate') throw new Error('Unexpected response');
+    return { mission, ...decodeRun(response.result), tracks: response.tracks, elapsedMs: response.elapsedMs };
+  }
+}

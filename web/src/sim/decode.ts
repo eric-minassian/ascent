@@ -1,0 +1,74 @@
+// Checks on the JSON the simulator hands back, so a mismatch between the Rust and TypeScript types
+// fails loudly at the boundary instead of as undefined values deep in the UI.
+import type { BodyInfo, Catalog, RunInfo, SimEvent, Summary } from './types.ts';
+
+type Guard<T> = (value: unknown) => value is T;
+
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+const isNumber = (v: unknown): v is number => typeof v === 'number';
+const isString = (v: unknown): v is string => typeof v === 'string';
+const arrayOf =
+  <T>(item: Guard<T>): Guard<T[]> =>
+  (v: unknown): v is T[] =>
+    Array.isArray(v) && v.every(item);
+
+const isRunInfo = (v: unknown): v is RunInfo =>
+  isRecord(v) &&
+  isString(v.missionId) &&
+  isString(v.epoch) &&
+  isNumber(v.theta0) &&
+  isNumber(v.omega) &&
+  isNumber(v.duration) &&
+  arrayOf(isString)(v.fields) &&
+  arrayOf(isNumber)(v.sun) &&
+  arrayOf(isNumber)(v.site);
+
+const BODY_KINDS = new Set(['upper', 'booster', 'sideBooster', 'fairing', 'payload']);
+
+const isBodyInfo = (v: unknown): v is BodyInfo =>
+  isRecord(v) &&
+  isNumber(v.id) &&
+  isString(v.name) &&
+  isString(v.kind) &&
+  BODY_KINDS.has(v.kind) &&
+  (v.parent === null || isNumber(v.parent)) &&
+  isNumber(v.start) &&
+  isNumber(v.end) &&
+  isString(v.endReason) &&
+  Array.isArray(v.shapes);
+
+const isEvent = (v: unknown): v is SimEvent =>
+  isRecord(v) && isNumber(v.t) && isNumber(v.body) && isString(v.kind) && isString(v.label) && isString(v.detail);
+
+const isSummary = (v: unknown): v is Summary =>
+  isRecord(v) && isString(v.outcome) && isNumber(v.liftoffMass) && arrayOf(isString)(v.warnings);
+
+export interface RunResult {
+  info: RunInfo;
+  bodies: BodyInfo[];
+  events: SimEvent[];
+  summary: Summary;
+}
+
+const isRunResult = (v: unknown): v is RunResult =>
+  isRecord(v) &&
+  isRunInfo(v.info) &&
+  arrayOf(isBodyInfo)(v.bodies) &&
+  arrayOf(isEvent)(v.events) &&
+  isSummary(v.summary);
+
+const isCatalog = (v: unknown): v is Catalog =>
+  isRecord(v) &&
+  Array.isArray(v.missions) &&
+  Array.isArray(v.vehicles) &&
+  Array.isArray(v.payloads) &&
+  Array.isArray(v.sites);
+
+function decode<T>(text: string, guard: Guard<T>, what: string): T {
+  const value: unknown = JSON.parse(text);
+  if (!guard(value)) throw new Error(`The simulator returned a malformed ${what}`);
+  return value;
+}
+
+export const decodeRun = (text: string): RunResult => decode(text, isRunResult, 'result');
+export const decodeCatalog = (text: string): Catalog => decode(text, isCatalog, 'catalog');

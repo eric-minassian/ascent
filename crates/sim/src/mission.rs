@@ -1,0 +1,143 @@
+//! A mission: vehicle, payload, launch site and time, target orbit and what happens after cutoff.
+
+use crate::vehicle::{PayloadSpec, VehicleSpec};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchSite {
+    pub id: String,
+    pub name: String,
+    /// Geodetic latitude and longitude, deg; height above the ellipsoid, m.
+    pub lat: f64,
+    pub lon: f64,
+    #[serde(default)]
+    pub alt: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetOrbit {
+    /// Heights above the equatorial radius, km.
+    pub perigee_km: f64,
+    pub apogee_km: f64,
+    pub inclination_deg: f64,
+    /// Height of upper-stage cutoff, km. Defaults to the perigee (insertion at perigee).
+    #[serde(default)]
+    pub insertion_km: Option<f64>,
+    /// Fly the northbound (ascending node) side of the plane rather than the southbound one.
+    #[serde(default = "yes")]
+    pub northbound: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum LandingTarget {
+    /// A ship downrange. Without `downrangeKm` it waits where the booster comes down without
+    /// steering, which is how drone ship positions are planned.
+    #[serde(rename_all = "camelCase")]
+    DroneShip { name: String, downrange_km: Option<f64> },
+    /// A pad on land, typically back at the launch site.
+    #[serde(rename_all = "camelCase")]
+    LandingZone { name: String, lat: f64, lon: f64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BoosterRecovery {
+    pub target: LandingTarget,
+    /// First-stage propellant kept at cutoff for the recovery burns, kg.
+    pub reserve_kg: f64,
+    #[serde(default = "three")]
+    pub boostback_engines: u32,
+    /// Entry burn: starts descending through this height, ends at this Earth-relative speed.
+    pub entry_burn: Option<EntryBurn>,
+    pub landing_engines: u32,
+    /// Throttle the landing burn is planned at; the margin above it absorbs dispersions.
+    pub landing_throttle: f64,
+}
+
+fn three() -> u32 {
+    3
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntryBurn {
+    pub engines: u32,
+    pub start_km: f64,
+    pub end_speed: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum BurnTrigger {
+    /// At a mission time, s after liftoff.
+    At {
+        t: f64,
+    },
+    Apogee,
+    Perigee,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum BurnGoal {
+    /// Burn prograde until the perigee reaches this height, km.
+    RaisePerigee { km: f64 },
+    /// Burn prograde until the apogee reaches this height, km.
+    RaiseApogee { km: f64 },
+    /// Burn retrograde until the perigee falls to this height, km.
+    LowerPerigee { km: f64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BurnPlan {
+    pub name: String,
+    pub trigger: BurnTrigger,
+    pub goal: BurnGoal,
+    #[serde(default = "full")]
+    pub throttle: f64,
+}
+
+fn full() -> f64 {
+    1.0
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MissionSpec {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub vehicle: VehicleSpec,
+    pub payload: PayloadSpec,
+    pub site: LaunchSite,
+    /// Liftoff, ISO 8601 UTC.
+    pub launch_time: String,
+    pub orbit: TargetOrbit,
+    #[serde(default)]
+    pub recovery: Option<BoosterRecovery>,
+    /// Upper-stage burns after the first cutoff and before deployment, in order.
+    #[serde(default)]
+    pub burns: Vec<BurnPlan>,
+    /// Payload release, s after liftoff. Defaults to a minute after the last burn.
+    #[serde(default)]
+    pub deploy_time: Option<f64>,
+    /// Upper-stage disposal after deployment.
+    #[serde(default)]
+    pub disposal: Option<BurnPlan>,
+    /// How long after liftoff the simulation runs, s.
+    #[serde(default = "default_duration")]
+    pub duration: f64,
+}
+
+fn default_duration() -> f64 {
+    3.0 * 3600.0
+}

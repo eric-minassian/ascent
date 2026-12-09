@@ -1,0 +1,34 @@
+import { expect, test } from '@playwright/test';
+
+test('simulates the default mission and plays it back', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto('/');
+
+  // The wasm simulator runs in a worker; its summary arrives with an outcome.
+  await expect(page.getByText('Success', { exact: true })).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByTestId('clock')).toHaveText('T-00:00:10');
+  await expect(page.locator('canvas')).toBeVisible();
+
+  await page.getByRole('button', { name: 'Play' }).click();
+  await expect(page.getByTestId('clock')).not.toHaveText('T-00:00:10', { timeout: 15_000 });
+
+  await page.getByRole('button', { name: 'Pause' }).click();
+
+  await page.getByRole('tab', { name: 'Events' }).click();
+  await page.getByRole('button', { name: /Payload deployment/ }).click();
+  await expect(page.getByTestId('clock')).toHaveText(/T\+00:5\d:\d\d/);
+  await expect(page.getByLabel('Telemetry').getByText('Coasting')).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test('reruns a mission edited in the form', async ({ page }) => {
+  await page.goto('/');
+  await expect(page.getByText('Success', { exact: true })).toBeVisible({ timeout: 60_000 });
+  await page.getByRole('tab', { name: 'Mission' }).click();
+  await page.getByLabel('Recovery').selectOption('expend');
+  await page.getByRole('button', { name: 'Simulate' }).click();
+  await page.getByRole('tab', { name: 'Summary' }).click();
+  await expect(page.getByText('Booster landing')).toHaveCount(0, { timeout: 60_000 });
+  await expect(page.getByText('Second-stage cutoff')).toBeVisible();
+});

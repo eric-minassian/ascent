@@ -1,0 +1,259 @@
+// The simulator's JSON, as crates/sim serializes it (camelCase).
+
+export interface EngineSpec {
+  name: string;
+  thrustVac: number;
+  ispVac: number;
+  thrustSl?: number | null;
+  throttleMin: number;
+  throttleMax: number;
+}
+
+export interface StageSpec {
+  name: string;
+  dryMass: number;
+  propellant: number;
+  engine: EngineSpec;
+  engineCount: number;
+  diameter: number;
+  length: number;
+}
+
+export interface SideBoosterSpec {
+  name: string;
+  count: number;
+  dryMass: number;
+  propellant: number;
+  engine: EngineSpec;
+  diameter: number;
+  length: number;
+  thrustCurve: [number, number][];
+}
+
+export interface DragCurve {
+  points: [number, number][];
+}
+
+export interface FlightProfile {
+  pitchKickTime: number;
+  pitchKickDuration: number;
+  throttleSchedule: [number, number][];
+  maxAccelG: number;
+  upperMaxAccelG: number;
+  mecoAltitudeKm: number;
+  separationDelay: number;
+  ignitionDelay: number;
+  fairingSeparationKm: number;
+  separationDv: number;
+}
+
+export interface VehicleSpec {
+  id: string;
+  name: string;
+  provider: string;
+  description: string;
+  stages: StageSpec[];
+  sideBoosters?: SideBoosterSpec | null;
+  fairing: { mass: number; diameter: number; length: number };
+  ascentDrag: DragCurve;
+  boosterDescentDrag?: DragCurve | null;
+  boosterLiftToDrag: number;
+  flightProfile: FlightProfile;
+}
+
+export interface PayloadSpec {
+  id: string;
+  name: string;
+  operator: string;
+  mass: number;
+  count: number;
+  adapterMass: number;
+  size: [number, number, number];
+  dragArea: number;
+  dragCd: number;
+  separationSpeed: number;
+  propulsion?: { name: string; thrust: number; isp: number; propellant: number } | null;
+  operationalAltitudeKm?: number | null;
+}
+
+export interface LaunchSite {
+  id: string;
+  name: string;
+  lat: number;
+  lon: number;
+  alt: number;
+}
+
+export interface TargetOrbit {
+  perigeeKm: number;
+  apogeeKm: number;
+  inclinationDeg: number;
+  insertionKm?: number | null;
+  northbound: boolean;
+}
+
+export type LandingTarget =
+  | { kind: 'droneShip'; name: string; downrangeKm?: number | null }
+  | { kind: 'landingZone'; name: string; lat: number; lon: number };
+
+export interface BoosterRecovery {
+  target: LandingTarget;
+  reserveKg: number;
+  boostbackEngines: number;
+  entryBurn?: { engines: number; startKm: number; endSpeed: number } | null;
+  landingEngines: number;
+  landingThrottle: number;
+}
+
+export type BurnTrigger = { kind: 'at'; t: number } | { kind: 'apogee' } | { kind: 'perigee' };
+
+export type BurnGoal =
+  | { kind: 'raisePerigee'; km: number }
+  | { kind: 'raiseApogee'; km: number }
+  | { kind: 'lowerPerigee'; km: number };
+
+export interface BurnPlan {
+  name: string;
+  trigger: BurnTrigger;
+  goal: BurnGoal;
+  throttle: number;
+}
+
+export interface MissionSpec {
+  id: string;
+  name: string;
+  description: string;
+  vehicle: VehicleSpec;
+  payload: PayloadSpec;
+  site: LaunchSite;
+  launchTime: string;
+  orbit: TargetOrbit;
+  recovery?: BoosterRecovery | null;
+  burns: BurnPlan[];
+  deployTime?: number | null;
+  disposal?: BurnPlan | null;
+  duration: number;
+}
+
+export interface Catalog {
+  missions: MissionSpec[];
+  vehicles: VehicleSpec[];
+  payloads: PayloadSpec[];
+  sites: LaunchSite[];
+}
+
+export interface RunInfo {
+  missionId: string;
+  missionName: string;
+  epoch: string;
+  /** Earth rotation angle at liftoff, rad. */
+  theta0: number;
+  omega: number;
+  sun: [number, number, number];
+  site: [number, number, number];
+  fields: string[];
+  duration: number;
+}
+
+export type PartKind = 'stage' | 'fairing' | 'payload' | 'sideBoosters' | 'fairingHalf' | 'satellite';
+
+export interface Part {
+  kind: PartKind;
+  label: string;
+  diameter: number;
+  length: number;
+  count: number;
+  engines: number;
+}
+
+export type BodyKind = 'upper' | 'booster' | 'sideBooster' | 'fairing' | 'payload';
+
+export interface BodyInfo {
+  id: number;
+  name: string;
+  kind: BodyKind;
+  parent: number | null;
+  start: number;
+  end: number;
+  endReason: string;
+  shapes: { from: number; parts: Part[] }[];
+}
+
+export interface SimEvent {
+  t: number;
+  body: number;
+  kind: string;
+  label: string;
+  detail: string;
+}
+
+export interface Elements {
+  semiMajorAxis: number;
+  eccentricity: number;
+  inclination: number;
+  raan: number;
+  argPerigee: number;
+  trueAnomaly: number;
+  perigeeKm: number;
+  apogeeKm: number;
+  periodMin: number;
+}
+
+export interface Snapshot {
+  t: number;
+  altKm: number;
+  speed: number;
+  inertialSpeed: number;
+  fpa: number;
+  downrangeKm: number;
+  mass: number;
+  prop: number;
+}
+
+export interface Peak {
+  t: number;
+  value: number;
+  altKm: number;
+}
+
+export interface Landing {
+  target: string;
+  lat: number;
+  lon: number;
+  downrangeKm: number;
+  success: boolean;
+  t: number;
+  missM: number;
+  verticalSpeed: number;
+  horizontalSpeed: number;
+  propLeft: number;
+}
+
+export interface Summary {
+  outcome: 'success' | 'partial' | 'failure' | '';
+  liftoffMass: number;
+  payloadMass: number;
+  launchAzimuthDeg: number;
+  pitchKickDeg: number;
+  maxQ: Peak | null;
+  maxAccelG: Peak | null;
+  meco: Snapshot | null;
+  seco: Snapshot | null;
+  insertion: Elements | null;
+  deploy: Elements | null;
+  deployTime: number | null;
+  landing: Landing | null;
+  upperPropAtSeco: number | null;
+  warnings: string[];
+}
+
+export interface SimRun {
+  mission: MissionSpec;
+  info: RunInfo;
+  bodies: BodyInfo[];
+  tracks: Float64Array[];
+  events: SimEvent[];
+  summary: Summary;
+  /** Wall-clock time the simulation took, ms. */
+  elapsedMs: number;
+}
