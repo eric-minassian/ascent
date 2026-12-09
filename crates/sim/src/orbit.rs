@@ -1,6 +1,7 @@
 //! Two-body (osculating) orbital elements.
 
 use crate::constants::{MU_EARTH, R_EQ};
+use crate::frames::wrap_pi;
 use glam::DVec3;
 use serde::Serialize;
 use std::f64::consts::{PI, TAU};
@@ -140,6 +141,35 @@ pub fn conditions_at_radius(rp: f64, ra: f64, r: f64, mu: f64) -> Option<(f64, f
     Some((v, cos_gamma.acos()))
 }
 
+/// The velocity to have at `r` to be on an orbit with perigee and apogee radii `rp` and `ra` and
+/// inclination `inc` (rad) whose plane passes through `r`. Of the two such planes it takes the
+/// one nearer the current orbit's, and the flight-path angle on the side `v` is on. Where `r` is
+/// outside [rp, ra] it flies level, and where the inclination is below the latitude it takes the
+/// nearest plane there is.
+pub fn required_velocity(r: DVec3, v: DVec3, rp: f64, ra: f64, inc: f64, mu: f64) -> DVec3 {
+    let rn = r.length();
+    let up = r / rn;
+    let speed = (mu * (2.0 / rn - 2.0 / (rp + ra))).max(0.0).sqrt();
+    // h² = μp, with the semi-latus rectum p = 2 rp ra / (rp + ra).
+    let h = (mu * 2.0 * rp * ra / (rp + ra)).sqrt();
+    let cos_g = if speed > 0.0 { (h / (rn * speed)).min(1.0) } else { 1.0 };
+    let sin_g = (1.0 - cos_g * cos_g).sqrt().copysign(v.dot(up));
+    // Unit normals of planes through r: cos φ e1 + sin φ e2, e1 the current orbit's. Their z
+    // component is k cos(φ − φ0), and the inclination asks for cos(inc).
+    let n_now = r.cross(v);
+    let e1 = (n_now - up * n_now.dot(up)).normalize();
+    let e2 = up.cross(e1);
+    let k = e1.z.hypot(e2.z);
+    let phi0 = e2.z.atan2(e1.z);
+    let d = (inc.cos() / k).clamp(-1.0, 1.0).acos();
+    let phi = [wrap_pi(phi0 + d), wrap_pi(phi0 - d)]
+        .into_iter()
+        .min_by(|x, y| x.abs().total_cmp(&y.abs()))
+        .unwrap_or(0.0);
+    let n = e1 * phi.cos() + e2 * phi.sin();
+    (n.cross(up) * cos_g + up * sin_g) * speed
+}
+
 /// Specific orbital energy of an orbit with these perigee and apogee radii.
 pub fn energy_of(rp: f64, ra: f64, mu: f64) -> f64 {
     -mu / (rp + ra)
@@ -183,6 +213,40 @@ mod tests {
         assert!((back.arg_perigee - 45.0).abs() < 1e-7);
         assert!((back.true_anomaly - 200.0).abs() < 1e-7);
         assert!((back.period_min - 94.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn required_velocity_turns_the_plane_and_reshapes_the_orbit() {
+        let (rp, ra) = (R_EQ + 150_000.0, R_EQ + 500_000.0);
+        let el = Elements {
+            semi_major_axis: 0.5 * (rp + ra),
+            eccentricity: (ra - rp) / (ra + rp),
+            inclination: 36.1,
+            raan: 30.0,
+            arg_perigee: 200.0,
+            true_anomaly: 170.0,
+            perigee_km: 0.0,
+            apogee_km: 0.0,
+            period_min: 0.0,
+        };
+        let (r, v) = el.to_state(MU_EARTH);
+        let same = required_velocity(r, v, rp, ra, 36.1_f64.to_radians(), MU_EARTH);
+        assert!((same - v).length() < 1e-6, "{}", (same - v).length());
+
+        let w = required_velocity(
+            r,
+            v,
+            R_EQ + 450_000.0,
+            R_EQ + 520_000.0,
+            49.4_f64.to_radians(),
+            MU_EARTH,
+        );
+        let got = Elements::from_state(r, w);
+        assert!((got.perigee_km - 450.0).abs() < 1e-3, "perigee {}", got.perigee_km);
+        assert!((got.apogee_km - 520.0).abs() < 1e-3, "apogee {}", got.apogee_km);
+        assert!((got.inclination - 49.4).abs() < 1e-9, "inclination {}", got.inclination);
+        // Still climbing, as it was.
+        assert!(w.dot(r) > 0.0 && v.dot(r) > 0.0);
     }
 
     #[test]

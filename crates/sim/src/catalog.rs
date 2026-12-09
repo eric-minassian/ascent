@@ -4,7 +4,8 @@
 //! guides, FCC filings) and otherwise from careful public estimates; comments say which.
 
 use crate::mission::{
-    BoosterRecovery, BurnGoal, BurnPlan, BurnTrigger, EntryBurn, LandingTarget, LaunchSite, MissionSpec, TargetOrbit,
+    BoosterRecovery, BurnGoal, BurnPlan, BurnTrigger, EntryBurn, LandingIgnition, LandingTarget, LaunchSite,
+    MissionSpec, TargetOrbit,
 };
 use crate::vehicle::{
     DragCurve, ElectricPropulsion, EngineSpec, FairingSpec, FlightProfile, PayloadSpec, SideBoosterSpec, StageSpec,
@@ -616,12 +617,16 @@ pub fn vulcan_vc6l() -> VehicleSpec {
     vulcan(6, CentaurV::Leo, true)
 }
 
-/// BE-3U at NG-2's rating: 175,000 lbf in vacuum (Blue Origin). Blue Origin publishes no Isp; the
-/// FAA's New Glenn models pair the uprated engine's 225,000 lbf with 220 kg/s, which is 464 s.
-pub fn be3u() -> EngineSpec {
+/// BE-3U at NG-2's rating, 175,000 lbf in vacuum, or from NG-3 on 200,000 lbf (Blue Origin). Blue
+/// Origin publishes no Isp; the FAA's New Glenn models pair a 225,000 lbf rating with 220 kg/s,
+/// which is 464 s.
+pub fn be3u(block: NewGlenn) -> EngineSpec {
     EngineSpec {
         name: "BE-3U".into(),
-        thrust_vac: 778_400.0,
+        thrust_vac: match block {
+            NewGlenn::Initial => 778_400.0,
+            NewGlenn::Uprated => 889_600.0,
+        },
         thrust_sl: None,
         isp_vac: 464.0,
         // User's guide: 88-100%.
@@ -630,14 +635,47 @@ pub fn be3u() -> EngineSpec {
     }
 }
 
-/// New Glenn as flown on NG-2 (November 2025): seven 550,000 lbf BE-4s and two 175,000 lbf
-/// BE-3Us. Dimensions from Blue Origin's NG-2 graphics and the payload user's guide.
-pub fn new_glenn() -> VehicleSpec {
+/// The BE-4 as uprated for New Glenn from NG-3 on: 640,000 lbf at sea level (Blue Origin), taken
+/// at the 550,000 lbf engine's Isp, and down to 220,000 lbf.
+pub fn be4_uprated() -> EngineSpec {
+    EngineSpec {
+        thrust_vac: 3_034_300.0,
+        thrust_sl: Some(2_846_900.0),
+        throttle_min: 0.344,
+        ..be4()
+    }
+}
+
+/// New Glenn's engine ratings: NG-1 and NG-2 flew 550,000 lbf BE-4s and 175,000 lbf BE-3Us, and
+/// from NG-3 on they run at 640,000 and 200,000.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NewGlenn {
+    Initial,
+    Uprated,
+}
+
+/// New Glenn: seven BE-4s on the booster and two BE-3Us above. Dimensions from Blue Origin's
+/// graphics and the payload user's guide; masses from NG-2 (see the stages).
+pub fn new_glenn(block: NewGlenn) -> VehicleSpec {
+    let (id, name, description, be4) = match block {
+        NewGlenn::Initial => (
+            "new-glenn-2025",
+            "New Glenn (2025)",
+            "As flown on NG-1 and NG-2, with 550,000 lbf BE-4s",
+            be4(),
+        ),
+        NewGlenn::Uprated => (
+            "new-glenn",
+            "New Glenn",
+            "Seven BE-4s on a reusable first stage, two BE-3Us above",
+            be4_uprated(),
+        ),
+    };
     VehicleSpec {
-        id: "new-glenn".into(),
-        name: "New Glenn".into(),
+        id: id.into(),
+        name: name.into(),
         provider: "Blue Origin".into(),
-        description: "Seven BE-4s on a reusable first stage, two BE-3Us above".into(),
+        description: description.into(),
         stages: vec![
             // Blue Origin publishes no stage masses. Seven BE-4s burn 1,013 t in the 185 s to
             // MECO, and the booster keeps its landing propellant on top of that. The dry mass is
@@ -645,8 +683,11 @@ pub fn new_glenn() -> VehicleSpec {
             StageSpec {
                 name: "GS1".into(),
                 dry_mass: 70_000.0,
-                propellant: 1_108_000.0,
-                engine: be4(),
+                propellant: match block {
+                    NewGlenn::Initial => 1_108_000.0,
+                    NewGlenn::Uprated => 1_298_000.0,
+                },
+                engine: be4,
                 engine_count: 7,
                 diameter: 7.0,
                 length: 57.4,
@@ -656,8 +697,11 @@ pub fn new_glenn() -> VehicleSpec {
             StageSpec {
                 name: "GS2".into(),
                 dry_mass: 30_000.0,
-                propellant: 238_000.0,
-                engine: be3u(),
+                propellant: match block {
+                    NewGlenn::Initial => 238_000.0,
+                    NewGlenn::Uprated => 276_000.0,
+                },
+                engine: be3u(block),
                 engine_count: 2,
                 diameter: 7.0,
                 // What shows between the booster and the fairing of the 98 m stack.
@@ -687,8 +731,12 @@ pub fn new_glenn() -> VehicleSpec {
             max_accel_g: 6.0,
             max_accel_g_with_fairing: None,
             upper_max_accel_g: 6.0,
-            // Brings SECO-1 and the fairing (on the heating limit) to NG-2's T+12:53 and T+3:50.
-            meco_altitude_km: 75.0,
+            // Brings SECO-1, the fairing (on the heating limit) and the booster's entry burn to
+            // NG-2's T+12:53, T+3:50 and T+6:48, and NG-3's T+13:01, T+3:42 and T+7:06.
+            meco_altitude_km: match block {
+                NewGlenn::Initial => 75.0,
+                NewGlenn::Uprated => 80.0,
+            },
             // NG-2 timeline: separation 4 s after MECO, GS2 ignition 8 s after that.
             separation_delay: 4.0,
             ignition_delay: 8.0,
@@ -707,12 +755,19 @@ pub fn vehicles() -> Vec<VehicleSpec> {
         vulcan_vc2s(),
         vulcan_vc4s(),
         vulcan_vc6l(),
-        new_glenn(),
+        new_glenn(NewGlenn::Initial),
+        new_glenn(NewGlenn::Uprated),
     ]
 }
 
 pub fn payloads() -> Vec<PayloadSpec> {
-    vec![starlink_v2_mini(), amazon_leo(), peregrine(), escapade()]
+    vec![
+        starlink_v2_mini(),
+        amazon_leo(),
+        peregrine(),
+        escapade(),
+        bluebird_block2(),
+    ]
 }
 
 /// Drone-ship recovery as flown on Starlink missions: no boostback, a three-engine entry burn and
@@ -735,6 +790,7 @@ fn falcon9_recovery(ship: &str, downrange_km: Option<f64>) -> BoosterRecovery {
         landing_engines: 1,
         // Planned for a ~23 s landing burn, as the timelines give.
         landing_throttle: 0.65,
+        landing_ignition: None,
     }
 }
 
@@ -961,7 +1017,7 @@ pub fn missions() -> Vec<MissionSpec> {
         .into_iter()
         .map(AtlasLeo::mission),
     )
-    .chain([vulcan_cert1(), amazon_leo_lv01(), ng2()])
+    .chain([vulcan_cert1(), amazon_leo_lv01(), ng2(), ng3()])
     .collect()
 }
 
@@ -1112,7 +1168,7 @@ fn ng2() -> MissionSpec {
         id: "ng-2".into(),
         name: "New Glenn NG-2".into(),
         description: "NASA's ESCAPADE toward Mars, booster landing on Jacklyn".into(),
-        vehicle: new_glenn(),
+        vehicle: new_glenn(NewGlenn::Initial),
         payload: escapade(),
         site: lc36(),
         launch_time: "2025-11-13T20:55:01Z".into(),
@@ -1146,6 +1202,7 @@ fn ng2() -> MissionSpec {
             landing_engines: 1,
             // A 36 s landing burn; NG-2's took 42 s.
             landing_throttle: 0.5,
+            landing_ignition: None,
         }),
         // SES-2 at T+25:00, SECO-2 at T+26:44: GCAT's elements for both probes, 199 x 3,971,603 km
         // at 29.53°, are a C3 of -0.20 km²/s².
@@ -1168,6 +1225,99 @@ fn ng2() -> MissionSpec {
             throttle: 1.0,
         }),
         duration: 6_120.0,
+    }
+}
+
+/// AST SpaceMobile's BlueBird 7, the first Block 2 satellite: 5,850 kg (GCAT), against the
+/// 6,100 kg NSF gives for the launch, the difference taken as its adapter. It flies folded, 4.3 m
+/// across and 1.6 m thick, and opens its 15 m array only in its working orbit.
+pub fn bluebird_block2() -> PayloadSpec {
+    PayloadSpec {
+        id: "bluebird-block-2".into(),
+        name: "BlueBird Block 2".into(),
+        operator: "AST SpaceMobile".into(),
+        mass: 5_850.0,
+        count: 1,
+        adapter_mass: 250.0,
+        size: [4.3, 4.3, 1.6],
+        drag_area: 6.9,
+        drag_cd: 2.2,
+        separation_speed: 0.3,
+        propulsion: None,
+        operational_altitude_km: None,
+    }
+}
+
+/// New Glenn's third flight (19 April 2026), NG-2's booster again, now on the uprated engines:
+/// BlueBird 7 as Blue Origin planned it. GS2 first went into a low orbit at 36.1°, the most
+/// northerly the southeast launch corridor reaches, and was to turn its plane to 49.4° in a second
+/// burn at the ascending node. On the flight one BE-3U fell short of thrust in that burn and
+/// BlueBird 7 was left too low to keep.
+fn ng3() -> MissionSpec {
+    MissionSpec {
+        id: "ng-3".into(),
+        name: "New Glenn NG-3".into(),
+        description: "BlueBird 7 to 49.4°, the plane turned in orbit, as planned".into(),
+        vehicle: new_glenn(NewGlenn::Uprated),
+        payload: bluebird_block2(),
+        site: lc36(),
+        launch_time: "2026-04-19T11:25:00Z".into(),
+        // Space Force tracking at SECO-1 (McDowell): 154 x 494 km at 36.1°.
+        orbit: TargetOrbit {
+            perigee_km: 154.0,
+            apogee_km: 494.0,
+            inclination_deg: 36.1,
+            insertion_km: None,
+            northbound: false,
+        },
+        // Blue Origin gives no position for Jacklyn this time and lists no boostback: the ship
+        // waits where the booster comes down on its own. The landing burn lit three engines at
+        // T+8:45, shut the outer two at T+9:03, and the last one hovered the booster down to
+        // touchdown at T+9:23. Here the three brake at their lowest setting and hand over at
+        // 45 m/s, which gives the last engine the flown 20 s. The model's booster gets there
+        // 15 s late (NG-2's does by 9 s) and its three engines need only 12 s of the 18.
+        recovery: Some(BoosterRecovery {
+            target: LandingTarget::DroneShip {
+                name: "Jacklyn".into(),
+                downrange_km: None,
+            },
+            reserve_kg: 120_000.0,
+            boostback_engines: 3,
+            entry_burn: Some(EntryBurn {
+                engines: 3,
+                start_km: 76.0,
+                end_speed: 1_000.0,
+            }),
+            landing_engines: 1,
+            landing_throttle: 0.45,
+            landing_ignition: Some(LandingIgnition {
+                engines: 3,
+                throttle: 0.344,
+                handover_speed: 45.0,
+            }),
+        }),
+        // Blue Origin's timeline: SES-2 at T+1:09:41 for 68 s, onto 460 km circular at 49.4°.
+        burns: vec![BurnPlan {
+            name: "SES-2".into(),
+            trigger: BurnTrigger::At { t: 4_181.0 },
+            goal: BurnGoal::Orbit {
+                perigee_km: 460.0,
+                apogee_km: 460.0,
+                inclination_deg: 49.4,
+            },
+            throttle: 1.0,
+        }],
+        // Spacecraft separation at T+1:15:44.
+        deploy_time: Some(4_544.0),
+        deploy_duration: 0.0,
+        // A 12 s deorbit burn from T+2:49:12; GS2 came down at T+3:05:08.
+        disposal: Some(BurnPlan {
+            name: "Disposal burn".into(),
+            trigger: BurnTrigger::At { t: 10_152.0 },
+            goal: BurnGoal::LowerPerigee { km: -940.0 },
+            throttle: 1.0,
+        }),
+        duration: 11_400.0,
     }
 }
 

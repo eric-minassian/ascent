@@ -86,3 +86,21 @@ test('lands New Glenn on Jacklyn and sends ESCAPADE out', async ({ page }) => {
   await expect(page.getByText('Jacklyn')).toBeVisible();
   expect(errors).toEqual([]);
 });
+
+test('turns NG-3 onto BlueBird 7’s plane and lands on one engine', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto('/');
+  await expect(page.getByText('Success', { exact: true })).toBeVisible({ timeout: 60_000 });
+  await page.getByRole('tab', { name: 'Mission' }).click();
+  await page.getByLabel('Preset').selectOption('ng-3');
+  await page.getByRole('button', { name: 'Simulate' }).click();
+  await page.getByRole('tab', { name: 'Events' }).click();
+  const ses2 = page.getByRole('button', { name: /SES-2 cutoff/ });
+  await expect(ses2).toBeVisible({ timeout: 60_000 });
+  await expect(ses2).toContainText('49.40°');
+  await expect(page.getByRole('button', { name: /Landing burn on 1 engine/ })).toBeVisible();
+  await page.getByRole('button', { name: /Booster landing/ }).click();
+  await expect(page.getByTestId('clock')).toHaveText(/T\+00:09:\d\d/);
+  expect(errors).toEqual([]);
+});
