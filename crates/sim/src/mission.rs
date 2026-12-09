@@ -60,6 +60,11 @@ pub struct BoosterRecovery {
     pub reserve_kg: f64,
     #[serde(default = "three")]
     pub boostback_engines: u32,
+    /// Boostback thrust direction above the local horizontal, deg.
+    #[serde(default)]
+    pub boostback_pitch_deg: f64,
+    #[serde(default = "full")]
+    pub boostback_throttle: f64,
     /// Entry burn: starts descending through this height, ends at this Earth-relative speed.
     pub entry_burn: Option<EntryBurn>,
     pub landing_engines: u32,
@@ -105,6 +110,8 @@ fn three() -> u32 {
 #[serde(rename_all = "camelCase")]
 pub struct EntryBurn {
     pub engines: u32,
+    #[serde(default = "full")]
+    pub throttle: f64,
     pub start_km: f64,
     pub end_speed: f64,
 }

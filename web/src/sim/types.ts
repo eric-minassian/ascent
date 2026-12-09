@@ -112,7 +112,9 @@ export interface BoosterRecovery {
   target: LandingTarget;
   reserveKg: number;
   boostbackEngines: number;
-  entryBurn?: { engines: number; startKm: number; endSpeed: number } | null;
+  boostbackPitchDeg: number;
+  boostbackThrottle: number;
+  entryBurn?: { engines: number; throttle: number; startKm: number; endSpeed: number } | null;
   landingEngines: number;
   landingThrottle: number;
   landingIgnition?: { engines: number; throttle: number; handoverSpeed: number } | null;

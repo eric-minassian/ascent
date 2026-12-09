@@ -143,6 +143,25 @@ test('takes SXM-11 to a transfer orbit and brings the stage down from apogee', a
   expect(errors).toEqual([]);
 });
 
+test('boosts NG-24’s booster back to LZ-40', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto('/');
+  await expect(page.getByText('Success', { exact: true })).toBeVisible({ timeout: 60_000 });
+  await page.getByRole('tab', { name: 'Mission' }).click();
+  await page.getByLabel('Preset').selectOption('cygnus-ng-24');
+  await page.getByRole('button', { name: 'Simulate' }).click();
+  await page.getByRole('tab', { name: 'Events' }).click();
+  // The default mission flies no boostback, so this is NG-24's.
+  await expect(page.getByRole('button', { name: /Boostback shutdown/ })).toBeVisible({ timeout: 60_000 });
+  await page.getByRole('button', { name: /Booster landing/ }).click();
+  await expect(page.getByTestId('clock')).toHaveText(/T\+00:07:4\d/);
+  await page.getByRole('tab', { name: 'Summary' }).click();
+  await expect(page.getByText('LZ-40')).toBeVisible();
+  await expect(page.getByText('Landed', { exact: true })).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
 test('flies in the launch-day sounding or the standard atmosphere', async ({ page }) => {
   await page.goto('/');
   await expect(page.getByText('Success', { exact: true })).toBeVisible({ timeout: 60_000 });

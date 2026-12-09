@@ -1806,7 +1806,7 @@ impl<'m> Plan<'m> {
                         stage = Stage::Glide;
                         Command::coast(Steering::Retrograde)
                     } else {
-                        Command::burn(eb.engines, 1.0, Steering::RetrogradeWithTilt(tilt))
+                        Command::burn(eb.engines, eb.throttle, Steering::RetrogradeWithTilt(tilt))
                     }
                 }
                 Stage::Glide => {
@@ -1916,7 +1916,8 @@ impl<'m> Plan<'m> {
             Landing,
         }
         let mut phase = Phase::Flip;
-        let flip_time = 15.0;
+        // SpaceX's 2026 timelines light the boostback 13 s after separation.
+        let flip_time = 13.0;
         let mut boostback_dir: Option<DVec3> = None;
         let mut last_predict = f64::NEG_INFINITY;
         let mut miss = DVec3::ZERO;
@@ -2035,9 +2036,12 @@ impl<'m> Plan<'m> {
                         phase = Phase::Descent;
                     } else {
                         let horiz = -miss.normalize_or(dir0);
-                        // Keep a little lift so the burn doesn't also drop the trajectory.
-                        let dir = (horiz + up * 0.15).normalize();
-                        cmd = Command::burn(rec.boostback_engines.min(s1.engine_count), 1.0, Steering::Inertial(dir));
+                        let dir = (horiz + up * rec.boostback_pitch_deg.to_radians().tan()).normalize();
+                        cmd = Command::burn(
+                            rec.boostback_engines.min(s1.engine_count),
+                            rec.boostback_throttle,
+                            Steering::Inertial(dir),
+                        );
                         // Predict often: the landing point moves fast under a boostback.
                         last_predict = f64::NEG_INFINITY;
                     }
@@ -2066,7 +2070,7 @@ impl<'m> Plan<'m> {
                         ));
                         phase = Phase::Glide;
                     } else {
-                        cmd = Command::burn(eb.engines, 1.0, Steering::RetrogradeWithTilt(entry_tilt));
+                        cmd = Command::burn(eb.engines, eb.throttle, Steering::RetrogradeWithTilt(entry_tilt));
                     }
                 }
                 Phase::Glide => {
@@ -2422,6 +2426,13 @@ mod tests {
             {
                 assert!((landing.downrange_km - km).abs() < 1.0, "{} landed {landing:?}", m.id);
             }
+            if let Some(BoosterRecovery {
+                target: LandingTarget::LandingZone { .. },
+                ..
+            }) = &m.recovery
+            {
+                assert!(landing.miss_m < 10.0, "{} landed {landing:?}", m.id);
+            }
             assert_eq!(s.outcome, "success", "{} warnings {:?}", m.id, s.warnings);
         }
     }
@@ -2670,6 +2681,48 @@ mod tests {
             (down - 25_680.0).abs() < 1_800.0,
             "echostar-xxv stage down at T+{down:.0}"
         );
+    }
+
+    /// SpaceX's NG-24 timeline, the booster back on LZ-40, and McDowell's catalog: Cygnus in
+    /// 242 × 251 km at 51.66° and the stage down about T+1:12:39. SECO-1 comes 8 s before the
+    /// timeline's T+8:33: it would take some 2.5 t more on the stack than NG-23's published
+    /// launch mass suggests Cygnus XL weighs. The landing burn lights 7 s early, faster at 5 km
+    /// (370 m/s) than the 300-320 m/s webcast telemetry of earlier returns shows.
+    #[test]
+    fn falcon_9_follows_the_published_return_to_launch_site_flight() {
+        let r = run("cygnus-ng-24");
+        check(
+            "cygnus-ng-24",
+            &r,
+            &[
+                ("maxq", 0, 68.0, 3.5),
+                ("meco", 0, 133.0, 1.0),
+                ("stageSep", 0, 136.0, 1.0),
+                ("ses1", 0, 144.0, 1.5),
+                ("boostback", 0, 149.0, 1.0),
+                ("fairingSep", 0, 173.0, 5.5),
+                ("boostbackEnd", 0, 200.0, 1.5),
+                ("entryBurn", 0, 370.0, 1.5),
+                ("entryBurnEnd", 0, 389.0, 1.5),
+                ("landingBurn", 0, 447.0, 8.0),
+                ("landing", 0, 474.0, 4.0),
+                ("seco1", 0, 513.0, 9.0),
+                ("deploy", 0, 884.0, 0.5),
+            ],
+        );
+        let landing = r.summary.landing.as_ref().expect("recovers the booster");
+        assert!(landing.success && landing.miss_m < 10.0, "{landing:?}");
+        let el = r.summary.deploy.as_ref().expect("deploys Cygnus");
+        assert!((el.perigee_km - 242.0).abs() < 1.0, "{el:?}");
+        assert!((el.apogee_km - 251.0).abs() < 1.0, "{el:?}");
+        assert!((el.inclination - 51.66).abs() < 0.02, "{el:?}");
+        let down = r
+            .events
+            .iter()
+            .find(|e| e.kind == "reentry" && e.body == 0)
+            .expect("the stage comes down")
+            .t;
+        assert!((down - 4_359.0).abs() < 60.0, "stage down at T+{down:.0}");
     }
 
     /// Arianespace's launch kits for the first two Ariane 64s, which give the second burn only to
