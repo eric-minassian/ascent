@@ -2407,6 +2407,68 @@ mod tests {
         }
     }
 
+    /// SpaceX's timelines for its two Amazon Leo flights, both on B1091. The booster flew 26 s
+    /// entry burns, as all of 2025's Falcon 9s did against 2026's 21-22 s that the recovery here
+    /// is set by, and 30 s landing burns, against 24-25 s on that year's Starlink flights. The
+    /// fairing went 5 s apart on the two with the same payload. SES-2 takes 2.2 s at full thrust
+    /// against 3 s from ignition to cutoff in the timelines.
+    #[test]
+    fn falcon_9_follows_the_published_amazon_leo_timelines() {
+        let published: [(&str, [f64; 14]); 2] = [
+            (
+                "amazon-leo-kf-02",
+                [
+                    72.0, 145.0, 149.0, 157.0, 210.0, 361.0, 387.0, 462.0, 493.0, 511.0, 3_163.0, 3_166.0, 3_378.0,
+                    3_838.0,
+                ],
+            ),
+            (
+                "amazon-leo-kf-03",
+                [
+                    72.0, 145.0, 148.0, 156.0, 205.0, 369.0, 395.0, 468.0, 498.0, 510.0, 3_170.0, 3_173.0, 3_385.0,
+                    3_846.0,
+                ],
+            ),
+        ];
+        const KINDS: [(&str, f64); 14] = [
+            ("maxq", 3.0),
+            ("meco", 1.5),
+            ("stageSep", 1.5),
+            ("ses1", 2.0),
+            ("fairingSep", 8.0),
+            ("entryBurn", 6.0),
+            ("entryBurnEnd", 11.0),
+            ("landingBurn", 12.0),
+            ("landing", 5.0),
+            ("seco1", 1.5),
+            ("burn", 4.0),
+            ("burnEnd", 5.0),
+            ("deploy", 0.5),
+            ("deployEnd", 0.5),
+        ];
+        for (id, times) in published {
+            let r = run(id);
+            let rows: Vec<(&str, usize, f64, f64)> = KINDS
+                .iter()
+                .zip(times)
+                .map(|(&(kind, tol), want)| (kind, 0, want, tol))
+                .collect();
+            check(id, &r, &rows);
+            let sats = r.bodies.iter().filter(|b| b.kind == BodyKind::Payload).count();
+            assert_eq!(sats, 24, "{id}");
+            // McDowell's catalog has the stage in 456 × 465 km and 460 × 468 km after SES-2.
+            let el = r.summary.deploy.as_ref().expect("deploys");
+            let (perigee, apogee) = if id.ends_with("02") {
+                (456.0, 465.0)
+            } else {
+                (460.0, 468.0)
+            };
+            assert!((el.perigee_km - perigee).abs() < 6.0, "{id}: deployed {el:?}");
+            assert!((el.apogee_km - apogee).abs() < 3.0, "{id}: deployed {el:?}");
+            assert!((el.inclination - 51.88).abs() < 0.05, "{id}: deployed {el:?}");
+        }
+    }
+
     /// ULA's timeline for Vulcan's first flight and the orbit it left Peregrine in. Its two
     /// solids were held to T+110.3, well past burnout; here they go at burnout.
     #[test]
