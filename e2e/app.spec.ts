@@ -95,9 +95,9 @@ test('lands New Glenn on Jacklyn and sends ESCAPADE out', async ({ page }) => {
   await page.getByLabel('Preset').selectOption('ng-2');
   await page.getByRole('button', { name: 'Simulate' }).click();
   await page.getByRole('tab', { name: 'Events' }).click();
+  // The default mission's deployment is listed until NG-2's results replace it.
   const deployment = page.getByRole('button', { name: /Payload deployment/ });
-  await expect(deployment).toBeVisible({ timeout: 60_000 });
-  await expect(deployment).toContainText('C3 -0.20');
+  await expect(deployment).toContainText('C3 -0.20', { timeout: 60_000 });
   await page.getByRole('button', { name: /Booster landing/ }).click();
   await expect(page.getByTestId('clock')).toHaveText(/T\+00:09:\d\d/);
   await page.getByRole('tab', { name: 'Summary' }).click();
@@ -114,9 +114,9 @@ test('turns NG-3 onto BlueBird 7’s plane and lands on one engine', async ({ pa
   await page.getByLabel('Preset').selectOption('ng-3');
   await page.getByRole('button', { name: 'Simulate' }).click();
   await page.getByRole('tab', { name: 'Events' }).click();
+  // Wait for NG-3's own SES-2: the default mission lists one too until it's replaced.
   const ses2 = page.getByRole('button', { name: /SES-2 cutoff/ });
-  await expect(ses2).toBeVisible({ timeout: 60_000 });
-  await expect(ses2).toContainText('49.40°');
+  await expect(ses2).toContainText('49.40°', { timeout: 60_000 });
   await expect(page.getByRole('button', { name: /Landing burn on 1 engine/ })).toBeVisible();
   await page.getByRole('button', { name: /Booster landing/ }).click();
   await expect(page.getByTestId('clock')).toHaveText(/T\+00:09:\d\d/);
