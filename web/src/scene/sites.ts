@@ -66,11 +66,12 @@ export function createDroneShip(): THREE.Group {
 /** A landing zone: a concrete circle with its marking. */
 export function createLandingZone(): THREE.Group {
   const g = new THREE.Group();
+  // Proud of the ground, as the pad's apron is, so the two surfaces don't fight over depth.
   const slab = new THREE.Mesh(new THREE.CylinderGeometry(45, 45, 2, 64), concrete);
-  slab.position.y = -1;
+  slab.position.y = -0.75;
   g.add(slab);
   const ring = new THREE.Mesh(new THREE.RingGeometry(26, 28, 64).rotateX(-Math.PI / 2), marking);
-  ring.position.y = 0.05;
+  ring.position.y = 0.3;
   g.add(ring);
   return g;
 }

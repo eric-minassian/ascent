@@ -974,6 +974,7 @@ pub fn payloads() -> Vec<PayloadSpec> {
         bluebird_block2(),
         echostar_xxv(),
         sxm_11(),
+        cygnus_xl(),
     ]
 }
 
@@ -989,8 +990,11 @@ fn falcon9_recovery(ship: &str, downrange_km: Option<f64>) -> BoosterRecovery {
         // (Bahamas EBS for the residual).
         reserve_kg: 26_000.0,
         boostback_engines: 3,
+        boostback_pitch_deg: 0.0,
+        boostback_throttle: 1.0,
         entry_burn: Some(EntryBurn {
             engines: 3,
+            throttle: 1.0,
             start_km: 70.0,
             end_speed: 1_000.0,
         }),
@@ -1367,6 +1371,102 @@ pub fn sxm_11() -> PayloadSpec {
     }
 }
 
+/// Cygnus XL, Northrop Grumman's stretched ISS cargo ship, as launched on NG-24.
+pub fn cygnus_xl() -> PayloadSpec {
+    PayloadSpec {
+        id: "cygnus-xl".into(),
+        name: "Cygnus XL".into(),
+        operator: "Northrop Grumman".into(),
+        // NG-23's 10,200 kg at launch with 4,911 kg of cargo, and NG-24 carried 5,000 kg.
+        mass: 10_290.0,
+        count: 1,
+        adapter_mass: 0.0,
+        size: [3.07, 3.07, 7.9],
+        drag_area: 24.0,
+        drag_cd: 2.2,
+        separation_speed: 0.3,
+        propulsion: None,
+        operational_altitude_km: None,
+    }
+}
+
+/// LZ-40's concrete pad, east of SLC-40 across Rocket Road, from the FAA's 2025 environmental
+/// assessment map (OpenStreetMap's outline sits some 20 m west of it).
+fn lz40() -> LandingTarget {
+    LandingTarget::LandingZone {
+        name: "LZ-40".into(),
+        lat: 28.5635,
+        lon: -80.5742,
+    }
+}
+
+/// Return to the launch site, as Falcon 9 flies it with ISS cargo: a three-engine boostback 13 s
+/// after separation, a three-engine entry burn and a single-engine landing burn on the pad.
+///
+/// Webcast telemetry of four earlier returns (SAOCOM 1A, CRS-12, Zuma, NROL-76, from
+/// github.com/shahar603/Telemetry-Data) shows how: the boostback thrusts 1-22° below the horizon,
+/// taking 1,240-1,650 m/s over 46-53 s, and the entry burn lights at 50-65 km and ends at
+/// 590-860 m/s, slowing at 40-45 m/s². Neither is possible at full thrust on three engines with
+/// the propellant a booster has left, so both burns are throttled back. The settings here are
+/// the ones that fly NG-24's timeline within that range.
+fn falcon9_rtls() -> BoosterRecovery {
+    BoosterRecovery {
+        target: lz40(),
+        // What cuts the engines at NG-24's T+2:13. About 6.4 t is left at touchdown.
+        reserve_kg: 60_000.0,
+        boostback_engines: 3,
+        boostback_pitch_deg: -5.0,
+        boostback_throttle: 0.8,
+        entry_burn: Some(EntryBurn {
+            engines: 3,
+            throttle: 0.6,
+            start_km: 58.0,
+            end_speed: 700.0,
+        }),
+        landing_engines: 1,
+        landing_throttle: 0.65,
+        landing_ignition: None,
+    }
+}
+
+/// Cygnus NG-24 to the ISS, the second Cygnus XL, with the booster back on LZ-40.
+fn cygnus_ng24() -> MissionSpec {
+    // McDowell's catalog has the stage down about T+1:12:39 near 160° W, which a burn at T+47:50
+    // gives (at 38° S: on this orbit the track is nowhere near the catalog's 48° S there).
+    let deorbit_time = 2_870.0;
+    MissionSpec {
+        id: "cygnus-ng-24".into(),
+        name: "Cygnus NG-24".into(),
+        description: "A 10.3 t Cygnus XL to the space station's orbit, booster back on LZ-40".into(),
+        vehicle: falcon9(),
+        payload: cygnus_xl(),
+        site: slc40(),
+        launch_time: "2026-04-11T11:41:21Z".into(),
+        // Cygnus and the stage's first orbit, from McDowell's catalog.
+        orbit: TargetOrbit {
+            perigee_km: 242.0,
+            apogee_km: 251.0,
+            inclination_deg: 51.66,
+            insertion_km: None,
+            insertion_before_perigee: false,
+            northbound: true,
+        },
+        recovery: Some(falcon9_rtls()),
+        burns: Vec::new(),
+        // Cygnus away at T+14:44 (SpaceX's timeline).
+        deploy_time: Some(884.0),
+        deploy_duration: 0.0,
+        disposal: Some(BurnPlan {
+            name: "Deorbit burn".into(),
+            trigger: BurnTrigger::At { t: deorbit_time },
+            goal: BurnGoal::LowerPerigee { km: -50.0 },
+            throttle: 1.0,
+        }),
+        duration: deorbit_time + 3_600.0,
+        weather: weather("cygnus-ng-24"),
+    }
+}
+
 pub fn missions() -> Vec<MissionSpec> {
     [
         Starlink {
@@ -1534,7 +1634,7 @@ pub fn missions() -> Vec<MissionSpec> {
         .into_iter()
         .map(FalconGto::mission),
     )
-    .chain([vulcan_cert1(), amazon_leo_lv01(), ng2(), ng3()])
+    .chain([cygnus_ng24(), vulcan_cert1(), amazon_leo_lv01(), ng2(), ng3()])
     .collect()
 }
 
@@ -1716,8 +1816,12 @@ fn ng2() -> MissionSpec {
             },
             reserve_kg: 105_000.0,
             boostback_engines: 3,
+            // Pitched up a little: level, the entry burn would light 12 s before the flown T+6:48.
+            boostback_pitch_deg: 8.5,
+            boostback_throttle: 1.0,
             entry_burn: Some(EntryBurn {
                 engines: 3,
+                throttle: 1.0,
                 // Lights it at T+6:51.
                 start_km: 76.0,
                 end_speed: 1_000.0,
@@ -1809,8 +1913,11 @@ fn ng3() -> MissionSpec {
             },
             reserve_kg: 145_000.0,
             boostback_engines: 3,
+            boostback_pitch_deg: 0.0,
+            boostback_throttle: 1.0,
             entry_burn: Some(EntryBurn {
                 engines: 3,
+                throttle: 1.0,
                 start_km: 76.0,
                 // Down to 950 m/s takes the flown 31 s.
                 end_speed: 950.0,
@@ -1871,6 +1978,7 @@ fn weather(id: &str) -> Option<Sounding> {
         "ng-3" => include_str!("../data/weather/ng-3.json"),
         "echostar-xxv" => include_str!("../data/weather/echostar-xxv.json"),
         "sxm-11" => include_str!("../data/weather/sxm-11.json"),
+        "cygnus-ng-24" => include_str!("../data/weather/cygnus-ng-24.json"),
         _ => return None,
     };
     Some(serde_json::from_str(json).expect("weather data is valid"))
