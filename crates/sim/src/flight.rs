@@ -921,6 +921,7 @@ impl<'m> Plan<'m> {
                 count: b.count,
                 engines: 1,
                 propellant: Some(b.engine.propellant),
+                exhaust: Some(v.stages.len()),
             });
         }
         let enclosed = with_fairing && v.fairing.as_ref().is_some_and(|f| f.encloses_upper_stage);
@@ -947,6 +948,7 @@ impl<'m> Plan<'m> {
             count: 1,
             engines: 0,
             propellant: None,
+            exhaust: None,
         }
     }
 
@@ -960,6 +962,7 @@ impl<'m> Plan<'m> {
             count: 1,
             engines: s.engine_count,
             propellant: Some(s.engine.propellant),
+            exhaust: Some(i),
         }
     }
 
@@ -979,6 +982,7 @@ impl<'m> Plan<'m> {
             count,
             engines: 0,
             propellant: None,
+            exhaust: None,
         }
     }
 
@@ -996,6 +1000,7 @@ impl<'m> Plan<'m> {
             count: 1,
             engines: 0,
             propellant: None,
+            exhaust: None,
         }
     }
 
@@ -1773,6 +1778,14 @@ impl<'m> Plan<'m> {
                 sun_distance: self.env.epoch.sun_distance_au(),
                 ephemeris: ephemeris(self.env.epoch, duration),
                 site: [self.m.site.lat, self.m.site.lon, self.m.site.alt],
+                exhausts: self
+                    .m
+                    .vehicle
+                    .stages
+                    .iter()
+                    .map(|s| s.engine.exhaust())
+                    .chain(self.m.vehicle.side_boosters.iter().map(|b| b.engine.exhaust()))
+                    .collect(),
                 fields: FIELDS.to_vec(),
                 duration,
             },
@@ -2442,6 +2455,7 @@ impl<'m> Plan<'m> {
                     count: 1,
                     engines: 1,
                     propellant: Some(b.engine.propellant),
+                    exhaust: Some(self.m.vehicle.stages.len()),
                 }],
             );
             self.fly_debris(
@@ -2481,6 +2495,7 @@ impl<'m> Plan<'m> {
                     count: 1,
                     engines: 0,
                     propellant: None,
+                    exhaust: None,
                 }],
             );
             // Pneumatic pushers open the clamshell sideways at a couple of m/s.
@@ -2744,6 +2759,25 @@ mod tests {
             .expect("track")[q];
         let peak = r.summary.max_q.as_ref().expect("max-Q").value;
         assert!(at_ula >= 0.98 * peak, "{at_ula:.0} Pa at ULA's max-Q, peak {peak:.0}");
+    }
+
+    #[test]
+    fn strap_ons_report_their_thrust_level() {
+        // Vulcan's GEM 63XLs, for the plumes: near rated thrust off the pad, nothing once dropped,
+        // and the core's throttle and engines alongside.
+        let r = run("amazon-leo-lv-01");
+        let field = |name: &str| FIELDS.iter().position(|f| *f == name).expect("field");
+        let at = |t: f64, name: &str| {
+            r.tracks[0]
+                .chunks(FIELDS.len())
+                .min_by(|a, b| (a[field("t")] - t).abs().total_cmp(&(b[field("t")] - t).abs()))
+                .expect("track")[field(name)]
+        };
+        let lift = at(5.0, "strapOn");
+        assert!((0.8..=1.1).contains(&lift), "{lift}");
+        assert_eq!(at(150.0, "strapOn"), 0.0);
+        assert_eq!(at(5.0, "engines"), 2.0);
+        assert!(at(5.0, "throttle") > 0.9);
     }
 
     #[test]

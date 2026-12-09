@@ -10,7 +10,7 @@
 //! side of the horizon every direction falls on.
 
 use crate::atmosphere::Atmosphere;
-use crate::constants::R_EQ;
+use crate::constants::{P_SL, R_EQ};
 use std::f64::consts::PI;
 
 /// Where light stops meeting air, m above the surface (density there is 4e-7 of sea level's).
@@ -78,6 +78,8 @@ pub struct Medium {
 pub struct Air {
     /// ln(n / n_standard), every `TOP / (DENSITY_SAMPLES − 1)` m from the surface.
     log_density: Vec<f64>,
+    /// ln(p / 101 325 Pa) at the same heights.
+    log_pressure: Vec<f64>,
     /// Coefficients at standard density (Rayleigh), at the surface (aerosol) and at the ozone peak.
     pub rayleigh: [f64; 3],
     pub mie_scattering: [f64; 3],
@@ -92,17 +94,18 @@ const MEDIUM_STEP: f64 = 50.0;
 impl Air {
     pub fn new(atmosphere: &Atmosphere) -> Self {
         let step = TOP / (DENSITY_SAMPLES - 1) as f64;
-        let log_density = (0..DENSITY_SAMPLES)
-            .map(|i| {
-                let a = atmosphere.at(i as f64 * step);
-                (a.pressure / (BOLTZMANN * a.temperature) / N_STANDARD).ln()
-            })
+        let states: Vec<_> = (0..DENSITY_SAMPLES).map(|i| atmosphere.at(i as f64 * step)).collect();
+        let log_density = states
+            .iter()
+            .map(|a| (a.pressure / (BOLTZMANN * a.temperature) / N_STANDARD).ln())
             .collect();
+        let log_pressure = states.iter().map(|a| (a.pressure / P_SL).ln()).collect();
         let mie_extinction =
             WAVELENGTHS_NM.map(|nm| AEROSOL_DEPTH_550 * (nm / 550.0).powf(-ANGSTROM) / AEROSOL_SCALE_HEIGHT);
         let ozone_peak = OZONE_COLUMN / OZONE_HALF_WIDTH;
         let mut air = Self {
             log_density,
+            log_pressure,
             rayleigh: WAVELENGTHS_NM.map(|nm| rayleigh_cross_section(nm) * N_STANDARD),
             mie_scattering: mie_extinction.map(|e| e * AEROSOL_ALBEDO),
             mie_extinction,
@@ -152,6 +155,11 @@ impl Air {
     /// ln(n / n_standard) sampled evenly from the surface to `TOP`, for the renderer.
     pub fn log_density(&self) -> &[f64] {
         &self.log_density
+    }
+
+    /// ln(p / 101 325 Pa) at the same heights, for the renderer's exhaust plumes.
+    pub fn log_pressure(&self) -> &[f64] {
+        &self.log_pressure
     }
 }
 
@@ -211,6 +219,8 @@ pub struct SkyTables {
     pub irradiance: Vec<f32>,
     /// ln(n / n_standard) of the air from the surface to `TOP`.
     pub density: Vec<f32>,
+    /// ln(p / 101 325 Pa) at the same heights.
+    pub pressure: Vec<f32>,
     pub rayleigh: [f64; 3],
     pub mie_scattering: [f64; 3],
     pub mie_extinction: [f64; 3],
@@ -448,6 +458,7 @@ impl SkyTables {
             multiple_scattering: rgba(&tables.multiple_scattering),
             irradiance: rgba(&irradiance),
             density: air.log_density().iter().map(|&x| x as f32).collect(),
+            pressure: air.log_pressure().iter().map(|&x| x as f32).collect(),
             rayleigh: air.rayleigh,
             mie_scattering: air.mie_scattering,
             mie_extinction: air.mie_extinction,
@@ -530,9 +541,26 @@ pub fn planck(nm: f64, kelvin: f64) -> f64 {
     2.0 * H * C * C / l.powi(5) / x.exp_m1() * 1e-9
 }
 
+/// Luminance of a linear sRGB colour (the Y of its XYZ).
+pub fn luminance(c: [f64; 3]) -> f64 {
+    0.212_6 * c[0] + 0.715_2 * c[1] + 0.072_2 * c[2]
+}
+
 /// Luminance of a blackbody as linear sRGB, cd/m²: its colour and how bright it glows.
+///
+/// Below about 1,900 K the Planckian locus leaves the sRGB gamut and blue (then green) would go
+/// negative: light no display or blend can carry, which turns to garbage once it's scaled up. The
+/// colour is desaturated toward the grey of its own luminance just far enough to fit, the nearest
+/// sRGB can show of it at the same brightness.
 pub fn blackbody(kelvin: f64) -> [f64; 3] {
-    photometric(|nm| planck(nm, kelvin))
+    let c = photometric(|nm| planck(nm, kelvin));
+    let y = luminance(c);
+    let low = c[0].min(c[1]).min(c[2]);
+    if low >= 0.0 || y <= 0.0 {
+        return c.map(|v| v.max(0.0));
+    }
+    let k = y / (y - low);
+    c.map(|v| (y + (v - y) * k).max(0.0))
 }
 
 /// Blackbody luminance log-evenly over `BLACKBODY_RANGE`, RGBA, for hot gas, soot and stars.
@@ -551,10 +579,6 @@ pub fn blackbody_table() -> Vec<f32> {
 mod tests {
     use super::*;
     use crate::atmosphere::Atmosphere;
-
-    fn luminance(c: [f64; 3]) -> f64 {
-        0.212_6 * c[0] + 0.715_2 * c[1] + 0.072_2 * c[2]
-    }
 
     #[test]
     fn rayleigh_optical_depth_matches_bodhaine() {
@@ -625,5 +649,24 @@ mod tests {
         }
         let warm = blackbody(1800.0);
         assert!(warm[0] > warm[1] && warm[1] > warm[2]);
+    }
+
+    #[test]
+    fn cool_blackbodies_keep_their_luminance_inside_srgb() {
+        let raw = |t: f64| photometric(|nm| planck(nm, t));
+        // The locus leaves the gamut near 1,900 K, blue going negative first.
+        let edge = (1_000..4_000).find(|&t| raw(t as f64)[2] >= 0.0);
+        assert!(edge.is_some_and(|t| (1_850..1_950).contains(&t)), "{edge:?}");
+        for t in [600.0, 900.0, 1_300.0, 1_700.0, 2_500.0] {
+            let c = blackbody(t);
+            assert!(c.iter().all(|&v| v >= 0.0), "{t}: {c:?}");
+            assert!((luminance(c) / luminance(raw(t)) - 1.0).abs() < 1e-9, "{t}");
+            // Deep red when it barely glows, orange then yellow as it warms.
+            if t < 1_000.0 {
+                assert!(c[0] > 10.0 * c[1].max(c[2]), "{t}: {c:?}");
+            } else {
+                assert!(c[0] > c[1] && c[1] >= c[2], "{t}: {c:?}");
+            }
+        }
     }
 }

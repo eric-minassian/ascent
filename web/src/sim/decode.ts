@@ -1,6 +1,6 @@
 // Checks on the JSON the simulator hands back, so a mismatch between the Rust and TypeScript types
 // fails loudly at the boundary instead of as undefined values deep in the UI.
-import type { BodyInfo, Catalog, RunInfo, SimEvent, SkyLayout, Summary } from './types.ts';
+import type { BodyInfo, Catalog, Exhaust, RunInfo, SimEvent, SkyLayout, Summary } from './types.ts';
 
 type Guard<T> = (value: unknown) => value is T;
 
@@ -11,6 +11,20 @@ const arrayOf =
   <T>(item: Guard<T>): Guard<T[]> =>
   (v: unknown): v is T[] =>
     Array.isArray(v) && v.every(item);
+
+const isExhaust = (v: unknown): v is Exhaust =>
+  isRecord(v) &&
+  isNumber(v.exitDiameter) &&
+  isNumber(v.expansion) &&
+  isNumber(v.chambers) &&
+  isNumber(v.thrustVac) &&
+  isNumber(v.chamberPressure) &&
+  isNumber(v.exitPressureRatio) &&
+  isNumber(v.exitTemperature) &&
+  isNumber(v.chamberTemperature) &&
+  isNumber(v.gamma) &&
+  isNumber(v.jetStep) &&
+  arrayOf(arrayOf(isNumber))(v.jet);
 
 const isRunInfo = (v: unknown): v is RunInfo =>
   isRecord(v) &&
@@ -23,7 +37,8 @@ const isRunInfo = (v: unknown): v is RunInfo =>
   arrayOf(isNumber)(v.sun) &&
   isNumber(v.sunDistance) &&
   arrayOf(arrayOf(isNumber))(v.ephemeris) &&
-  arrayOf(isNumber)(v.site);
+  arrayOf(isNumber)(v.site) &&
+  arrayOf(isExhaust)(v.exhausts);
 
 const BODY_KINDS = new Set(['upper', 'booster', 'sideBooster', 'fairing', 'payload']);
 

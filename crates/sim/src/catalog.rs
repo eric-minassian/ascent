@@ -8,6 +8,7 @@ use crate::mission::{
     BoosterRecovery, BurnGoal, BurnPlan, BurnTrigger, EntryBurn, GroundPoint, LandingIgnition, LandingTarget,
     LaunchSite, MissionSpec, PublishedTimeline, TargetOrbit,
 };
+use crate::nozzle::Nozzle;
 use crate::vehicle::{
     DragCurve, ElectricPropulsion, EngineSpec, FairingSpec, FlightProfile, PayloadShape, PayloadSpec, Propellant,
     SideBoosterSpec, StageSpec, VehicleSpec,
@@ -18,6 +19,16 @@ pub fn merlin_1d() -> EngineSpec {
     EngineSpec {
         name: "Merlin 1D".into(),
         propellant: Propellant::Kerolox,
+        // 16:1 (SpaceX's 2011 figure). The 9.7 MPa published then was for 654 kN; at Block 5's 845 kN
+        // through the same throat, about 12 MPa. γ is the single exponent that takes 12 MPa through
+        // 16:1 to the 79 kPa an equilibrium expansion gives at O/F 2.36 (NASA CEA data, Cantera).
+        nozzle: Nozzle {
+            expansion: 16.0,
+            gamma: 1.210,
+            chamber_pressure: 12.0e6,
+            chamber_temperature: 3_650.0,
+            chambers: 1,
+        },
         // SpaceX: 7,607 kN at sea level and 8,227 kN in vacuum for nine engines.
         thrust_vac: 914_100.0,
         thrust_sl: Some(845_200.0),
@@ -32,6 +43,14 @@ pub fn merlin_vac() -> EngineSpec {
     EngineSpec {
         name: "Merlin Vacuum".into(),
         propellant: Propellant::Kerolox,
+        // 165:1 (Falcon 9 user's guide); the 3.3 m exit implies 9.7 MPa.
+        nozzle: Nozzle {
+            expansion: 165.0,
+            gamma: 1.231,
+            chamber_pressure: 9.7e6,
+            chamber_temperature: 3_650.0,
+            chambers: 1,
+        },
         thrust_vac: 981_000.0,
         thrust_sl: None,
         isp_vac: 348.0,
@@ -172,6 +191,15 @@ pub fn rd180() -> EngineSpec {
     EngineSpec {
         name: "RD-180".into(),
         propellant: Propellant::Kerolox,
+        // Two chambers on one turbopump, each 25.66 MPa and 36.87:1, O/F 2.72 (Pratt & Whitney / NPO
+        // Energomash fact sheet).
+        nozzle: Nozzle {
+            expansion: 36.87,
+            gamma: 1.191,
+            chamber_pressure: 25.66e6,
+            chamber_temperature: 3_890.0,
+            chambers: 2,
+        },
         // Atlas V user's guide: 3,827 kN at sea level, 4,152 kN in vacuum, 311.3 / 337.8 s.
         thrust_vac: 4_152_000.0,
         thrust_sl: Some(3_827_000.0),
@@ -185,6 +213,15 @@ pub fn rl10c_1_1() -> EngineSpec {
     EngineSpec {
         name: "RL10C-1-1".into(),
         propellant: Propellant::Hydrolox,
+        // 155:1, 1.57 m exit, O/F 5.5 (L3Harris). Chamber pressure isn't published; the RL10B-2's
+        // 4.4 MPa reproduces the exit diameter.
+        nozzle: Nozzle {
+            expansion: 155.0,
+            gamma: 1.243,
+            chamber_pressure: 4.4e6,
+            chamber_temperature: 3_400.0,
+            chambers: 1,
+        },
         // L3Harris: 106.0 kN (23,825 lbf), 453.8 s. It doesn't throttle.
         thrust_vac: 106_000.0,
         thrust_sl: None,
@@ -239,6 +276,16 @@ pub fn gem63(count: u32) -> SideBoosterSpec {
         engine: EngineSpec {
             name: "GEM 63".into(),
             propellant: Propellant::Solid,
+            // Northrop Grumman publishes neither chamber pressure nor area ratio. These are what the
+            // 1.49 m exit and 276 s take with an AP/HTPB/Al c* of 1,570 m/s and 96% efficiency;
+            // γ is the two-phase exponent of an aluminised exhaust.
+            nozzle: Nozzle {
+                expansion: 13.9,
+                gamma: 1.18,
+                chamber_pressure: 7.6e6,
+                chamber_temperature: 3_300.0,
+                chambers: 1,
+            },
             thrust_vac: 1_649_600.0,
             // 1.49 m nozzle exit: 178 kN less at sea level.
             thrust_sl: Some(1_472_100.0),
@@ -341,6 +388,16 @@ pub fn be4() -> EngineSpec {
     EngineSpec {
         name: "BE-4".into(),
         propellant: Propellant::Methalox,
+        // 13.4 MPa (Blue Origin, as reported); the area ratio isn't published. 14.6:1 is what puts
+        // the throat that pressure and the mass flow need under the exit area above, at a methalox
+        // c* of 1,860 m/s.
+        nozzle: Nozzle {
+            expansion: 14.6,
+            gamma: 1.21,
+            chamber_pressure: 13.4e6,
+            chamber_temperature: 3_630.0,
+            chambers: 1,
+        },
         // Blue Origin and ULA: 550,000 lbf at sea level. Neither publishes Isp: the FAA's New
         // Glenn assessment models the engine at 939 kg/s for 660,000 lbf, 319 s at sea level, and
         // Blue Origin has quoted 340 s in vacuum. That mass flow empties ULA's 481.7 t load (366.5 t
@@ -423,6 +480,14 @@ pub fn gem63xl(count: u32) -> SideBoosterSpec {
         engine: EngineSpec {
             name: "GEM 63XL".into(),
             propellant: Propellant::Solid,
+            // As for the GEM 63, from the 1.53 m exit and 276.5 s.
+            nozzle: Nozzle {
+                expansion: 14.3,
+                gamma: 1.18,
+                chamber_pressure: 9.2e6,
+                chamber_temperature: 3_300.0,
+                chambers: 1,
+            },
             // 463,249 lbf peak.
             thrust_vac: 2_060_600.0,
             // 1.53 m nozzle exit: 187 kN less at sea level.
@@ -703,6 +768,19 @@ pub fn be3u(block: NewGlenn) -> EngineSpec {
     EngineSpec {
         name: "BE-3U".into(),
         propellant: Propellant::Hydrolox,
+        // Blue Origin publishes no chamber pressure, area ratio or exit size. 7 MPa at the uprated
+        // thrust and 100:1 give a 2.9 m exit, which two nozzles under New Glenn's 7 m upper stage
+        // show; the earlier rating is the same nozzle at proportionally less pressure.
+        nozzle: Nozzle {
+            expansion: 100.0,
+            gamma: 1.24,
+            chamber_pressure: match block {
+                NewGlenn::Initial => 6.1e6,
+                NewGlenn::Uprated => 7.0e6,
+            },
+            chamber_temperature: 3_400.0,
+            chambers: 1,
+        },
         thrust_vac: match block {
             NewGlenn::Initial => 778_400.0,
             NewGlenn::Uprated => 889_600.0,
@@ -721,6 +799,14 @@ pub fn be4_uprated() -> EngineSpec {
     EngineSpec {
         thrust_vac: 3_034_300.0,
         thrust_sl: Some(2_846_900.0),
+        // The chamber pressure in proportion to the thrust; 17:1 under the exit area above.
+        nozzle: Nozzle {
+            expansion: 17.0,
+            gamma: 1.21,
+            chamber_pressure: 15.6e6,
+            chamber_temperature: 3_630.0,
+            chambers: 1,
+        },
         throttle_min: 0.344,
         ..be4()
     }
@@ -839,6 +925,14 @@ pub fn vulcain_2_1() -> EngineSpec {
     EngineSpec {
         name: "Vulcain 2.1".into(),
         propellant: Propellant::Hydrolox,
+        // 11.88 MPa, O/F 6.03, 2.1 m exit, 326 kg/s (ArianeGroup); those make the area ratio 56.
+        nozzle: Nozzle {
+            expansion: 56.0,
+            gamma: 1.227,
+            chamber_pressure: 11.88e6,
+            chamber_temperature: 3_500.0,
+            chambers: 1,
+        },
         // ESA: 1,371 kN, burning 154 t of LOX and LH2 in 468 s (329 kg/s), which is 424.8 s.
         // Sea-level thrust isn't published. Vulcain 2's nozzle loses 399 kN at sea level (960
         // against 1,359 kN); with four P120Cs at ESA's 3,500 kN that makes the launch kits'
@@ -855,6 +949,14 @@ pub fn vinci() -> EngineSpec {
     EngineSpec {
         name: "Vinci".into(),
         propellant: Propellant::Hydrolox,
+        // 6.0 MPa, O/F 6.1, 1.84 m exit (ArianeGroup), which is 175:1.
+        nozzle: Nozzle {
+            expansion: 175.0,
+            gamma: 1.229,
+            chamber_pressure: 6.0e6,
+            chamber_temperature: 3_500.0,
+            chambers: 1,
+        },
         // The launch kits: 180 kN.
         thrust_vac: 180_000.0,
         thrust_sl: None,
@@ -938,6 +1040,14 @@ pub fn p120c(count: u32) -> SideBoosterSpec {
         engine: EngineSpec {
             name: "P120C".into(),
             propellant: Propellant::Solid,
+            // Avio publishes neither; as for the GEM 63, from the 4.9 m² exit and 280 s.
+            nozzle: Nozzle {
+                expansion: 17.4,
+                gamma: 1.18,
+                chamber_pressure: 9.5e6,
+                chamber_temperature: 3_300.0,
+                chambers: 1,
+            },
             thrust_vac: 4_714_000.0,
             // ESA's 3,500 kN at liftoff, where the curve starts near 4,000 kN in vacuum: a nozzle
             // exit of about 4.9 m².
@@ -1029,6 +1139,14 @@ pub fn le9() -> EngineSpec {
     EngineSpec {
         name: "LE-9".into(),
         propellant: Propellant::Hydrolox,
+        // 10.0 MPa, O/F 5.9 (IHI Engineering Review 57(3), 2017); 37:1 (MHI).
+        nozzle: Nozzle {
+            expansion: 37.0,
+            gamma: 1.213,
+            chamber_pressure: 10.0e6,
+            chamber_temperature: 3_500.0,
+            chambers: 1,
+        },
         // 150 tf and 422 s in vacuum (JAXA's H3 pages).
         thrust_vac: 1_471_000.0,
         isp_vac: 422.0,
@@ -1046,6 +1164,14 @@ pub fn le5b3() -> EngineSpec {
     EngineSpec {
         name: "LE-5B-3".into(),
         propellant: Propellant::Hydrolox,
+        // 3.61 MPa, 110:1, O/F 5.0 (Terakado et al., EUCASS 2019).
+        nozzle: Nozzle {
+            expansion: 110.0,
+            gamma: 1.255,
+            chamber_pressure: 3.61e6,
+            chamber_temperature: 3_300.0,
+            chambers: 1,
+        },
         thrust_vac: 137_000.0,
         isp_vac: 448.0,
         thrust_sl: None,
@@ -1080,6 +1206,15 @@ pub fn srb3(count: u32) -> SideBoosterSpec {
         engine: EngineSpec {
             name: "SRB-3".into(),
             propellant: Propellant::Solid,
+            // JAXA publishes neither. The SRB-A3's reported 11.1 MPa puts a throat under the 1.25 m²
+            // exit at 10.7:1 (c* 1,570 m/s).
+            nozzle: Nozzle {
+                expansion: 10.7,
+                gamma: 1.18,
+                chamber_pressure: 11.1e6,
+                chamber_temperature: 3_300.0,
+                chambers: 1,
+            },
             thrust_vac: 2_300_000.0,
             // JAXA's 2020 firing of a flight-spec qualification motor at Tanegashima peaked at
             // 2,173 kN: against the 2,300 kN maximum in vacuum, a 1.25 m² nozzle exit.

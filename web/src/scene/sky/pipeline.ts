@@ -21,6 +21,13 @@ export const LAYER_SKY = 1;
 export const LAYER_GLOW = 2;
 export const LAYER_OVERLAY = 3;
 
+/** The scene's depth (logarithmic) and the target's size, for what draws on the glow layer. */
+export interface DepthUniforms {
+  sceneDepth: THREE.IUniform<THREE.Texture | null>;
+  logDepthFar: THREE.IUniform<number>;
+  resolution: THREE.IUniform<THREE.Vector2>;
+}
+
 /** Fraction of the light the lens scatters into its glare. */
 const GLARE = 0.04;
 /**
@@ -262,6 +269,12 @@ uniform sampler2D source;
 varying vec2 vUv;
 void main() { gl_FragColor = vec4(texture2D(source, vUv).rgb, 1.0); }`;
 
+// Premultiplied light and coverage, laid over what's there.
+const OVER = /* glsl */ `
+uniform sampler2D source;
+varying vec2 vUv;
+void main() { gl_FragColor = texture2D(source, vUv); }`;
+
 // Exhaust layers added over a bright sky can pass the largest half float, which the target stores
 // as infinity, and filtering an infinity can return NaN: both stand for more light than it holds.
 const FINITE_GLSL = /* glsl */ `
@@ -359,6 +372,8 @@ export class Pipeline {
   private readonly quad = new FullScreenQuad();
   private sceneTarget: THREE.WebGLRenderTarget;
   private litTarget: THREE.WebGLRenderTarget;
+  /** The glow layer at half the resolution: the exhaust is soft, and marching it is the costliest pass. */
+  private readonly glowTarget = hdrTarget(1, 1);
   /** The frame halved again and again, and each level plus the spread of those below it. */
   private bloom: THREE.WebGLRenderTarget[] = [];
   private spread: THREE.WebGLRenderTarget[] = [];
@@ -386,6 +401,19 @@ export class Pipeline {
     vertexShader: VERTEX,
     fragmentShader: COPY,
     uniforms: this.copyUniforms,
+  });
+  private readonly overUniforms = { source: { value: null as THREE.Texture | null } };
+  private readonly over = new THREE.ShaderMaterial({
+    vertexShader: VERTEX,
+    fragmentShader: OVER,
+    uniforms: this.overUniforms,
+    transparent: true,
+    depthTest: false,
+    depthWrite: false,
+    blending: THREE.CustomBlending,
+    blendEquation: THREE.AddEquation,
+    blendSrc: THREE.OneFactor,
+    blendDst: THREE.OneMinusSrcAlphaFactor,
   });
   private readonly downUniforms = {
     source: { value: null as THREE.Texture | null },
@@ -428,6 +456,12 @@ export class Pipeline {
     toneMapped: true,
   });
   private readonly depthOnly = new THREE.MeshBasicMaterial({ colorWrite: false });
+  /** The scene's depth for whatever draws on the glow layer, kept current each frame. */
+  readonly depth: DepthUniforms = {
+    sceneDepth: { value: null },
+    logDepthFar: { value: 1 },
+    resolution: { value: new THREE.Vector2(1, 1) },
+  };
   /** Exposure value at ISO 100 the camera is set to, and the one the meter last read. */
   private ev = 12;
   private meteredEv: number | null = null;
@@ -453,7 +487,7 @@ export class Pipeline {
   constructor(renderer: THREE.WebGLRenderer) {
     this.renderer = renderer;
     this.sceneTarget = this.makeSceneTarget(1, 1);
-    this.litTarget = hdrTarget(1, 1, { depthBuffer: true });
+    this.litTarget = hdrTarget(1, 1);
     renderer.toneMapping = THREE.AgXToneMapping;
     // A frame renders the scene three times; the shadows need drawing once.
     renderer.shadowMap.autoUpdate = false;
@@ -491,6 +525,7 @@ export class Pipeline {
     this.sceneTarget.depthTexture?.dispose();
     this.sceneTarget = this.makeSceneTarget(width, height);
     this.litTarget.setSize(width, height);
+    this.glowTarget.setSize(Math.ceil(width / 2), Math.ceil(height / 2));
     for (const t of [...this.bloom, ...this.spread]) t.dispose();
     this.bloom = [];
     this.spread = [];
@@ -585,17 +620,24 @@ export class Pipeline {
     r.setRenderTarget(this.litTarget);
     this.quad.render(r);
 
-    // The exhaust, over the air, hidden behind whatever stands in front of it.
-    const override = scene.overrideMaterial;
+    // The exhaust, over the air; it marches only up to whatever stands in front of it.
     if (glow) {
-      r.autoClear = false;
-      r.clearDepth();
-      camera.layers.set(LAYER_WORLD);
-      scene.overrideMaterial = this.depthOnly;
-      r.render(scene, camera);
-      scene.overrideMaterial = override;
+      const d = this.depth;
+      const g = this.glowTarget;
+      d.sceneDepth.value = this.sceneTarget.depthTexture;
+      d.logDepthFar.value = Math.log2(camera.far + 1);
+      d.resolution.value.set(g.width, g.height);
+      r.setRenderTarget(g);
+      r.setClearColor(0x000000, 0);
+      r.clear();
       camera.layers.set(LAYER_GLOW);
       r.render(scene, camera);
+      r.setClearColor(0x000000, 1);
+      r.setRenderTarget(this.litTarget);
+      r.autoClear = false;
+      this.overUniforms.source.value = g.texture;
+      this.quad.material = this.over;
+      this.quad.render(r);
       r.autoClear = true;
     }
 
@@ -610,6 +652,7 @@ export class Pipeline {
     this.quad.render(r);
 
     // The overlay, hidden where the world stands in front of it.
+    const override = scene.overrideMaterial;
     r.autoClear = false;
     r.clearDepth();
     camera.layers.set(LAYER_WORLD);
@@ -775,10 +818,21 @@ export class Pipeline {
     this.sceneTarget.dispose();
     this.sceneTarget.depthTexture?.dispose();
     this.litTarget.dispose();
+    this.glowTarget.dispose();
     this.skyTarget.dispose();
     for (const t of [...this.bloom, ...this.spread]) t.dispose();
     this.meterTarget.dispose();
-    for (const m of [this.composite, this.sky, this.copy, this.down, this.up, this.meter, this.output, this.depthOnly])
+    for (const m of [
+      this.composite,
+      this.sky,
+      this.copy,
+      this.over,
+      this.down,
+      this.up,
+      this.meter,
+      this.output,
+      this.depthOnly,
+    ])
       m?.dispose();
     this.quad.dispose();
   }

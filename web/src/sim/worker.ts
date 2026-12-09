@@ -14,6 +14,7 @@ export interface SkyTablesMessage {
   multipleScattering: Float32Array;
   irradiance: Float32Array;
   density: Float32Array;
+  pressure: Float32Array;
   coefficients: number[];
   blackbody: Float32Array;
 }
@@ -39,6 +40,7 @@ function sky(weather: Sounding | null): SkyTablesMessage {
       multipleScattering: tables.multipleScattering(),
       irradiance: tables.irradiance(),
       density: tables.density(),
+      pressure: tables.pressure(),
       coefficients: [...tables.coefficients()],
       blackbody: blackbodyTable(),
     };
@@ -51,7 +53,9 @@ function transfers(response: WorkerResponse): Transferable[] {
   if (response.type === 'simulate') return response.tracks.map((t) => t.buffer);
   if (response.type === 'sky') {
     const s = response.sky;
-    return [s.transmittance, s.multipleScattering, s.irradiance, s.density, s.blackbody].map((a) => a.buffer);
+    return [s.transmittance, s.multipleScattering, s.irradiance, s.density, s.pressure, s.blackbody].map(
+      (a) => a.buffer,
+    );
   }
   return [];
 }

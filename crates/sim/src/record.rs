@@ -2,14 +2,16 @@
 
 use crate::dynamics::{Diagnostics, Environment, State};
 use crate::frames::{Geodetic, surface_distance, wrap_pi};
+use crate::nozzle::Exhaust;
 use crate::orbit::Elements;
 use crate::vehicle::Propellant;
 use serde::Serialize;
 
 /// Columns of a track sample, in order. Positions and velocities are inertial (m, m/s);
 /// latitude and longitude are geodetic (deg); `speed` is relative to the ground, as launch
-/// webcasts show it; `accel` is what an accelerometer reads (m/s^2).
-pub const FIELDS: [&str; 25] = [
+/// webcasts show it; `accel` is what an accelerometer reads (m/s^2); `throttle` and `engines` are
+/// the core's, and `strapOn` is each strap-on's thrust level (a fraction of rated, 0 once out).
+pub const FIELDS: [&str; 26] = [
     "t",
     "x",
     "y",
@@ -35,6 +37,7 @@ pub const FIELDS: [&str; 25] = [
     "fpa",
     "downrange",
     "engines",
+    "strapOn",
 ];
 
 pub const STRIDE: usize = FIELDS.len();
@@ -64,6 +67,8 @@ pub struct Part {
     pub engines: u32,
     /// What those engines burn.
     pub propellant: Option<Propellant>,
+    /// Which of the run's exhausts those engines make (an index into `RunInfo::exhausts`).
+    pub exhaust: Option<usize>,
 }
 
 /// The parts a body is made of from time `from` on.
@@ -173,6 +178,7 @@ impl Track {
             fpa,
             surface_distance(self.site, here),
             d.engines as f64,
+            d.strap_on,
         ];
         self.data.extend_from_slice(&row);
         self.next = t + self.interval;
@@ -309,6 +315,8 @@ pub struct RunInfo {
     /// and the Moon's geocentric position (m), inertial.
     pub ephemeris: Vec<[f64; 7]>,
     pub site: [f64; 3],
+    /// The exhaust of each stage's engines in order, then of the strap-ons'.
+    pub exhausts: Vec<Exhaust>,
     pub fields: Vec<&'static str>,
     pub duration: f64,
 }

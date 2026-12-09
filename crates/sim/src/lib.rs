@@ -13,6 +13,7 @@ pub mod frames;
 pub mod gravity;
 pub mod guidance;
 pub mod mission;
+pub mod nozzle;
 pub mod optics;
 pub mod orbit;
 pub mod record;

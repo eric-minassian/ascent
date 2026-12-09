@@ -9,6 +9,7 @@ import { activeBody, type CameraMode } from '../state/store.ts';
 import { CameraRig } from './camera.ts';
 import { disposeGeometries, disposeMaterial } from './dispose.ts';
 import { DEFAULT_SEA_WIND, Earth } from './earth.ts';
+import type { PlumeInput } from './plume.ts';
 import { createDroneShip, createLandingZone, createPad, placeOnSurface } from './sites.ts';
 import { Air, stretch } from './sky/air.ts';
 import { Environment } from './sky/environment.ts';
@@ -16,15 +17,7 @@ import { Moon, moonlight } from './sky/moon.ts';
 import { LAYER_OVERLAY, LAYER_SKY, Pipeline } from './sky/pipeline.ts';
 import { Stars } from './sky/stars.ts';
 import { OrbitRing, Trail } from './trails.ts';
-import {
-  buildModel,
-  type ExhaustRadiance,
-  exhaustRadiance,
-  setLegs,
-  shapeAt,
-  updatePlume,
-  type VehicleModel,
-} from './vehicles.ts';
+import { buildModel, disposeModel, setLegs, shapeAt, type VehicleModel } from './vehicles.ts';
 
 const KIND_COLORS: Record<BodyKind, number> = {
   upper: 0x6cb6ff,
@@ -59,8 +52,13 @@ interface BodyView {
   /** Middle of the model, which the camera looks at. */
   centre: THREE.Vector3;
   visible: boolean;
-  /** Thrust (N) and altitude (m) this frame, for the exhaust. */
-  thrust: number;
+  /**
+   * For the exhaust this frame: the core's engines firing and their throttle, the strap-ons'
+   * thrust level, and the altitude (m).
+   */
+  engines: number;
+  throttle: number;
+  strapOn: number;
   altitude: number;
 }
 
@@ -140,7 +138,6 @@ export class World {
   private run: SimRun | null = null;
   private sky: SkyData | null = null;
   private air: Air | null = null;
-  private exhaust: ExhaustRadiance | null = null;
   /** Wind over the sea, m/s, from the flight's sounding. */
   private wind = DEFAULT_SEA_WIND;
   /** Earth-fixed pole of the ecliptic at liftoff, before the Earth turns. */
@@ -160,6 +157,9 @@ export class World {
     moonlight: new THREE.Vector3(),
     north: new THREE.Vector3(),
     light: new THREE.Vector3(),
+    seen: new THREE.Vector3(),
+    plumeSun: new THREE.Vector3(),
+    plumeSky: new THREE.Vector3(),
     stretched: new THREE.Vector3(),
     idle: new THREE.Vector3(R_EQ * 3, 0, 0),
     size: new THREE.Vector2(),
@@ -276,7 +276,9 @@ export class World {
         axis: new THREE.Vector3(0, 1, 0),
         centre: new THREE.Vector3(),
         visible: false,
-        thrust: 0,
+        engines: 0,
+        throttle: 0,
+        strapOn: 0,
         altitude: 0,
       };
     });
@@ -319,7 +321,6 @@ export class World {
     this.pipeline.setAir(this.air);
     this.earth.setAir(this.air);
     this.environment.setAir(this.air);
-    this.exhaust = this.air ? exhaustRadiance(this.air) : null;
   }
 
   /** A viewing site 7 km from the pad, off to the side of the flight path. */
@@ -340,7 +341,7 @@ export class World {
 
   private clearRun(): void {
     for (const b of this.bodies) {
-      if (b.model) disposeGeometries(b.model.group);
+      if (b.model) disposeModel(b.model);
       b.trail?.dispose();
       b.dot.geometry.dispose();
       disposeMaterial(b.dot.material);
@@ -437,7 +438,7 @@ export class World {
       this.scene.environment = this.environment.update(dt, followed.centre, s.sun);
       this.scene.environmentIntensity = exposure;
     }
-    const glow = this.updatePlumes(camera.position, exposure);
+    const glow = this.updatePlumes(camera, exposure);
     this.stars.update(theta, camera, this.pipeline.renderHeight);
     this.updateMarkers(this.renderer.domElement.clientWidth, this.renderer.domElement.clientHeight, state.selected);
     this.pipeline.render(dt, this.scene, camera, s.sun, glow);
@@ -475,18 +476,45 @@ export class World {
   }
 
   /**
-   * The exhaust of every burning body, seen through the air between it and the camera; whether
-   * any shows.
+   * The exhaust of every burning body, lit by the Sun and sky there and seen through the air
+   * between it and the camera; whether any shows.
    */
-  private updatePlumes(camera: THREE.Vector3, exposure: number): boolean {
+  private updatePlumes(camera: THREE.Camera, exposure: number): boolean {
     const air = this.air;
-    const seen = this.scratch.light;
+    if (!air) return false;
+    const { seen, plumeSun, plumeSky } = this.scratch;
+    camera.updateMatrixWorld();
+    const input: PlumeInput = {
+      nozzles: 0,
+      level: 0,
+      altitude: 0,
+      seen,
+      sunlight: plumeSun,
+      skylight: plumeSky,
+      sun: this.scratch.sun,
+    };
     let any = false;
     for (const b of this.bodies) {
-      if (!b.model || !b.visible) continue;
-      if (air) air.transmittanceBetween(camera, b.centre, seen).multiplyScalar(exposure);
-      else seen.setScalar(exposure);
-      if (updatePlume(b.model, b.thrust, b.altitude, this.exhaust, seen)) any = true;
+      if (!b.model) continue;
+      if (!b.visible || (b.engines <= 0 && b.strapOn <= 0)) {
+        for (const { plume } of b.model.plumes) plume.mesh.visible = false;
+        continue;
+      }
+      air.transmittanceBetween(camera.position, b.centre, seen).multiplyScalar(exposure);
+      air.sunlightAt(b.centre, plumeSun);
+      air.skylightAt(b.centre, plumeSky);
+      input.altitude = b.altitude;
+      for (const slot of b.model.plumes) {
+        const nozzles = b.engines * slot.chambers;
+        if (slot.source === 'strapOn') {
+          input.nozzles = b.strapOn > 0 ? 1 : 0;
+          input.level = b.strapOn;
+        } else {
+          input.nozzles = slot.index < 0 ? nozzles : slot.index < nozzles ? 1 : 0;
+          input.level = b.throttle;
+        }
+        if (slot.plume.update(input, air, camera)) any = true;
+      }
     }
     return any;
   }
@@ -516,10 +544,12 @@ export class World {
     if (shape !== b.shape) {
       if (b.model) {
         b.root.remove(b.model.group);
-        disposeGeometries(b.model.group);
+        disposeModel(b.model);
       }
       const parts = info.shapes[shape]?.parts ?? [];
-      b.model = buildModel(parts, info.kind === 'booster' || info.kind === 'sideBooster', b.recoverable);
+      const exhausts = this.run?.info.exhausts ?? [];
+      const booster = info.kind === 'booster' || info.kind === 'sideBooster';
+      b.model = buildModel(parts, exhausts, this.pipeline.depth, booster, b.recoverable);
       b.root.add(b.model.group);
       b.shape = shape;
     }
@@ -533,7 +563,9 @@ export class World {
     if (!model) return;
     b.centre.copy(b.position).addScaledVector(b.axis, model.length / 2);
     const burning = t >= info.start && t <= info.end;
-    b.thrust = burning ? track.value('thrust', tc) : 0;
+    b.engines = burning ? track.step('engines', tc) : 0;
+    b.throttle = burning ? track.value('throttle', tc) : 0;
+    b.strapOn = burning ? track.value('strapOn', tc) : 0;
     b.altitude = track.value('alt', tc);
     if (model.legs.length > 0) {
       // Legs swing out in the last seconds before touchdown.
