@@ -31,6 +31,11 @@ pub struct TargetOrbit {
     /// low-thrust upper stage that lofted its ascent does.
     #[serde(default)]
     pub insertion_before_perigee: bool,
+    /// When the coast after cutoff reaches apogee, s after liftoff, for a mission that plans its
+    /// next burn there: the guidance places the perigee so the apogee comes on time, wherever
+    /// that puts cutoff. Instead of an insertion height.
+    #[serde(default)]
+    pub apogee_at: Option<f64>,
     /// Fly the northbound (ascending node) side of the plane rather than the southbound one.
     #[serde(default = "yes")]
     pub northbound: bool,

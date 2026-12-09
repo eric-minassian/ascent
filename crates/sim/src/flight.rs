@@ -51,6 +51,8 @@ struct Plan<'m> {
     azimuth: f64,
     /// Re-aimed as the guidance learns where cutoff will be (see `retarget`).
     target: Cell<InsertionTarget>,
+    /// Mean true anomaly the orbit is entered at, rad: where cutoff falls relative to perigee.
+    insertion_anomaly: Cell<f64>,
     inclination_reachable: bool,
     /// First-stage propellant kept for recovery, kg.
     reserve: f64,
@@ -246,6 +248,38 @@ struct Aim {
     unreachable: bool,
 }
 
+/// Furthest from perigee a mission's apogee time may put cutoff, rad.
+const MAX_INSERTION_ANOMALY: f64 = 2.0;
+
+/// When a coast from (t, s) reaches its first apogee, if it does within a couple of revolutions
+/// and stays out of the atmosphere.
+fn first_apogee(env: &Environment, cfg: &BodyConfig, t: f64, s: State) -> Option<f64> {
+    const STEP: f64 = 10.0;
+    let cmd = Command::coast(Steering::InertialPrograde);
+    let radial = |s: &State| s.r.dot(s.v);
+    let (mut t, mut s) = (t, s);
+    for _ in 0..2_000 {
+        if altitude(s.r) < REENTRY_ALT {
+            return None;
+        }
+        let next = rk4(env, cfg, &cmd, t, &s, STEP);
+        if radial(&s) > 0.0 && radial(&next) <= 0.0 {
+            let (mut lo, mut hi) = (0.0, STEP);
+            for _ in 0..25 {
+                let mid = 0.5 * (lo + hi);
+                if radial(&rk4(env, cfg, &cmd, t, &s, mid)) > 0.0 {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            return Some(t + 0.5 * (lo + hi));
+        }
+        (t, s) = (t + STEP, next);
+    }
+    None
+}
+
 /// Aims at `o` as if its elements were osculating at cutoff, which `Plan::retarget` refines.
 fn aim(o: &TargetOrbit, r0: DVec3) -> Result<Aim, String> {
     let rp = R_EQ + o.perigee_km * 1000.0;
@@ -289,8 +323,8 @@ impl<'m> Plan<'m> {
     /// Moves the insertion target so the orbit's mean elements, rather than its osculating ones
     /// at cutoff, come out as the mission gives them: the target becomes the osculating state of
     /// those mean elements at the cutoff the guidance has just predicted. Where SGP4 doesn't apply
-    /// the target stays osculating.
-    fn retarget(&self, p: &guidance::Prediction) {
+    /// the target stays osculating. `coast` is what the stage coasts as after cutoff.
+    fn retarget(&self, p: &guidance::Prediction, coast: &BodyConfig) {
         if !p.reached {
             return;
         }
@@ -302,32 +336,62 @@ impl<'m> Plan<'m> {
         let (rp, ra) = (R_EQ + o.perigee_km * 1000.0, R_EQ + o.apogee_km * 1000.0);
         let a = 0.5 * (rp + ra);
         let e = (ra - rp) / (ra + rp);
-        // Where along the orbit cutoff falls: at perigee unless an insertion height is given.
-        let nu = o.insertion_km.map_or(0.0, |km| {
-            let r = (R_EQ + km * 1000.0).clamp(rp, ra);
-            let nu = if e > 1e-9 {
-                ((a * (1.0 - e * e) / r - 1.0) / e).clamp(-1.0, 1.0).acos()
-            } else {
-                0.0
-            };
-            if o.insertion_before_perigee { -nu } else { nu }
-        });
         let u = (now.arg_perigee + now.true_anomaly).to_radians();
-        let mean = Elements {
-            semi_major_axis: a,
-            eccentricity: e,
-            // Unless it's out of reach from the pad, when the plane is the nearest one there is.
-            inclination: if self.inclination_reachable {
-                o.inclination_deg
-            } else {
-                now.inclination
-            },
-            raan: now.raan,
-            arg_perigee: (u - nu).to_degrees(),
-            true_anomaly: nu.to_degrees(),
-            ..now
+        // Entered at mean true anomaly ν: perigee where the argument of latitude is u − ν.
+        let entered_at = |nu: f64| {
+            let mean = Elements {
+                semi_major_axis: a,
+                eccentricity: e,
+                // Unless it's out of reach from the pad, when the plane is the nearest one there is.
+                inclination: if self.inclination_reachable {
+                    o.inclination_deg
+                } else {
+                    now.inclination
+                },
+                raan: now.raan,
+                arg_perigee: (u - nu).to_degrees(),
+                true_anomaly: nu.to_degrees(),
+                ..now
+            };
+            orbit::osculating_state(&mean, at)
         };
-        let Some((r, v)) = orbit::osculating_state(&mean, at) else {
+        // Where along the orbit cutoff falls: at perigee unless an insertion height is given, or
+        // wherever puts the first apogee on time.
+        let nu = match (o.apogee_at, o.insertion_km) {
+            (Some(when), _) => {
+                // Newton's method on the apogee the coast from each aim reaches: entering the
+                // orbit dν later brings apogee dν/n sooner. On a nearly circular orbit a few
+                // hundredths of a degree of flight-path angle move it by minutes, and the J2
+                // field moves it as much, so the coast is flown, not taken from the elements.
+                // Warm-started from the last cycle's aim, it takes one step once settled.
+                let n = (MU_EARTH / a.powi(3)).sqrt();
+                let mut nu = self.insertion_anomaly.get();
+                for _ in 0..4 {
+                    let Some(t) = entered_at(nu)
+                        .and_then(|(r, v)| first_apogee(&self.env, coast, p.t, State { r, v, ..p.state }))
+                    else {
+                        break;
+                    };
+                    nu = (nu + (t - when) * n).clamp(-MAX_INSERTION_ANOMALY, MAX_INSERTION_ANOMALY);
+                    if (t - when).abs() < 0.05 {
+                        break;
+                    }
+                }
+                self.insertion_anomaly.set(nu);
+                nu
+            }
+            (None, Some(km)) => {
+                let r = (R_EQ + km * 1000.0).clamp(rp, ra);
+                let nu = if e > 1e-9 {
+                    ((a * (1.0 - e * e) / r - 1.0) / e).clamp(-1.0, 1.0).acos()
+                } else {
+                    0.0
+                };
+                if o.insertion_before_perigee { -nu } else { nu }
+            }
+            (None, None) => 0.0,
+        };
+        let Some((r, v)) = entered_at(nu) else {
             return;
         };
         self.target.set(InsertionTarget {
@@ -382,6 +446,9 @@ impl<'m> Plan<'m> {
         if o.perigee_km < MIN_PERIGEE_KM {
             return Err("The target perigee is too low to stay in orbit (under 120 km)".into());
         }
+        if o.apogee_at.is_some() && o.insertion_km.is_some() {
+            return Err("Give either the cutoff height or the time of the first apogee, not both".into());
+        }
         let aim = aim(o, r0)?;
         if aim.unreachable {
             warnings.push(format!(
@@ -402,6 +469,7 @@ impl<'m> Plan<'m> {
             r0,
             azimuth: aim.azimuth,
             target: Cell::new(aim.target),
+            insertion_anomaly: Cell::new(0.0),
             inclination_reachable: !aim.unreachable,
             reserve,
             warnings,
@@ -616,7 +684,7 @@ impl<'m> Plan<'m> {
             Some((_, x)) => guidance::solve(&problem, x, t, usable, 2),
             None => guidance::initial_solve(&problem, t, usable),
         };
-        self.retarget(&sol.prediction);
+        self.retarget(&sol.prediction, &up.after_cutoff());
         (frame, sol.x)
     }
 
@@ -1063,7 +1131,7 @@ impl<'m> Plan<'m> {
                 next_update = t + GUIDANCE_CYCLE;
                 if sol.prediction.t - t > GUIDANCE_FREEZE {
                     // Re-aim from the last prediction, then solve for the new aim.
-                    self.retarget(&sol.prediction);
+                    self.retarget(&sol.prediction, &up.after_cutoff());
                     target = self.target.get();
                     sol = guidance::solve(
                         &guidance::Problem {
@@ -2658,8 +2726,7 @@ mod tests {
                     ("landingBurn", 0, 12.0),
                     ("landing", 0, 5.0),
                     ("seco1", 0, 1.5),
-                    ("burn", 0, 4.0),
-                    ("burnEnd", 0, 5.0),
+                    ("burnEnd", 0, 2.0),
                 ],
             );
             let sats = r.bodies.iter().filter(|b| b.kind == BodyKind::Payload).count();
@@ -2787,6 +2854,17 @@ mod tests {
                 assert!((got - t).abs() < 0.5, "{}: deploys at T+{got:.1}, not T+{t}", m.id);
             }
             let burns = times(&r, "burn");
+            if let Some(t) = m.orbit.apogee_at {
+                let i = m
+                    .burns
+                    .iter()
+                    .position(|b| matches!(b.trigger, BurnTrigger::Apogee))
+                    .unwrap_or_else(|| panic!("{}: no burn at apogee", m.id));
+                let got = burns[i];
+                // Cutoff can't be steered finely enough to put apogee closer: a second off is
+                // a ten-thousandth of a degree of flight-path angle.
+                assert!((got - t).abs() < 2.0, "{}: apogee at T+{got:.1}, not T+{t}", m.id);
+            }
             for (i, plan) in m.burns.iter().chain(&m.disposal).enumerate() {
                 if let BurnTrigger::At { t } = plan.trigger {
                     let got = burns.get(i).unwrap_or_else(|| panic!("{}: no {}", m.id, plan.name));
@@ -3003,8 +3081,7 @@ mod tests {
         assert!((el.inclination - 30.03).abs() < 0.05, "inclination {}", el.inclination);
     }
 
-    /// ULA's timeline for LV-01 as planned, but for max-Q (see the pitch-over in the catalog) and
-    /// the second burn's start (see the mission).
+    /// ULA's timeline for LV-01 as planned, but for max-Q (see the pitch-over in the catalog).
     #[test]
     fn vulcan_follows_the_published_lv_01_timeline() {
         let r = run("amazon-leo-lv-01");
@@ -3018,8 +3095,8 @@ mod tests {
                 ("stageSep", 0, 2.0),
                 ("ses1", 0, 2.0),
                 ("fairingSep", 0, 2.0),
-                // Inserting at perigee rather than short of it (see the mission) brings SECO-1 early.
-                ("seco1", 0, 6.0),
+                ("seco1", 0, 2.0),
+                ("burnEnd", 0, 2.0),
                 ("burnEnd", 1, 1.0),
             ],
         );
@@ -3123,6 +3200,7 @@ mod tests {
                 inclination_deg: 51.6,
                 insertion_km: None,
                 insertion_before_perigee: false,
+                apogee_at: None,
                 northbound: true,
             };
             m.burns.clear();
@@ -3155,6 +3233,7 @@ mod tests {
             inclination_deg: 28.5,
             insertion_km: None,
             insertion_before_perigee: false,
+            apogee_at: None,
             northbound: true,
         };
         m.disposal = None;

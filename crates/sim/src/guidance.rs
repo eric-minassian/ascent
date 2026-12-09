@@ -43,6 +43,17 @@ pub struct UpperStage {
     pub fairing: Option<Fairing>,
 }
 
+impl UpperStage {
+    /// What the stage coasts as after cutoff, its fairing long gone.
+    pub fn after_cutoff(&self) -> BodyConfig {
+        let mut cfg = self.cfg.clone();
+        if let Some(f) = &self.fairing {
+            cfg.fixed_mass -= f.mass;
+        }
+        cfg
+    }
+}
+
 /// A payload fairing still on the stack.
 #[derive(Clone, Copy, Debug)]
 pub struct Fairing {

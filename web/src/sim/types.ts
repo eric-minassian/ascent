@@ -105,6 +105,8 @@ export interface TargetOrbit {
   inclinationDeg: number;
   insertionKm?: number | null;
   insertionBeforePerigee?: boolean;
+  /** Mission time of the coast's first apogee, where the next burn is planned. */
+  apogeeAt?: number | null;
   northbound: boolean;
 }
 
