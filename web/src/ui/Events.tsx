@@ -42,9 +42,9 @@ export function Events() {
               <span className="min-w-0">
                 <span className="block truncate text-sm">{e.label}</span>
                 {e.detail && <span className="block truncate text-2xs text-muted-foreground">{e.detail}</span>}
-                {c && published && (
+                {c && c.difference !== null && published && (
                   <span className="block truncate text-2xs text-muted-foreground">
-                    {published.source} {shortTime(c.published)} · {offset(e.t - c.published)}
+                    {published.source} {shortTime(c.published)} · {offset(c.difference)}
                   </span>
                 )}
               </span>

@@ -271,9 +271,12 @@ pub struct Compared {
     pub nth: usize,
     /// The simulated event's label, or the kind when nothing in the run matches.
     pub label: String,
+    /// On the provider's clock.
     pub published: f64,
     /// When the matching simulated event happened, if one did.
     pub simulated: Option<f64>,
+    /// Simulated minus published, both counted from liftoff.
+    pub difference: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
