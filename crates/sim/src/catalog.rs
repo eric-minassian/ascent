@@ -473,6 +473,8 @@ impl Starlink {
                 throttle: 1.0,
             }],
             deploy_time: Some(self.deploy_time),
+            // The stack goes all at once.
+            deploy_duration: 0.0,
             disposal: Some(BurnPlan {
                 name: "Deorbit burn".into(),
                 trigger: BurnTrigger::At { t: self.deorbit_time },
@@ -517,6 +519,7 @@ impl AtlasLeo {
             // Amazon Leo 7: deployment from T+21:10 to T+37:41, the Centaur's second burn at
             // T+54:53 for 9 s, which is about what it takes to bring the perigee down to -140 km.
             deploy_time: Some(1_270.0),
+            deploy_duration: 2_261.0 - 1_270.0,
             disposal: Some(BurnPlan {
                 name: "Disposal burn".into(),
                 trigger: BurnTrigger::At { t: 3_293.0 },

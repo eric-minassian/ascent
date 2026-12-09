@@ -130,6 +130,10 @@ pub struct MissionSpec {
     /// Payload release, s after liftoff. Defaults to a minute after the last burn.
     #[serde(default)]
     pub deploy_time: Option<f64>,
+    /// Seconds from the first satellite's release to the last, the rest evenly between; 0 lets
+    /// the whole stack go at once, as Starlink's does.
+    #[serde(default)]
+    pub deploy_duration: f64,
     /// Upper-stage disposal after deployment.
     #[serde(default)]
     pub disposal: Option<BurnPlan>,
