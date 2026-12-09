@@ -5,7 +5,7 @@ use crate::atmosphere::{AtmosphereState, ussa76};
 use crate::frames::{OMEGA_VEC, ecef_to_geodetic, enu_basis, relative_velocity};
 use crate::gravity::GravityModel;
 use crate::time::Epoch;
-use crate::vehicle::{DragCurve, EngineSpec};
+use crate::vehicle::{DragCurve, EngineSpec, interpolate};
 use glam::DVec3;
 
 /// The physical world bodies move in.
@@ -109,6 +109,10 @@ pub struct StrapOns {
     pub propellant: f64,
     /// (fraction of propellant burnt, fraction of rated thrust).
     pub curve: Vec<[f64; 2]>,
+    /// Share of the thrust along the core's axis (cosine of the nozzle cant).
+    pub axial: f64,
+    /// Frontal area of all the boosters, m²: it adds to the body's drag area while they're on.
+    pub area: f64,
 }
 
 impl StrapOns {
@@ -116,14 +120,10 @@ impl StrapOns {
         if aux <= 0.0 {
             return 0.0;
         }
-        let burnt = 1.0 - aux / self.propellant;
         if self.curve.is_empty() {
             return 1.0;
         }
-        DragCurve {
-            points: self.curve.clone(),
-        }
-        .cd(burnt)
+        interpolate(&self.curve, 1.0 - aux / self.propellant)
     }
 }
 
@@ -141,6 +141,11 @@ pub struct BodyConfig {
 impl BodyConfig {
     pub fn mass(&self, s: &State) -> f64 {
         self.fixed_mass + s.prop.max(0.0) + s.aux.max(0.0)
+    }
+
+    /// The area the drag coefficient applies to, m²: strap-on boosters add theirs.
+    pub fn drag_area(&self) -> f64 {
+        self.ref_area + self.strap_ons.as_ref().map_or(0.0, |so| so.area)
     }
 
     pub fn coasting(fixed_mass: f64, drag: DragCurve, ref_area: f64) -> Self {
@@ -243,13 +248,13 @@ pub fn evaluate(env: &Environment, cfg: &BodyConfig, cmd: &Command, t: f64, s: &
         let level = so.level(s.aux);
         if level > 0.0 {
             let n = so.count as f64;
-            thrust += so.engine.thrust(level, atm.pressure) * n;
+            thrust += so.engine.thrust(level, atm.pressure) * n * so.axial;
             aux_flow = so.engine.mass_flow() * level * n;
         }
     }
 
     let drag = if speed > 1e-9 {
-        -v_rel / speed * (q * cfg.drag.cd(mach) * cfg.ref_area)
+        -v_rel / speed * (q * cfg.drag.cd(mach) * cfg.drag_area())
     } else {
         DVec3::ZERO
     };

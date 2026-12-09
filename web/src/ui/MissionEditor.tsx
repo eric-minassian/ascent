@@ -101,6 +101,8 @@ export function MissionEditor() {
   const recovery = draft.recovery;
   const ship = recovery?.target.kind === 'droneShip' ? recovery.target : null;
   const preset = catalog.missions.find((m) => m.id === draft.id);
+  // Only boosters built to fly back (grid fins, restartable engines, legs) can land.
+  const reusable = draft.vehicle.boosterDescentDrag != null;
 
   return (
     // NumberInput commits only valid values itself; the browser's step check would refuse to
@@ -145,7 +147,7 @@ export function MissionEditor() {
               value={draft.vehicle.id}
               onChange={(e) => {
                 const vehicle = catalog.vehicles.find((v) => v.id === e.target.value);
-                if (vehicle) update({ vehicle });
+                if (vehicle) update({ vehicle, recovery: vehicle.boosterDescentDrag ? draft.recovery : null });
               }}
             >
               {catalog.vehicles.map((v) => (
@@ -294,6 +296,7 @@ export function MissionEditor() {
               id={ids.recovery}
               size="compact"
               value={recovery ? 'droneShip' : 'expend'}
+              disabled={!reusable}
               onChange={(e) => {
                 const fallback = preset?.recovery ?? catalog.missions.find((m) => m.recovery)?.recovery ?? null;
                 update({ recovery: e.target.value === 'expend' ? null : (current?.recovery ?? fallback) });
@@ -302,6 +305,7 @@ export function MissionEditor() {
               <NativeSelectOption value="droneShip">Drone ship landing</NativeSelectOption>
               <NativeSelectOption value="expend">Expend</NativeSelectOption>
             </NativeSelect>
+            {!reusable && <FieldDescription>{draft.vehicle.name} expends its booster.</FieldDescription>}
           </Field>
           {recovery && ship && (
             <NumberField

@@ -32,3 +32,21 @@ test('reruns a mission edited in the form', async ({ page }) => {
   await expect(page.getByText('Booster landing')).toHaveCount(0, { timeout: 60_000 });
   await expect(page.getByText('Second-stage cutoff')).toBeVisible();
 });
+
+test('flies Atlas V with its strap-ons and expends the booster', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto('/');
+  await expect(page.getByText('Success', { exact: true })).toBeVisible({ timeout: 60_000 });
+  await page.getByRole('tab', { name: 'Mission' }).click();
+  await page.getByLabel('Preset').selectOption('amazon-leo-la-07');
+  await expect(page.getByLabel('Recovery')).toBeDisabled();
+  await page.getByRole('button', { name: 'Simulate' }).click();
+  await page.getByRole('tab', { name: 'Events' }).click();
+  const separation = page.getByRole('button', { name: /Strap-on separation/ });
+  await expect(separation).toBeVisible({ timeout: 60_000 });
+  await separation.click();
+  await expect(page.getByTestId('clock')).toHaveText(/T\+00:01:4\d/);
+  await expect(page.getByRole('button', { name: /Booster landing/ })).toHaveCount(0);
+  expect(errors).toEqual([]);
+});

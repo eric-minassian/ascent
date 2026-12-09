@@ -28,6 +28,7 @@ export interface SideBoosterSpec {
   diameter: number;
   length: number;
   thrustCurve: [number, number][];
+  cantDeg?: number;
 }
 
 export interface DragCurve {
@@ -37,8 +38,11 @@ export interface DragCurve {
 export interface FlightProfile {
   pitchKickTime: number;
   pitchKickDuration: number;
+  pitchKickDeg?: number | null;
+  boosterGuidanceAfter?: number | null;
   throttleSchedule: [number, number][];
   maxAccelG: number;
+  maxAccelGWithFairing?: number | null;
   upperMaxAccelG: number;
   mecoAltitudeKm: number;
   separationDelay: number;
@@ -54,7 +58,13 @@ export interface VehicleSpec {
   description: string;
   stages: StageSpec[];
   sideBoosters?: SideBoosterSpec | null;
-  fairing: { mass: number; diameter: number; length: number };
+  fairing: {
+    mass: number;
+    diameter: number;
+    length: number;
+    enclosesUpperStage?: boolean;
+    recovered?: boolean;
+  };
   ascentDrag: DragCurve;
   boosterDescentDrag?: DragCurve | null;
   boosterLiftToDrag: number;
