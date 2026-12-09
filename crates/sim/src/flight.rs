@@ -132,6 +132,11 @@ fn altitude(r: DVec3) -> f64 {
     ecef_to_geodetic(r).alt
 }
 
+/// Characteristic energy, km²/s².
+fn c3(s: &State) -> f64 {
+    2.0 * guidance::energy(s, MU_EARTH) / 1e6
+}
+
 fn schedule(points: &[[f64; 2]], t: f64) -> f64 {
     points.iter().rfind(|p| t >= p[0]).map_or(1.0, |p| p[1])
 }
@@ -324,7 +329,12 @@ impl<'m> Plan<'m> {
             throttle_min: s2.engine.throttle_min,
             accel_limit: v.flight_profile.upper_max_accel_g * G0,
             accel_limit_with_fairing: None,
-            fairing: Some((v.fairing.mass, v.flight_profile.fairing_heating_limit)),
+            // run() sets when it may go, once it knows when the upper stage lights.
+            fairing: Some(guidance::Fairing {
+                mass: v.fairing.mass,
+                heating_limit: v.flight_profile.fairing_heating_limit,
+                not_before: f64::NEG_INFINITY,
+            }),
         }
     }
 
@@ -399,10 +409,19 @@ impl<'m> Plan<'m> {
                 throttle_min: s1.engine.throttle_min,
                 accel_limit: p.max_accel_g * G0,
                 accel_limit_with_fairing: p.max_accel_g_with_fairing.map(|g| g * G0),
-                fairing: fairing_on.then_some((v.fairing.mass, p.fairing_heating_limit)),
+                fairing: fairing_on.then_some(guidance::Fairing {
+                    mass: v.fairing.mass,
+                    heating_limit: p.fairing_heating_limit,
+                    not_before: if p.fairing_after_ignition.is_some() {
+                        f64::INFINITY
+                    } else {
+                        f64::NEG_INFINITY
+                    },
+                }),
             },
             coast: p.separation_delay + p.ignition_delay,
             upper_prop: v.stages[1].propellant,
+            fairing_after_ignition: p.fairing_after_ignition,
         }
     }
 
@@ -417,8 +436,8 @@ impl<'m> Plan<'m> {
     ) -> (Frame, [f64; 4]) {
         let leg = self.booster_leg(cfg, fairing_on);
         let mut up = self.upper_stage();
-        if !fairing_on && let Some((mass, _)) = up.fairing.take() {
-            up.cfg.fixed_mass -= mass;
+        if !fairing_on && let Some(f) = up.fairing.take() {
+            up.cfg.fixed_mass -= f.mass;
         }
         let frame = prev.map_or_else(|| Frame::new(s.r, self.target.normal, t), |p| p.0);
         let problem = guidance::Problem {
@@ -526,7 +545,7 @@ impl<'m> Plan<'m> {
                 s.aux = 0.0;
                 side_sep = Some((t, s));
             }
-            if fairing_sep.is_none() {
+            if fairing_sep.is_none() && v.flight_profile.fairing_after_ignition.is_none() {
                 let heating = guidance::fairing_heating(&s);
                 heating_peaked |= heating > limit;
                 if heating_peaked && heating <= limit {
@@ -794,8 +813,8 @@ impl<'m> Plan<'m> {
 
         // Stage separation: pushers split the stack, momentum conserved.
         let mut up = self.upper_stage();
-        if !fairing_on && let Some((mass, _)) = up.fairing.take() {
-            up.cfg.fixed_mass -= mass;
+        if !fairing_on && let Some(f) = up.fairing.take() {
+            up.cfg.fixed_mass -= f.mass;
         }
         let booster_mass = v.stages[0].dry_mass + s.prop;
         let upper_mass = up.cfg.fixed_mass + v.stages[1].propellant;
@@ -843,6 +862,9 @@ impl<'m> Plan<'m> {
             "Second-stage ignition",
             v.stages[1].engine.name.clone(),
         );
+        if let (Some(f), Some(after)) = (up.fairing.as_mut(), profile.fairing_after_ignition) {
+            f.not_before = t + after;
+        }
 
         // Closed-loop insertion, carrying on with the first stage's plan if it had one.
         let frame = st1
@@ -882,11 +904,7 @@ impl<'m> Plan<'m> {
                     );
                 }
             }
-            if let Some((mass, limit)) = up.fairing
-                && guidance::fairing_heating(&s) <= limit
-            {
-                up.cfg.fixed_mass -= mass;
-                up.fairing = None;
+            if up.drop_fairing_if_due(t, &s) {
                 out.event(
                     t,
                     upper,
@@ -949,9 +967,9 @@ impl<'m> Plan<'m> {
         if insertion.perigee_km < 100.0 {
             out.summary.outcome = "failure".into();
         }
-        if let Some((mass, _)) = up.fairing.take() {
+        if let Some(f) = up.fairing.take() {
             // Heating never fell far enough (a very low orbit): drop it at cutoff.
-            up.cfg.fixed_mass -= mass;
+            up.cfg.fixed_mass -= f.mass;
             out.event(t, upper, "fairingSep", "Fairing separation", "");
             out.reshape(
                 upper,
@@ -1143,6 +1161,9 @@ impl<'m> Plan<'m> {
                 Steering::InertialRetrograde,
                 Box::new(move |s: &State| km - Elements::from_state(s.r, s.v).perigee_km),
             ),
+            BurnGoal::RaiseEnergy { c3: target } => {
+                (Steering::InertialPrograde, Box::new(move |s: &State| c3(s) - target))
+            }
         };
         if metric(s) >= 0.0 {
             return;
@@ -1209,7 +1230,12 @@ impl<'m> Plan<'m> {
             id,
             "burnEnd",
             format!("{} cutoff", plan.name),
-            format!("{:.0} × {:.0} km", el.perigee_km, el.apogee_km),
+            match plan.goal {
+                BurnGoal::RaiseEnergy { .. } => {
+                    format!("{:.0} km perigee, C3 {:.2} km²/s²", el.perigee_km, c3(s))
+                }
+                _ => format!("{:.0} × {:.0} km", el.perigee_km, el.apogee_km),
+            },
         );
     }
 
@@ -1260,14 +1286,22 @@ impl<'m> Plan<'m> {
     fn finish(&self, mut out: Output) -> SimResult {
         // Max-Q and peak acceleration over the ascent, from the upper stage's track.
         let tr = &out.tracks[0];
-        let (qf, af, tf, hf) = (field("q"), field("accel"), field("t"), field("alt"));
+        let (qf, af, tf, hf, mf) = (field("q"), field("accel"), field("t"), field("alt"), field("mach"));
         let seco_t = out.summary.seco.as_ref().map_or(f64::INFINITY, |s| s.t);
         let mut max_q: Option<Peak> = None;
         let mut max_a: Option<Peak> = None;
+        let mut mach1: Option<(f64, f64)> = None;
         for i in 0..tr.len() {
             let t = tr.get(i, tf);
             if t > seco_t + 1e-6 {
                 break;
+            }
+            if mach1.is_none() && i > 0 && tr.get(i, mf) >= 1.0 {
+                // Between samples, where the Mach number crosses one.
+                let (m0, m1) = (tr.get(i - 1, mf), tr.get(i, mf));
+                let f = ((1.0 - m0) / (m1 - m0)).clamp(0.0, 1.0);
+                let lerp = |k| tr.get(i - 1, k) + f * (tr.get(i, k) - tr.get(i - 1, k));
+                mach1 = Some((lerp(tf), lerp(hf)));
             }
             let q = tr.get(i, qf);
             if max_q.as_ref().is_none_or(|p| q > p.value) {
@@ -1296,6 +1330,9 @@ impl<'m> Plan<'m> {
                 "Max-Q",
                 format!("{:.1} kPa at {:.1} km", p.value / 1000.0, p.alt_km),
             );
+        }
+        if let Some((t, alt)) = mach1 {
+            out.event(t, 0, "mach1", "Mach 1", format!("{:.1} km", alt / 1000.0));
         }
         out.summary.max_q = max_q;
         out.summary.max_accel_g = max_a;
@@ -2256,6 +2293,112 @@ mod tests {
         let mut payloads = starlink.bodies.iter().filter(|b| b.kind == BodyKind::Payload);
         let first = payloads.next().expect("satellites").start;
         assert!(payloads.all(|b| b.start == first));
+    }
+
+    /// Every event of `kind`, in order.
+    fn times(r: &SimResult, kind: &str) -> Vec<f64> {
+        r.events.iter().filter(|e| e.kind == kind).map(|e| e.t).collect()
+    }
+
+    fn check(id: &str, r: &SimResult, published: &[(&str, usize, f64, f64)]) {
+        for &(kind, nth, want, tol) in published {
+            let got = *times(r, kind)
+                .get(nth)
+                .unwrap_or_else(|| panic!("{id}: no {kind} event {nth}"));
+            assert!(
+                (got - want).abs() <= tol,
+                "{id}: {kind} at T+{got:.1}, published T+{want}"
+            );
+        }
+    }
+
+    /// ULA's timeline for Vulcan's first flight and the orbit it left Peregrine in. Its two
+    /// solids were held to T+110.3, well past burnout; here they go at burnout.
+    #[test]
+    fn vulcan_follows_the_published_cert_1_timeline() {
+        let r = run("vulcan-cert-1");
+        check(
+            "vulcan-cert-1",
+            &r,
+            &[
+                ("mach1", 0, 69.9, 2.0),
+                ("maxq", 0, 76.1, 3.0),
+                ("meco", 0, 298.9, 2.0),
+                ("stageSep", 0, 305.0, 2.0),
+                ("ses1", 0, 314.9, 2.0),
+                ("fairingSep", 0, 323.0, 2.0),
+                ("seco1", 0, 945.4, 5.0),
+                ("burn", 0, 2_615.7, 0.5),
+                ("burnEnd", 0, 2_857.0, 2.0),
+                ("burn", 1, 4_703.9, 0.5),
+                ("burnEnd", 1, 4_723.8, 1.0),
+            ],
+        );
+        let el = r.summary.deploy.as_ref().expect("deploys Peregrine");
+        let c3 = -MU_EARTH / el.semi_major_axis / 1e6;
+        assert!((el.perigee_km - 490.09).abs() < 1.0, "perigee {}", el.perigee_km);
+        assert!((c3 + 2.01).abs() < 0.02, "C3 {c3}");
+        assert!((el.inclination - 30.03).abs() < 0.05, "inclination {}", el.inclination);
+    }
+
+    /// ULA's timeline for LV-01 as planned, but for max-Q (see the pitch-over in the catalog) and
+    /// the second burn's start (see the mission).
+    #[test]
+    fn vulcan_follows_the_published_lv_01_timeline() {
+        let r = run("amazon-leo-lv-01");
+        check(
+            "amazon-leo-lv-01",
+            &r,
+            &[
+                ("mach1", 0, 37.1, 3.0),
+                ("sideBoosterSep", 0, 96.6, 3.0),
+                ("meco", 0, 297.1, 2.0),
+                ("stageSep", 0, 303.1, 2.0),
+                ("ses1", 0, 313.1, 2.0),
+                ("fairingSep", 0, 321.1, 2.0),
+                ("seco1", 0, 1_018.4, 5.0),
+                ("burn", 1, 6_904.3, 0.5),
+            ],
+        );
+        let lengths: Vec<f64> = times(&r, "burnEnd")
+            .iter()
+            .zip(times(&r, "burn"))
+            .map(|(end, start)| end - start)
+            .collect();
+        assert!((lengths[0] - 13.0).abs() < 2.0, "MES-2 lasts {:.1} s", lengths[0]);
+        assert!((lengths[1] - 8.5).abs() < 0.5, "MES-3 lasts {:.1} s", lengths[1]);
+    }
+
+    /// The user's guide's ISS figures (407 km circular at 51.6°, one Centaur burn): 16.3 t on a
+    /// VC2S and 21.4 t on a VC4L. They assume the Centaur loaded for the payload, which for this
+    /// orbit is about 36 t of its 54.4: each tonne more costs the booster more velocity than it
+    /// gives back, which is why a shorter Centaur flies Amazon Leo. The guide holds a 2.33-sigma
+    /// reserve, a few hundred kilograms.
+    #[test]
+    fn vulcan_lifts_its_published_iss_capacity() {
+        for (solids, long_fairing, payload) in [(2, false, 16_300.0), (4, true, 21_400.0)] {
+            let mut m = catalog::mission("amazon-leo-lv-01").expect("preset exists");
+            m.vehicle = catalog::vulcan(solids, catalog::CentaurV::HighEnergy, long_fairing);
+            m.vehicle.stages[1].propellant = 36_000.0;
+            m.payload.mass = payload;
+            m.payload.count = 1;
+            m.payload.adapter_mass = 0.0;
+            m.orbit = TargetOrbit {
+                perigee_km: 407.0,
+                apogee_km: 407.0,
+                inclination_deg: 51.6,
+                insertion_km: None,
+                northbound: true,
+            };
+            m.burns.clear();
+            m.deploy_time = None;
+            m.deploy_duration = 0.0;
+            m.disposal = None;
+            m.duration = 2_000.0;
+            let r = simulate(&m).expect("simulates");
+            let left = r.summary.upper_prop_at_seco.expect("reaches orbit");
+            assert!(left > 300.0, "VC{solids}: {left:.0} kg left");
+        }
     }
 
     /// The fact sheet's figure for the 551: 18,510 kg to a 400 km circular orbit at 28.5° with

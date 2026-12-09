@@ -127,6 +127,7 @@ pub fn falcon9() -> VehicleSpec {
             ignition_delay: 7.0,
             // Falcon user's guide: jettison once free-molecular heating is below 1,135 W/m².
             fairing_heating_limit: 1_135.0,
+            fairing_after_ignition: None,
             separation_dv: 1.5,
         },
     }
@@ -285,6 +286,218 @@ pub fn atlas_v_551() -> VehicleSpec {
             separation_delay: 6.0,
             ignition_delay: 10.0,
             fairing_heating_limit: 1_135.0,
+            fairing_after_ignition: None,
+            separation_dv: 1.0,
+        },
+    }
+}
+
+/// Blue Origin's BE-4 as on Vulcan.
+pub fn be4() -> EngineSpec {
+    EngineSpec {
+        name: "BE-4".into(),
+        // Blue Origin and ULA: 550,000 lbf at sea level. Neither publishes Isp: the FAA's New
+        // Glenn assessment models the engine at 939 kg/s for 660,000 lbf, 319 s at sea level, and
+        // Blue Origin has quoted 340 s in vacuum. That mass flow empties ULA's 481.7 t load (366.5 t
+        // LOX, 115.2 t LNG) about when the timelines' BECO comes, after the start-up before
+        // liftoff and the residuals.
+        thrust_vac: 2_607_600.0,
+        thrust_sl: Some(2_446_500.0),
+        isp_vac: 340.0,
+        // Blue Origin's 2026 engine page: the uprated BE-4 throttles down to 220,000 lbf, which is
+        // 40% of this engine's rating.
+        throttle_min: 0.4,
+        throttle_max: 1.0,
+    }
+}
+
+pub fn rl10c_1_1a() -> EngineSpec {
+    EngineSpec {
+        name: "RL10C-1-1A".into(),
+        // L3Harris rates it as the RL10C-1-1: 23,825 lbf, 453.8 s.
+        ..rl10c_1_1()
+    }
+}
+
+/// Northrop Grumman's GEM 63XL, Vulcan's strap-on.
+pub fn gem63xl(count: u32) -> SideBoosterSpec {
+    // Catalog figures: 116,920 lb loaded, 105,497 lb of propellant and 9,966 lb at burnout. As
+    // for the GEM 63, the 1,457 lb of liner and insulation that also leaves through the nozzle
+    // counts as propellant (48,513 kg in all), and 276.5 s keeps the 29.57 Mlbf·s total impulse.
+    // The 73°F nominal vacuum thrust curve, klbf, read off the catalog's plot: up to 454 at 13 s
+    // (the 463 peak is a spike the plotted line smooths over), a long regressive section from
+    // 22 s to a 305 floor at 40 s, a slow rise to 316, then burnout at 82-86 s. Read this way the
+    // curve holds 29.48 Mlbf·s, 0.3% short of the catalog's total.
+    const CURVE: [[f64; 2]; 40] = [
+        [0.0, 390.0],
+        [1.0, 403.0],
+        [2.0, 413.0],
+        [4.0, 414.0],
+        [6.0, 421.0],
+        [8.0, 431.0],
+        [10.0, 442.0],
+        [12.0, 452.0],
+        [13.0, 454.0],
+        [15.0, 451.0],
+        [18.0, 447.0],
+        [21.0, 445.0],
+        [23.0, 439.0],
+        [24.0, 430.0],
+        [25.0, 416.0],
+        [26.0, 400.0],
+        [28.0, 382.0],
+        [31.0, 358.0],
+        [34.0, 336.0],
+        [37.0, 315.0],
+        [39.0, 306.0],
+        [42.0, 305.0],
+        [50.0, 311.0],
+        [60.0, 316.0],
+        [66.0, 316.0],
+        [72.0, 313.0],
+        [74.0, 306.0],
+        [77.0, 299.0],
+        [80.0, 286.0],
+        [80.6, 282.0],
+        [81.5, 249.0],
+        [82.5, 206.0],
+        [83.5, 163.0],
+        [84.5, 104.0],
+        [85.5, 57.0],
+        [86.5, 32.0],
+        [88.0, 15.0],
+        [90.0, 7.0],
+        [92.0, 4.0],
+        [95.0, 2.0],
+    ];
+    SideBoosterSpec {
+        name: "GEM 63XL".into(),
+        count,
+        dry_mass: 4_520.0,
+        propellant: 48_513.0,
+        engine: EngineSpec {
+            name: "GEM 63XL".into(),
+            // 463,249 lbf peak.
+            thrust_vac: 2_060_600.0,
+            // 1.53 m nozzle exit: 187 kN less at sea level.
+            thrust_sl: Some(1_873_900.0),
+            isp_vac: 276.5,
+            throttle_min: 1.0,
+            throttle_max: 1.0,
+        },
+        diameter: 1.62,
+        length: 21.98,
+        thrust_curve: CURVE.iter().map(|[t, klbf]| [t / 95.0, klbf / 463.249]).collect(),
+        cant_deg: 3.0,
+    }
+}
+
+/// Centaur V comes in two sizes: the high-energy stage Vulcan was designed around and the
+/// shorter LEO version first flown for Amazon Leo in 2026, which carries a third less propellant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CentaurV {
+    HighEnergy,
+    Leo,
+}
+
+/// Vulcan Centaur with `solids` GEM 63XLs, a Centaur V and the standard (15.5 m) or long (21.3 m)
+/// fairing. Figures from ULA's Vulcan user's guide (2023), vehicle poster and mission pages
+/// unless noted.
+pub fn vulcan(solids: u32, centaur: CentaurV, long_fairing: bool) -> VehicleSpec {
+    let config = format!("VC{solids}{}", if long_fairing { "L" } else { "S" });
+    let (upper_name, upper_dry, upper_prop, upper_length) = match centaur {
+        // 120,000 lb of propellant, 11.7 m.
+        CentaurV::HighEnergy => ("Centaur V", 6_000.0, 54_431.0, 11.7),
+        // About 6 ft shorter, "a third less" propellant.
+        CentaurV::Leo => ("Centaur V LEO", 5_000.0, 36_287.0, 10.7),
+    };
+    // Beyond Gravity builds these and Atlas V's 5-m fairings, whose masses (3,524, 4,003 and
+    // 4,379 kg at 20.7, 23.4 and 26.5 m) grow about 147 kg per metre; scaled the same way.
+    let (fairing_mass, fairing_length) = if long_fairing { (3_610.0, 21.3) } else { (2_760.0, 15.5) };
+    let solids_label = match solids {
+        0 => "No solids".to_string(),
+        n => format!("{n} GEM 63XL solids"),
+    };
+    VehicleSpec {
+        id: format!("vulcan-{}", config.to_lowercase()),
+        name: format!("Vulcan {config}"),
+        provider: "United Launch Alliance".into(),
+        description: format!(
+            "{solids_label}, {upper_name}, {} fairing",
+            if long_fairing { "long" } else { "standard" }
+        ),
+        stages: vec![
+            StageSpec {
+                name: "Vulcan booster".into(),
+                // Unpublished, with the interstage adapter, which stays with the booster. Set by
+                // Cert-1's MECO-1 time once the Centaur's burn times fix its mass at ignition
+                // (see `vulcan_cert1`), and it leaves Centaur propellant at MECO-1 for the
+                // GTO example in the user's guide to finish its second burn.
+                dry_mass: 37_000.0,
+                // "Over a million pounds"; what two BE-4s at full flow (1,565 kg/s) burn by
+                // ULA's BECO times, less the throttling near burnout.
+                propellant: 464_000.0,
+                engine: be4(),
+                engine_count: 2,
+                diameter: 5.4,
+                length: 33.3,
+            },
+            StageSpec {
+                name: upper_name.into(),
+                dry_mass: upper_dry,
+                propellant: upper_prop,
+                engine: rl10c_1_1a(),
+                engine_count: 2,
+                diameter: 5.4,
+                length: upper_length,
+            },
+        ],
+        side_boosters: (solids > 0).then(|| gem63xl(solids)),
+        fairing: FairingSpec {
+            mass: fairing_mass,
+            diameter: 5.4,
+            length: fairing_length,
+            encloses_upper_stage: false,
+            recovered: false,
+        },
+        ascent_drag: falcon9().ascent_drag,
+        booster_descent_drag: None,
+        booster_lift_to_drag: 0.0,
+        flight_profile: FlightProfile {
+            // ULA's timelines: the pitch-over starts sooner the more solids there are.
+            pitch_kick_time: match solids {
+                0..=2 => 7.9,
+                3..=4 => 6.0,
+                _ => 5.3,
+            },
+            pitch_kick_duration: 8.0,
+            // Fitted per configuration to the flights' Mach 1 and max-Q times. With two solids
+            // the vehicle is slow off the pad and turns over almost on its own. LV-01 is fitted
+            // on its later events instead: its published max-Q (T+54.7) would take a 16° kick,
+            // which lays the booster so flat that MECO-1 comes almost two minutes early. The
+            // user's guide's 25.6 t to the ISS orbit takes 6°, which brings LV-01's MECO-1 39 s
+            // early, so the six-solid figures are the least certain.
+            pitch_kick_deg: Some(match solids {
+                0..=2 => 0.2,
+                3..=4 => 5.0,
+                _ => 4.0,
+            }),
+            // User's guide: closed-loop steering from at least 80,000 ft and 5 s after the solids
+            // are jettisoned.
+            booster_guidance_after: Some(5.0),
+            throttle_schedule: Vec::new(),
+            // User's guide: the BE-4s throttle near burnout to hold axial acceleration to 4.6 g.
+            max_accel_g: 4.6,
+            max_accel_g_with_fairing: None,
+            upper_max_accel_g: 6.0,
+            // Unused: the pitch-over is given.
+            meco_altitude_km: 120.0,
+            // ULA's timelines: separation 6 s after BECO, Centaur ignition 10 s after that.
+            separation_delay: 6.0,
+            ignition_delay: 10.0,
+            fairing_heating_limit: 1_135.0,
+            // ULA's timelines: 8 s after Centaur ignition on every flight.
+            fairing_after_ignition: Some(8.0),
             separation_dv: 1.0,
         },
     }
@@ -379,12 +592,26 @@ pub fn sites() -> Vec<LaunchSite> {
     vec![slc40(), lc39a(), slc41(), slc4e()]
 }
 
+/// Vulcan as flown: VC2S on its certification flights, VC4S for the Space Force and VC6L with the
+/// LEO Centaur for Amazon Leo.
+pub fn vulcan_vc2s() -> VehicleSpec {
+    vulcan(2, CentaurV::HighEnergy, false)
+}
+
+pub fn vulcan_vc4s() -> VehicleSpec {
+    vulcan(4, CentaurV::HighEnergy, false)
+}
+
+pub fn vulcan_vc6l() -> VehicleSpec {
+    vulcan(6, CentaurV::Leo, true)
+}
+
 pub fn vehicles() -> Vec<VehicleSpec> {
-    vec![falcon9(), atlas_v_551()]
+    vec![falcon9(), atlas_v_551(), vulcan_vc2s(), vulcan_vc4s(), vulcan_vc6l()]
 }
 
 pub fn payloads() -> Vec<PayloadSpec> {
-    vec![starlink_v2_mini(), amazon_leo()]
+    vec![starlink_v2_mini(), amazon_leo(), peregrine()]
 }
 
 /// Drone-ship recovery as flown on Starlink missions: no boostback, a three-engine entry burn and
@@ -633,7 +860,130 @@ pub fn missions() -> Vec<MissionSpec> {
         .into_iter()
         .map(AtlasLeo::mission),
     )
+    .chain([vulcan_cert1(), amazon_leo_lv01()])
     .collect()
+}
+
+/// Astrobotic's Peregrine lunar lander, as launched (fuelled).
+pub fn peregrine() -> PayloadSpec {
+    PayloadSpec {
+        id: "peregrine".into(),
+        name: "Peregrine".into(),
+        operator: "Astrobotic".into(),
+        mass: 1_283.0,
+        count: 1,
+        adapter_mass: 0.0,
+        size: [2.5, 2.5, 1.9],
+        drag_area: 6.0,
+        drag_cd: 2.2,
+        separation_speed: 0.3,
+        propulsion: None,
+        operational_altitude_km: None,
+    }
+}
+
+/// Vulcan's first flight (8 January 2024): two Centaur burns to send Peregrine toward the Moon,
+/// then a third that took the Centaur into solar orbit.
+fn vulcan_cert1() -> MissionSpec {
+    MissionSpec {
+        id: "vulcan-cert-1".into(),
+        name: "Vulcan Cert-1".into(),
+        description: "Peregrine to a lunar transfer orbit on Vulcan's first flight".into(),
+        vehicle: {
+            // ULA's burn times fix the Centaur's mass. Two RL10C-1-1As burn 47.6 kg/s, so the
+            // 241.3 s lunar injection used 11.5 t, and its 3.07 km/s from the 482 km parking
+            // orbit means the Centaur and Peregrine weighed 23.1 t when it began. The first burn
+            // (MES-1 to MECO-1, 630.5 s) adds 30.0 t: 53.1 t at ignition, so about 45.8 t
+            // loaded, well short of the 54.4 t capacity, as a 1.3 t payload allows.
+            let mut v = vulcan_vc2s();
+            v.stages[1].propellant = 45_800.0;
+            v
+        },
+        payload: peregrine(),
+        site: slc41(),
+        launch_time: "2024-01-08T07:18:38Z".into(),
+        // The parking orbit: 8 km under Peregrine's 490.09 km perigee, which the injection
+        // raises as it burns either side of it.
+        orbit: TargetOrbit {
+            perigee_km: 482.0,
+            apogee_km: 482.0,
+            inclination_deg: 30.03,
+            insertion_km: None,
+            northbound: true,
+        },
+        recovery: None,
+        // ULA: MES-2 at T+43:35.7 for Peregrine's C3 of -2.01 km²/s², an apogee near the Moon's
+        // distance.
+        burns: vec![BurnPlan {
+            name: "MES-2".into(),
+            trigger: BurnTrigger::At { t: 2_615.7 },
+            goal: BurnGoal::RaiseEnergy { c3: -2.01 },
+            throttle: 1.0,
+        }],
+        deploy_time: Some(3_026.0),
+        deploy_duration: 0.0,
+        // MES-3 at T+1:18:23.9 into solar orbit; the escape energy is what makes it last ULA's
+        // 19.9 s.
+        disposal: Some(BurnPlan {
+            name: "Disposal burn".into(),
+            trigger: BurnTrigger::At { t: 4_703.9 },
+            goal: BurnGoal::RaiseEnergy { c3: 4.3 },
+            throttle: 1.0,
+        }),
+        duration: 4.5 * 3600.0,
+    }
+}
+
+/// Vulcan's first Amazon Leo flight, as ULA planned it: a low transfer orbit, circularisation at
+/// its apogee, 40 satellites released over 26 minutes, then disposal. On the day (15 November
+/// 2026) the booster underperformed, starved of fuel, and the Centaur couldn't make orbit.
+fn amazon_leo_lv01() -> MissionSpec {
+    MissionSpec {
+        id: "amazon-leo-lv-01".into(),
+        name: "Amazon Leo LV-01".into(),
+        description: "40 satellites on Vulcan's first six-solid flight, as planned".into(),
+        vehicle: vulcan_vc6l(),
+        // ULA: more than 50,000 lb for the 40, which at 495 kg each leaves 2.9 t of dispenser
+        // (Atlas V's for 29 is about 2 t).
+        payload: PayloadSpec {
+            count: 40,
+            adapter_mass: 2_900.0,
+            ..amazon_leo()
+        },
+        site: slc41(),
+        launch_time: "2026-11-15T17:40:30Z".into(),
+        // MECO-1 at the perigee of a transfer orbit whose apogee is the first deployment orbit's
+        // (228.5 x 238.5 nmi), low enough that raising it takes about as long as ULA's MES-2.
+        orbit: TargetOrbit {
+            perigee_km: 150.0,
+            apogee_km: 441.7,
+            inclination_deg: 51.9,
+            insertion_km: Some(150.0),
+            northbound: true,
+        },
+        recovery: None,
+        // ULA lights MES-2 at T+1:05:49.5, 2,931 s after MECO-1 and so longer than half this
+        // orbit's period: its first burn must end short of perigee, on the way down from the
+        // lofted climb, and the 13 s burn comes off apogee. Guidance here inserts at perigee,
+        // so MES-2 comes at apogee about 230 s sooner and takes 11.6 s.
+        burns: vec![BurnPlan {
+            name: "MES-2".into(),
+            trigger: BurnTrigger::Apogee,
+            goal: BurnGoal::RaisePerigee { km: 423.2 },
+            throttle: 1.0,
+        }],
+        // ULA: deployment from T+1:09:41.5 to T+1:35:21.5; MES-3 at T+1:55:04.3 for 8.5 s, which
+        // takes the perigee about 160 km under the surface for a steep entry.
+        deploy_time: Some(4_181.5),
+        deploy_duration: 5_721.5 - 4_181.5,
+        disposal: Some(BurnPlan {
+            name: "Disposal burn".into(),
+            trigger: BurnTrigger::At { t: 6_904.3 },
+            goal: BurnGoal::LowerPerigee { km: -160.0 },
+            throttle: 1.0,
+        }),
+        duration: 2.5 * 3600.0,
+    }
 }
 
 pub fn mission(id: &str) -> Option<MissionSpec> {

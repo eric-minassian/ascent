@@ -39,8 +39,18 @@ pub struct UpperStage {
     pub accel_limit: f64,
     /// Lower acceleration limit while the fairing is still on, m/s^2.
     pub accel_limit_with_fairing: Option<f64>,
-    /// Fairing still attached: (mass, heating limit for jettison W/m²).
-    pub fairing: Option<(f64, f64)>,
+    /// Fairing still attached.
+    pub fairing: Option<Fairing>,
+}
+
+/// A payload fairing still on the stack.
+#[derive(Clone, Copy, Debug)]
+pub struct Fairing {
+    pub mass: f64,
+    /// It's jettisoned once free-molecular heating has fallen to this, W/m²,
+    pub heating_limit: f64,
+    /// and not before this mission time, s.
+    pub not_before: f64,
 }
 
 /// Free-molecular heating on a surface facing the flow, ½ρv³ (W/m²): what payload fairings are
@@ -64,12 +74,14 @@ impl UpperStage {
         (limit * mass / thrust).clamp(self.throttle_min, self.throttle_max)
     }
 
-    /// Jettisons the fairing once heating has fallen below its limit; true if it went now.
-    pub fn drop_fairing_if_due(&mut self, s: &State) -> bool {
-        if let Some((mass, limit)) = self.fairing
-            && fairing_heating(s) <= limit
+    /// Jettisons the fairing once heating has fallen below its limit and its time has come; true
+    /// if it went now.
+    pub fn drop_fairing_if_due(&mut self, t: f64, s: &State) -> bool {
+        if let Some(f) = self.fairing
+            && t >= f.not_before
+            && fairing_heating(s) <= f.heating_limit
         {
-            self.cfg.fixed_mass -= mass;
+            self.cfg.fixed_mass -= f.mass;
             self.fairing = None;
             return true;
         }
@@ -87,6 +99,9 @@ pub struct BoosterLeg {
     pub coast: f64,
     /// Upper-stage propellant at ignition, kg.
     pub upper_prop: f64,
+    /// The fairing stays on through the booster burn and goes this long after upper-stage
+    /// ignition at the earliest, s.
+    pub fairing_after_ignition: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -213,7 +228,7 @@ pub fn predict(p: &Problem, x: [f64; 4], t0: f64, s0: State) -> Prediction {
     if let Some(leg) = p.booster {
         let mut booster = leg.stage.clone();
         for _ in 0..4000 {
-            booster.drop_fairing_if_due(&s);
+            booster.drop_fairing_if_due(t, &s);
             let cmd = Command::burn(booster.engines, booster.throttle(&s), steering);
             let (next, step, _) = step_to_energy(env, &booster.cfg, &cmd, t, &s, h, target);
             s = next;
@@ -223,9 +238,9 @@ pub fn predict(p: &Problem, x: [f64; 4], t0: f64, s0: State) -> Prediction {
             }
         }
         if booster.fairing.is_none()
-            && let Some((mass, _)) = stage.fairing.take()
+            && let Some(f) = stage.fairing.take()
         {
-            stage.cfg.fixed_mass -= mass;
+            stage.cfg.fixed_mass -= f.mass;
         }
         let coast = Command::coast(steering);
         let mut left = leg.coast;
@@ -236,9 +251,12 @@ pub fn predict(p: &Problem, x: [f64; 4], t0: f64, s0: State) -> Prediction {
             left -= step;
         }
         s.prop = leg.upper_prop;
+        if let (Some(f), Some(after)) = (stage.fairing.as_mut(), leg.fairing_after_ignition) {
+            f.not_before = t + after;
+        }
     }
     for _ in 0..4000 {
-        stage.drop_fairing_if_due(&s);
+        stage.drop_fairing_if_due(t, &s);
         let cmd = Command::burn(stage.engines, stage.throttle(&s), steering);
         let (next, step, reached) = step_to_energy(env, &stage.cfg, &cmd, t, &s, h, target);
         s = next;
