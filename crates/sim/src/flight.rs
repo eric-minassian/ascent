@@ -223,11 +223,11 @@ enum Stage {
 /// Lowest perigee a mission may target, km: below it an orbit decays within a revolution or so.
 const MIN_PERIGEE_KM: f64 = 120.0;
 
-/// Osculating less mean perigee and apogee heights (km) and inclination (deg) at `s`: how far
-/// a height or inclination given as a catalogue would give it moves when aimed at osculating
-/// from here. Zero where SGP4 doesn't apply.
-fn mean_offset(s: &State) -> [f64; 3] {
-    orbit::mean_elements(s.r, s.v).map_or([0.0; 3], |mean| {
+/// Osculating less mean perigee and apogee heights (km) and inclination (deg) at `s` and `at`:
+/// how far a height or inclination given as a catalogue would give it moves when aimed at
+/// osculating from here. Zero where SGP4 doesn't apply.
+fn mean_offset(s: &State, at: Epoch) -> [f64; 3] {
+    orbit::mean_elements(s.r, s.v, at).map_or([0.0; 3], |mean| {
         let osc = Elements::from_state(s.r, s.v);
         [
             osc.perigee_km - mean.perigee_km,
@@ -294,7 +294,8 @@ impl<'m> Plan<'m> {
         if !p.reached {
             return;
         }
-        let Some(now) = orbit::mean_elements(p.state.r, p.state.v) else {
+        let at = self.env.epoch.plus(p.t);
+        let Some(now) = orbit::mean_elements(p.state.r, p.state.v, at) else {
             return;
         };
         let o = &self.m.orbit;
@@ -326,7 +327,7 @@ impl<'m> Plan<'m> {
             true_anomaly: nu.to_degrees(),
             ..now
         };
-        let Some((r, v)) = orbit::osculating_state(&mean) else {
+        let Some((r, v)) = orbit::osculating_state(&mean, at) else {
             return;
         };
         self.target.set(InsertionTarget {
@@ -1050,7 +1051,7 @@ impl<'m> Plan<'m> {
         }
         let after = Command::coast(Steering::InertialPrograde);
         record(&self.env, &mut out.tracks[upper], &up.cfg, &after, t, &s);
-        let insertion = orbit::catalogued(s.r, s.v);
+        let insertion = orbit::catalogued(s.r, s.v, self.env.epoch.plus(t));
         let seco = self.snapshot(&up.cfg, t, &s);
         out.event(
             t,
@@ -1097,14 +1098,14 @@ impl<'m> Plan<'m> {
             if !self.coast_to_trigger(&mut out, &mut leg, &plan.trigger, m.duration) {
                 break;
             }
-            self.burn(&mut out, &mut leg, plan);
+            self.burn(&mut out, &mut leg, plan, true);
         }
         let deploy_at = m.deploy_time.unwrap_or(leg.t + 60.0).max(leg.t);
         if deploy_at < m.duration
             && self.coast_to_trigger(&mut out, &mut leg, &BurnTrigger::At { t: deploy_at }, m.duration)
         {
             let Leg { t, s, .. } = leg;
-            let el = orbit::catalogued(s.r, s.v);
+            let el = orbit::catalogued(s.r, s.v, self.env.epoch.plus(t));
             let n = m.payload.count.max(1);
             let gap = if n > 1 {
                 m.deploy_duration.max(0.0) / (n - 1) as f64
@@ -1173,7 +1174,7 @@ impl<'m> Plan<'m> {
             if let Some(plan) = &m.disposal
                 && self.coast_to_trigger(&mut out, &mut leg, &plan.trigger, m.duration)
             {
-                self.burn(&mut out, &mut leg, plan);
+                self.burn(&mut out, &mut leg, plan, false);
             }
         }
         let end = self.coast_to_end(&mut out, &mut leg, m.duration, true);
@@ -1231,6 +1232,9 @@ impl<'m> Plan<'m> {
             }
             record_if_due(&self.env, Some(&mut out.tracks[id]), cfg, &cmd, *t, s);
             let next = rk4(&self.env, cfg, &cmd, *t, s, h);
+            if matches!(trigger, BurnTrigger::At { t: at } if *t + h >= *at - 1e-9) {
+                self.record_before_trigger(out, id, cfg, *t, s, h);
+            }
             let crossed = match trigger {
                 BurnTrigger::Apogee => radial(s) > 0.0 && radial(&next) <= 0.0,
                 BurnTrigger::Perigee => radial(s) < 0.0 && radial(&next) >= 0.0,
@@ -1249,6 +1253,7 @@ impl<'m> Plan<'m> {
                         hi = mid;
                     }
                 }
+                self.record_before_trigger(out, id, cfg, *t, s, hi);
                 *s = rk4(&self.env, cfg, &cmd, *t, s, hi);
                 *t += hi;
                 return true;
@@ -1258,7 +1263,19 @@ impl<'m> Plan<'m> {
         }
     }
 
-    fn burn(&self, out: &mut Output, leg: &mut Leg, plan: &BurnPlan) {
+    /// Records the coast just short of a trigger `h` after (t, s): the coast's samples are far
+    /// apart, and whatever follows the trigger would otherwise seem to ramp in across the gap.
+    fn record_before_trigger(&self, out: &mut Output, id: usize, cfg: &BodyConfig, t: f64, s: &State, h: f64) {
+        let lead = (h - 0.01).max(0.0);
+        let cmd = Command::coast(Steering::InertialPrograde);
+        let pre = rk4(&self.env, cfg, &cmd, t, s, lead);
+        record(&self.env, &mut out.tracks[id], cfg, &cmd, t + lead, &pre);
+    }
+
+    /// Flies a restart burn. With the payload aboard it's throttled back, as in the ascent, to hold
+    /// the acceleration limit once the stage is light: a geostationary satellite's transfer burn
+    /// would end near 8 g on Falcon 9 otherwise.
+    fn burn(&self, out: &mut Output, leg: &mut Leg, plan: &BurnPlan, payload_aboard: bool) {
         let Leg { id, cfg, t, s } = leg;
         let (id, cfg): (usize, &BodyConfig) = (*id, cfg);
         let engine = cfg.engine.as_ref().expect("upper stage has an engine");
@@ -1269,11 +1286,13 @@ impl<'m> Plan<'m> {
             )
         };
         // Heights that leave the stage in orbit are mean ones, like the target orbit's; one that
-        // brings it down is osculating, as SGP4 has nothing to say about it.
-        let orbit_for = |km: f64| {
+        // brings it down is osculating, as SGP4 has nothing to say about it. A burn is short
+        // next to how fast the lunisolar terms change, so its start stands in for the epoch.
+        let at = self.env.epoch.plus(*t);
+        let orbit_for = move |km: f64| {
             move |s: &State| {
                 if km >= MIN_PERIGEE_KM {
-                    orbit::catalogued(s.r, s.v)
+                    orbit::catalogued(s.r, s.v, at)
                 } else {
                     Elements::from_state(s.r, s.v)
                 }
@@ -1306,7 +1325,7 @@ impl<'m> Plan<'m> {
                 // it along the way it pointed.
                 let to_gain = move |s: &State| {
                     let d = if perigee_km >= MIN_PERIGEE_KM {
-                        mean_offset(s)
+                        mean_offset(s, at)
                     } else {
                         [0.0; 3]
                     };
@@ -1331,7 +1350,17 @@ impl<'m> Plan<'m> {
             return;
         }
         let engines = self.m.vehicle.stages[1].engine_count;
-        let throttle = plan.throttle.clamp(engine.throttle_min, engine.throttle_max);
+        let limit = if payload_aboard {
+            self.m.vehicle.flight_profile.upper_max_accel_g * G0
+        } else {
+            f64::INFINITY
+        };
+        let thrust = engine.thrust_vac * engines as f64;
+        let throttle = |s: &State| {
+            plan.throttle
+                .min(limit * cfg.mass(s) / thrust)
+                .clamp(engine.throttle_min, engine.throttle_max)
+        };
         out.tracks[id].interval = SAMPLE_FINE;
         let start = *t;
         let prop0 = s.prop;
@@ -1339,13 +1368,13 @@ impl<'m> Plan<'m> {
             &self.env,
             &mut out.tracks[id],
             cfg,
-            &Command::burn(engines, throttle, steer(s)),
+            &Command::burn(engines, throttle(s), steer(s)),
             *t,
             s,
         );
         loop {
             let steering = steer(s);
-            let cmd = Command::burn(engines, throttle, steering);
+            let cmd = Command::burn(engines, throttle(s), steering);
             record_if_due(&self.env, Some(&mut out.tracks[id]), cfg, &cmd, *t, s);
             let (h, depleted) = dynamics::step_to_depletion(cfg, &cmd, s, 0.1, 0.0);
             if h <= 1e-9 {
@@ -1378,7 +1407,7 @@ impl<'m> Plan<'m> {
                 break;
             }
         }
-        let el = orbit::catalogued(s.r, s.v);
+        let el = orbit::catalogued(s.r, s.v, self.env.epoch.plus(*t));
         let dv = engine.isp_vac * G0 * ((cfg.fixed_mass + prop0) / (cfg.fixed_mass + s.prop)).ln();
         out.event(
             start,
@@ -2576,6 +2605,71 @@ mod tests {
             assert!((el.apogee_km - apogee).abs() < 3.0, "{id}: deployed {el:?}");
             assert!((el.inclination - 51.88).abs() < 0.05, "{id}: deployed {el:?}");
         }
+    }
+
+    /// The orbit a burn left the stage in, from its cutoff event: perigee and apogee, km.
+    fn burn_orbit(r: &SimResult, nth: usize) -> (f64, f64) {
+        let detail = &r
+            .events
+            .iter()
+            .filter(|e| e.kind == "burnEnd")
+            .nth(nth)
+            .expect("burn cutoff")
+            .detail;
+        let mut heights = detail.split([' ', ',']).filter_map(|w| w.parse::<f64>().ok());
+        (heights.next().expect("perigee"), heights.next().expect("apogee"))
+    }
+
+    /// SpaceX's SXM-11 timeline and McDowell's catalog: the stage in 244 × 24,639 km at 26.88°
+    /// after SES-2, which ends throttled back to 5 g (see the vehicle). The booster flies a
+    /// different profile from the Starlink and Kuiper ones it's fitted to, cutting off 2 s later
+    /// with a 27 s entry burn against 22 s here, and comes down about 11 s later than it does here.
+    /// EchoStar XXV's timeline doesn't hold together this way (SECO-1 earlier but SES-2 longer,
+    /// with less to lift to a lower apogee) and Spaceflight Now has its deployment two minutes
+    /// before the timeline's, so only its orbit and the stage's re-entry, about T+7:08 in the
+    /// catalog, are checked.
+    #[test]
+    fn falcon_9_follows_the_published_geostationary_transfer_flights() {
+        let r = run("sxm-11");
+        check(
+            "sxm-11",
+            &r,
+            &[
+                ("maxq", 0, 76.0, 5.0),
+                ("meco", 0, 148.0, 2.5),
+                ("stageSep", 0, 152.0, 3.5),
+                ("ses1", 0, 160.0, 4.5),
+                ("fairingSep", 0, 207.0, 6.5),
+                ("entryBurn", 0, 369.0, 4.0),
+                ("entryBurnEnd", 0, 396.0, 9.0),
+                ("landingBurn", 0, 488.0, 9.0),
+                ("landing", 0, 510.0, 11.5),
+                ("seco1", 0, 485.0, 2.0),
+                ("burn", 0, 1_556.0, 0.5),
+                ("burnEnd", 0, 1_603.0, 1.5),
+                ("deploy", 0, 2_074.0, 0.5),
+            ],
+        );
+        let (perigee, apogee) = burn_orbit(&r, 0);
+        assert!((perigee - 244.0).abs() < 4.0, "sxm-11 perigee {perigee}");
+        assert!((apogee - 24_639.0).abs() < 25.0, "sxm-11 apogee {apogee}");
+        let el = r.summary.deploy.as_ref().expect("deploys SXM-11");
+        assert!((el.inclination - 26.88).abs() < 0.02, "sxm-11 {el:?}");
+
+        let r = run("echostar-xxv");
+        let (perigee, apogee) = burn_orbit(&r, 0);
+        assert!((perigee - 264.0).abs() < 12.0, "echostar-xxv perigee {perigee}");
+        assert!((apogee - 22_015.0).abs() < 25.0, "echostar-xxv apogee {apogee}");
+        let down = r
+            .events
+            .iter()
+            .find(|e| e.kind == "reentry" && e.body == 0)
+            .expect("the stage comes down")
+            .t;
+        assert!(
+            (down - 25_680.0).abs() < 1_800.0,
+            "echostar-xxv stage down at T+{down:.0}"
+        );
     }
 
     /// Arianespace's launch kits for the first two Ariane 64s, which give the second burn only to

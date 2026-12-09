@@ -58,6 +58,11 @@ impl Epoch {
         JD_J2000 + self.j2000 / SECONDS_PER_DAY
     }
 
+    /// Julian years (of 365.25 days) since J2000.0, the epoch SGP4 takes.
+    pub fn julian_years_since_j2000(self) -> f64 {
+        self.j2000 / (365.25 * SECONDS_PER_DAY)
+    }
+
     pub fn plus(self, seconds: f64) -> Self {
         Self {
             j2000: self.j2000 + seconds,

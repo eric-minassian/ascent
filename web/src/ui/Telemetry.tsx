@@ -65,11 +65,15 @@ export function Telemetry() {
         <Row label="Propellant" value={number(v('prop') / 1000, 2)} unit="t" />
       </dl>
       {alt > 80_000 && orbit.e < 1 && (
-        <dl className="flex flex-col gap-1 border-t pt-2">
-          <Row label="Osculating orbit" value={`${number(orbit.perigeeKm)} × ${number(orbit.apogeeKm)}`} unit="km" />
-          <Row label="Inclination" value={number(orbit.inclination, 2)} unit="°" />
-          <Row label="Period" value={number(orbit.periodMin, 1)} unit="min" />
-        </dl>
+        <div className="flex flex-col gap-1 border-t pt-2">
+          <h3 className="text-2xs text-muted-foreground">Osculating orbit</h3>
+          <dl className="flex flex-col gap-1">
+            <Row label="Perigee" value={number(orbit.perigeeKm)} unit="km" />
+            <Row label="Apogee" value={number(orbit.apogeeKm)} unit="km" />
+            <Row label="Inclination" value={number(orbit.inclination, 2)} unit="°" />
+            <Row label="Period" value={number(orbit.periodMin, 1)} unit="min" />
+          </dl>
+        </div>
       )}
     </section>
   );

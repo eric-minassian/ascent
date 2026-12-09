@@ -122,7 +122,9 @@ pub fn falcon9() -> VehicleSpec {
             throttle_schedule: Vec::new(),
             max_accel_g: 5.0,
             max_accel_g_with_fairing: None,
-            upper_max_accel_g: 6.0,
+            // SXM-11's 47 s SES-2 from its parking orbit to its catalogued transfer orbit: the
+            // stage throttles back to 5 g for the last 30 s of it (at 6 g it takes 42 s).
+            upper_max_accel_g: 5.0,
             meco_altitude_km: 63.0,
             // SpaceX timelines: MECO, separation 3 s later, second-stage ignition 7 s after that.
             separation_delay: 3.0,
@@ -970,6 +972,8 @@ pub fn payloads() -> Vec<PayloadSpec> {
         peregrine(),
         escapade(),
         bluebird_block2(),
+        echostar_xxv(),
+        sxm_11(),
     ]
 }
 
@@ -1257,6 +1261,112 @@ impl ArianeLeo {
 /// The presets. Times, orbits and recovery positions are from the launch providers' mission pages,
 /// Jonathan McDowell's catalog (first orbital elements of the stage and satellites) and the
 /// navigational warnings and AIS positions for the drone ships.
+/// A geostationary satellite on Falcon 9 with the booster on a drone ship: SECO-1 into a low
+/// parking orbit, a coast to the equator, SES-2 there into a transfer orbit with its apogee at
+/// the next crossing (turning the plane a little toward the equator as it goes), release, and
+/// at the first apogee a burn that brings the stage down.
+struct FalconGto {
+    id: &'static str,
+    name: &'static str,
+    description: &'static str,
+    launch_time: &'static str,
+    payload: PayloadSpec,
+    /// The stage's first orbit after SES-2 (perigee, apogee) km and inclination, from McDowell's
+    /// catalog.
+    transfer: (f64, f64, f64),
+    /// SES-2 and deployment, s after liftoff, from the timeline.
+    ses2: f64,
+    deploy: f64,
+}
+
+impl FalconGto {
+    fn mission(self) -> MissionSpec {
+        let (perigee_km, apogee_km, inclination_deg) = self.transfer;
+        MissionSpec {
+            id: self.id.into(),
+            name: self.name.into(),
+            description: self.description.into(),
+            vehicle: falcon9(),
+            payload: self.payload,
+            site: slc40(),
+            launch_time: self.launch_time.into(),
+            // SES-2 lights where the transfer orbit's perigee is to be, so the parking orbit is
+            // circular at that height, as low as the pad's latitude allows.
+            orbit: TargetOrbit {
+                perigee_km,
+                apogee_km: perigee_km,
+                inclination_deg: 28.5,
+                insertion_km: None,
+                insertion_before_perigee: false,
+                northbound: true,
+            },
+            recovery: Some(falcon9_recovery("A Shortfall of Gravitas", None)),
+            burns: vec![BurnPlan {
+                name: "SES-2".into(),
+                trigger: BurnTrigger::At { t: self.ses2 },
+                goal: BurnGoal::Orbit {
+                    perigee_km,
+                    apogee_km,
+                    inclination_deg,
+                },
+                throttle: 1.0,
+            }],
+            deploy_time: Some(self.deploy),
+            deploy_duration: 0.0,
+            // Unpublished, but McDowell's catalog has the stages down within hours rather than
+            // left in the transfer orbit; at apogee it takes a few tens of m/s. That brings
+            // EchoStar XXV's down at T+6:44 against the catalog's approximate T+7:08; SXM-11's
+            // comes down at T+7:27, two hours after the catalog's approximate time.
+            disposal: Some(BurnPlan {
+                name: "Disposal burn".into(),
+                trigger: BurnTrigger::Apogee,
+                goal: BurnGoal::LowerPerigee { km: -50.0 },
+                throttle: 1.0,
+            }),
+            duration: 9.0 * 3600.0,
+            weather: weather(self.id),
+        }
+    }
+}
+
+/// EchoStar XXV, a Maxar 1300 for DISH, as launched.
+pub fn echostar_xxv() -> PayloadSpec {
+    PayloadSpec {
+        id: "echostar-xxv".into(),
+        name: "EchoStar XXV".into(),
+        operator: "EchoStar".into(),
+        // McDowell's catalog.
+        mass: 6_800.0,
+        count: 1,
+        adapter_mass: 0.0,
+        size: [3.0, 3.0, 7.0],
+        drag_area: 21.0,
+        drag_cd: 2.2,
+        separation_speed: 0.3,
+        propulsion: None,
+        operational_altitude_km: None,
+    }
+}
+
+/// SXM-11, a Maxar 1300 for SiriusXM with a large unfurlable reflector, as launched.
+pub fn sxm_11() -> PayloadSpec {
+    PayloadSpec {
+        id: "sxm-11".into(),
+        name: "SXM-11".into(),
+        operator: "SiriusXM".into(),
+        // McDowell's catalog.
+        mass: 7_000.0,
+        count: 1,
+        adapter_mass: 0.0,
+        size: [3.0, 3.0, 7.5],
+        drag_area: 22.5,
+        drag_cd: 2.2,
+        separation_speed: 0.3,
+        propulsion: None,
+        operational_altitude_km: None,
+    }
+}
+
 pub fn missions() -> Vec<MissionSpec> {
     [
         Starlink {
@@ -1397,6 +1507,32 @@ pub fn missions() -> Vec<MissionSpec> {
         ]
         .into_iter()
         .map(ArianeLeo::mission),
+    )
+    .chain(
+        [
+            FalconGto {
+                id: "echostar-xxv",
+                name: "EchoStar XXV",
+                description: "A 6.8 t geostationary satellite to a subsynchronous transfer orbit, booster on A Shortfall of Gravitas",
+                launch_time: "2026-03-10T04:19:00Z",
+                payload: echostar_xxv(),
+                transfer: (264.0, 22_015.0, 26.89),
+                ses2: 26.0 * 60.0 + 51.0,
+                deploy: 34.0 * 60.0 + 53.0,
+            },
+            FalconGto {
+                id: "sxm-11",
+                name: "SXM-11",
+                description: "A 7 t geostationary satellite to a subsynchronous transfer orbit, booster on A Shortfall of Gravitas",
+                launch_time: "2026-06-29T02:25:00Z",
+                payload: sxm_11(),
+                transfer: (244.0, 24_639.0, 26.88),
+                ses2: 25.0 * 60.0 + 56.0,
+                deploy: 34.0 * 60.0 + 34.0,
+            },
+        ]
+        .into_iter()
+        .map(FalconGto::mission),
     )
     .chain([vulcan_cert1(), amazon_leo_lv01(), ng2(), ng3()])
     .collect()
@@ -1733,6 +1869,8 @@ fn weather(id: &str) -> Option<Sounding> {
         "amazon-leo-lv-01" => include_str!("../data/weather/amazon-leo-lv-01.json"),
         "ng-2" => include_str!("../data/weather/ng-2.json"),
         "ng-3" => include_str!("../data/weather/ng-3.json"),
+        "echostar-xxv" => include_str!("../data/weather/echostar-xxv.json"),
+        "sxm-11" => include_str!("../data/weather/sxm-11.json"),
         _ => return None,
     };
     Some(serde_json::from_str(json).expect("weather data is valid"))

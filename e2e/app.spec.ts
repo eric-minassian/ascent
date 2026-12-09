@@ -123,6 +123,26 @@ test('turns NG-3 onto BlueBird 7’s plane and lands on one engine', async ({ pa
   expect(errors).toEqual([]);
 });
 
+test('takes SXM-11 to a transfer orbit and brings the stage down from apogee', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto('/');
+  await expect(page.getByText('Success', { exact: true })).toBeVisible({ timeout: 60_000 });
+  await page.getByRole('tab', { name: 'Mission' }).click();
+  await page.getByLabel('Preset').selectOption('sxm-11');
+  await page.getByRole('button', { name: 'Simulate' }).click();
+  await page.getByRole('tab', { name: 'Events' }).click();
+  // Wait for SXM-11's own SES-2: the default mission lists one too until it's replaced.
+  const ses2 = page.getByRole('button', { name: /SES-2 cutoff/ });
+  await expect(ses2).toContainText('26.88°', { timeout: 60_000 });
+  await page.getByRole('button', { name: /Disposal burn\b(?! cutoff)/ }).click();
+  await expect(page.getByTestId('clock')).toHaveText(/T\+03:59:\d\d/);
+  await expect(page.getByRole('button', { name: /Falcon 9 re-entry/ })).toBeVisible();
+  await page.getByRole('tab', { name: 'Summary' }).click();
+  await expect(page.getByText(/× 24,6\d\d km, 26\.88°/)).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
 test('flies in the launch-day sounding or the standard atmosphere', async ({ page }) => {
   await page.goto('/');
   await expect(page.getByText('Success', { exact: true })).toBeVisible({ timeout: 60_000 });
