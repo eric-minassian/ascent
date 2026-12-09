@@ -1044,7 +1044,7 @@ fn falcon9_recovery(ship: &str, downrange_km: Option<f64>) -> BoosterRecovery {
     }
 }
 
-/// A Starlink mission as SpaceX flies them since 2025: SECO-1 at the perigee of a low transfer
+/// A Starlink mission as SpaceX flies them since 2025: SECO-1 into a low transfer
 /// orbit, SES-2 at its apogee about 45 minutes later to circularise, deployment some ten
 /// minutes after that, then a deorbit burn.
 struct Starlink {
@@ -1175,7 +1175,7 @@ impl AtlasLeo {
     }
 }
 
-/// An Amazon Leo flight on Falcon 9 (2025): SECO-1 at the perigee of a transfer orbit up to the
+/// An Amazon Leo flight on Falcon 9 (2025): SECO-1 into a transfer orbit up to the
 /// deployment altitude, a 3 s SES-2 at its apogee some 45 minutes later to raise the perigee,
 /// the 24 satellites released over the next seven and a half minutes, then a deorbit burn.
 struct FalconLeo {
@@ -1925,7 +1925,7 @@ fn amazon_leo_lv01() -> MissionSpec {
         },
         site: slc41(),
         launch_time: "2026-11-15T17:40:30Z".into(),
-        // MECO-1 at the perigee of a transfer orbit whose apogee is the first deployment orbit's
+        // MECO-1 into a transfer orbit whose apogee is the first deployment orbit's
         // (228.5 x 238.5 nmi), low enough that raising it takes about as long as ULA's MES-2.
         orbit: TargetOrbit {
             perigee_km: 150.0,
