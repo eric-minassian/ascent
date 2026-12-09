@@ -2,6 +2,7 @@
 
 use crate::constants::{MU_EARTH, R_EQ};
 use crate::frames::wrap_pi;
+use crate::time::Epoch;
 use glam::DVec3;
 use serde::Serialize;
 use std::f64::consts::{PI, TAU};
@@ -119,18 +120,29 @@ impl Elements {
     }
 }
 
+/// Apogee height beyond which an orbit has no mean elements, km: SDP4 treats the Sun and Moon as
+/// small perturbations, which they aren't for an orbit reaching a quarter of the way to the Moon.
+/// Missions give such departures by C3 instead.
+const MAX_MEAN_APOGEE_KM: f64 = 100_000.0;
+
 /// Mean elements as a satellite catalogue lists them: the SGP4 elements (WGS-72, as for TLEs)
-/// whose prediction at epoch is this state. Osculating elements carry J2's short-period terms and
-/// J3's long-period ones, which swing a low orbit's perigee and apogee by 10 km and more around
-/// each revolution; the mean ones don't, so they're the ones to compare with catalogued orbits.
-/// The state's frame stands in for TEME, which only turns the node. Near-Earth orbits only
-/// (periods under SDP4's 225 minutes); None elsewhere or where SGP4 can't reproduce the state.
-pub fn mean_elements(r: DVec3, v: DVec3) -> Option<Elements> {
+/// whose prediction at `at`, their epoch, is this state. Osculating elements carry J2's
+/// short-period terms and J3's long-period ones, which swing a low orbit's perigee and apogee by
+/// 10 km and more around each revolution; the mean ones don't, so they're the ones to compare
+/// with catalogued orbits. Orbits of 225 minutes and more take SDP4's lunisolar terms too, which
+/// move a transfer orbit's mean perigee by tens of km with the Sun and Moon's places at `at`.
+/// SGP4's short-period terms don't take all of J2's pull near the perigee of an orbit that
+/// eccentric, so its mean apogee still swings by about 0.5% around a revolution: these are the
+/// elements at this state, as an element set made from it would have them.
+/// The simulation's inertial frame is TEME's (Earth turned by GMST 1982). None for departures
+/// (see `MAX_MEAN_APOGEE_KM`) or where SGP4 can't reproduce the state.
+pub fn mean_elements(r: DVec3, v: DVec3, at: Epoch) -> Option<Elements> {
     let geo = sgp4::WGS72;
     let osc = Elements::from_state(r, v);
-    if osc.eccentricity >= 1.0 || osc.period_min >= 225.0 {
+    if osc.eccentricity >= 1.0 || osc.apogee_km > MAX_MEAN_APOGEE_KM {
         return None;
     }
+    let years = at.julian_years_since_j2000();
     // Non-singular for near-circular orbits: a (Earth radii), e cos ω, e sin ω, i, Ω, ω + M.
     let vars = |el: &Elements| {
         let e = el.eccentricity;
@@ -153,7 +165,7 @@ pub fn mean_elements(r: DVec3, v: DVec3) -> Option<Elements> {
     for _ in 0..50 {
         let e = x[1].hypot(x[2]);
         let w = x[2].atan2(x[1]);
-        let (r, v) = sgp4_state(x[3], x[4], e, w, x[5] - w, x[0])?;
+        let (r, v) = sgp4_state(x[3], x[4], e, w, x[5] - w, x[0], years)?;
         let got = vars(&Elements::from_state(r, v));
         let mut miss = 0.0_f64;
         for k in 0..6 {
@@ -185,8 +197,9 @@ pub fn mean_elements(r: DVec3, v: DVec3) -> Option<Elements> {
     None
 }
 
-/// The state SGP4 predicts at epoch for mean elements: angles in rad, `a` in Earth radii.
-fn sgp4_state(inc: f64, raan: f64, e: f64, w: f64, m: f64, a: f64) -> Option<(DVec3, DVec3)> {
+/// The state SGP4 predicts at epoch for mean elements: angles in rad, `a` in Earth radii, the
+/// epoch in Julian years since J2000.
+fn sgp4_state(inc: f64, raan: f64, e: f64, w: f64, m: f64, a: f64, years: f64) -> Option<(DVec3, DVec3)> {
     let geo = sgp4::WGS72;
     let orbit = sgp4::Orbit {
         inclination: inc,
@@ -196,16 +209,15 @@ fn sgp4_state(inc: f64, raan: f64, e: f64, w: f64, m: f64, a: f64) -> Option<(DV
         mean_anomaly: m,
         mean_motion: geo.ke / a.powf(1.5),
     };
-    // The epoch only matters to SDP4's deep-space terms, which aren't used here.
-    let p = sgp4::Constants::new(geo, sgp4::iau_epoch_to_sidereal_time, 0.0, 0.0, orbit)
+    let p = sgp4::Constants::new(geo, sgp4::iau_epoch_to_sidereal_time, years, 0.0, orbit)
         .ok()?
         .propagate(sgp4::MinutesSinceEpoch(0.0))
         .ok()?;
     Some((DVec3::from(p.position) * 1000.0, DVec3::from(p.velocity) * 1000.0))
 }
 
-/// The osculating state for mean elements (`mean_elements` the other way round).
-pub fn osculating_state(mean: &Elements) -> Option<(DVec3, DVec3)> {
+/// The osculating state for mean elements at their epoch (`mean_elements` the other way round).
+pub fn osculating_state(mean: &Elements, at: Epoch) -> Option<(DVec3, DVec3)> {
     let e = mean.eccentricity;
     sgp4_state(
         mean.inclination.to_radians(),
@@ -214,12 +226,13 @@ pub fn osculating_state(mean: &Elements) -> Option<(DVec3, DVec3)> {
         mean.arg_perigee.to_radians(),
         mean_anomaly(e, mean.true_anomaly.to_radians()),
         mean.semi_major_axis / 1000.0 / sgp4::WGS72.ae,
+        at.julian_years_since_j2000(),
     )
 }
 
 /// The orbit as missions give orbits: mean elements where SGP4 applies, osculating elsewhere.
-pub fn catalogued(r: DVec3, v: DVec3) -> Elements {
-    mean_elements(r, v).unwrap_or_else(|| Elements::from_state(r, v))
+pub fn catalogued(r: DVec3, v: DVec3, at: Epoch) -> Elements {
+    mean_elements(r, v, at).unwrap_or_else(|| Elements::from_state(r, v))
 }
 
 /// Mean anomaly from true anomaly (rad) on an ellipse.
@@ -339,7 +352,7 @@ mod tests {
             .propagate(sgp4::MinutesSinceEpoch(0.0))
             .expect("propagates");
         let (r, v) = (DVec3::from(p.position) * 1000.0, DVec3::from(p.velocity) * 1000.0);
-        let mean = mean_elements(r, v).expect("converges");
+        let mean = mean_elements(r, v, years(20.5)).expect("converges");
         let a = (sgp4::WGS72.ke / n).powf(2.0 / 3.0) * sgp4::WGS72.ae * 1000.0;
         assert!((mean.semi_major_axis - a).abs() < 1e-3, "{mean:?}");
         assert!((mean.eccentricity - 0.000_141_3).abs() < 1e-10, "{mean:?}");
@@ -348,6 +361,50 @@ mod tests {
         assert!((mean.arg_perigee - 89.1723).abs() < 1e-5, "{mean:?}");
         let osc = Elements::from_state(r, v);
         assert!((osc.apogee_km - mean.apogee_km).abs() > 3.0, "{osc:?}");
+    }
+
+    fn years(y: f64) -> Epoch {
+        Epoch::from_j2000_seconds(y * 365.25 * 86_400.0)
+    }
+
+    /// Transfer orbits like the ones Falcon 9 leaves geostationary satellites in, sub- and
+    /// supersynchronous, and a geostationary one (SDP4's synchronous resonance).
+    #[test]
+    fn mean_elements_recover_deep_space_tles() {
+        let deg = |d: f64| d.to_radians();
+        for (inc, e, w, m, rev_per_day) in [
+            (26.9, 0.6239, 180.0, 5.0, 2.95),
+            (26.9, 0.6239, 180.0, 180.0, 2.95),
+            (26.8, 0.8218, 179.0, 3.0, 1.168),
+            (0.05, 0.0002, 30.0, 100.0, 1.0027),
+        ] {
+            let orbit = sgp4::Orbit::from_kozai_elements(
+                &sgp4::WGS72,
+                deg(inc),
+                deg(100.0),
+                e,
+                deg(w),
+                deg(m),
+                rev_per_day * TAU / 1440.0,
+            )
+            .expect("valid elements");
+            let n = orbit.mean_motion;
+            let p = sgp4::Constants::new(sgp4::WGS72, sgp4::iau_epoch_to_sidereal_time, 26.2, 0.0, orbit)
+                .expect("valid orbit")
+                .propagate(sgp4::MinutesSinceEpoch(0.0))
+                .expect("propagates");
+            let (r, v) = (DVec3::from(p.position) * 1000.0, DVec3::from(p.velocity) * 1000.0);
+            let mean = mean_elements(r, v, years(26.2)).expect("converges");
+            let a = (sgp4::WGS72.ke / n).powf(2.0 / 3.0) * sgp4::WGS72.ae * 1000.0;
+            let at = format!("{inc}° {e} M {m}°: {mean:?}");
+            assert!((mean.semi_major_axis - a).abs() < 1e-3, "{at}");
+            assert!((mean.eccentricity - e).abs() < 1e-9, "{at}");
+            assert!((mean.inclination - inc).abs() < 1e-7, "{at}");
+            assert!(wrap_pi(deg(mean.raan - 100.0)).abs() < 1e-8, "{at}");
+            if e > 0.01 {
+                assert!(wrap_pi(deg(mean.arg_perigee - w)).abs() < 1e-8, "{at}");
+            }
+        }
     }
 
     #[test]
