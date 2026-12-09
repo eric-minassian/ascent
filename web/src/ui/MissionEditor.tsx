@@ -99,7 +99,10 @@ export function MissionEditor() {
   };
   if (!catalog || !draft) return null;
 
-  const update = (patch: Partial<MissionSpec>) => setDraft({ ...draft, ...patch });
+  // The provider's timeline describes the preset as flown: a changed vehicle, payload, orbit, site
+  // or clock makes it another flight, but the same flight through another atmosphere still compares.
+  const update = (patch: Partial<MissionSpec>) =>
+    setDraft({ ...draft, ...patch, ...(Object.keys(patch).every((k) => k === 'weather') ? {} : { published: null }) });
   const recovery = draft.recovery;
   const ship = recovery?.target.kind === 'droneShip' ? recovery.target : null;
   const preset = catalog.missions.find((m) => m.id === draft.id);

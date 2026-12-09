@@ -1,8 +1,8 @@
 import { Alert, AlertDescription } from '@eric-minassian/design/alert';
 import { Badge } from '@eric-minassian/design/badge';
 import type { ReactNode } from 'react';
-import { duration, mass, number, shortTime, utcDateTime } from '../sim/format.ts';
-import type { Elements } from '../sim/types.ts';
+import { duration, mass, number, offset, shortTime, utcDateTime } from '../sim/format.ts';
+import type { Comparison, Elements } from '../sim/types.ts';
 import { useStore } from '../state/store.ts';
 
 function Section({ title, children }: { title: string; children: ReactNode }) {
@@ -28,6 +28,33 @@ const orbitLabel = (e: Elements) => (e.mean ? 'Mean orbit' : 'Orbit');
 
 /** Bound for the Moon or beyond: the osculating apogee near Earth says little, the C3 says it all. */
 const departure = (e: Elements) => e.eccentricity >= 1 || e.apogeeKm > 100_000;
+
+/** How closely the simulated events keep to the provider's published times. */
+function Timeline({ comparison }: { comparison: Comparison }) {
+  const reached = comparison.events.flatMap((c) =>
+    c.simulated === null ? [] : [{ label: c.label, delta: c.simulated - c.published }],
+  );
+  const missed = comparison.events.filter((c) => c.simulated === null);
+  const largest = reached.reduce<(typeof reached)[number] | null>(
+    (worst, c) => (worst && Math.abs(worst.delta) >= Math.abs(c.delta) ? worst : c),
+    null,
+  );
+  const mean = reached.reduce((sum, c) => sum + Math.abs(c.delta), 0) / reached.length;
+  return (
+    <Section title={`Against ${comparison.source}’s timeline`}>
+      <Item label="Events compared">{reached.length}</Item>
+      {largest && (
+        <>
+          <Item label="Mean difference">{number(mean, 1)} s</Item>
+          <Item label="Largest difference">
+            {largest.label}, {offset(largest.delta)}
+          </Item>
+        </>
+      )}
+      {missed.length > 0 && <Item label="Not reached">{missed.map((c) => c.label).join(', ')}</Item>}
+    </Section>
+  );
+}
 
 const OUTCOME = {
   success: { label: 'Success', variant: 'success' },
@@ -144,6 +171,7 @@ export function Summary() {
           <Item label="Propellant left">{mass(s.landing.propLeft)}</Item>
         </Section>
       )}
+      {s.published && <Timeline comparison={s.published} />}
     </div>
   );
 }

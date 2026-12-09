@@ -25,12 +25,21 @@ test('simulates the default mission and plays it back', async ({ page }) => {
 test('reruns a mission edited in the form', async ({ page }) => {
   await page.goto('/');
   await expect(page.getByText('Success', { exact: true })).toBeVisible({ timeout: 60_000 });
+  await page.getByRole('tab', { name: 'Events' }).click();
+  await expect(
+    page.getByRole('button', { name: /Main engine cutoff .*SpaceX T\+2:\d\d · [\d.]+ s (late|early)$/ }),
+  ).toBeVisible();
+  await page.getByRole('tab', { name: 'Summary' }).click();
+  await expect(page.getByText('Against SpaceX’s timeline')).toBeVisible();
+
+  // Flown without its landing, the mission is no longer the one SpaceX published.
   await page.getByRole('tab', { name: 'Mission' }).click();
   await page.getByLabel('Recovery').selectOption('expend');
   await page.getByRole('button', { name: 'Simulate' }).click();
   await page.getByRole('tab', { name: 'Summary' }).click();
   await expect(page.getByText('Booster landing')).toHaveCount(0, { timeout: 60_000 });
   await expect(page.getByText('Second-stage cutoff')).toBeVisible();
+  await expect(page.getByText('Against SpaceX’s timeline')).toHaveCount(0);
 });
 
 test('flies Atlas V with its strap-ons and expends the booster', async ({ page }) => {

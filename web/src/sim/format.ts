@@ -16,6 +16,13 @@ export function shortTime(t: number): string {
   return h > 0 ? `T${sign}${h}:${pad(m)}:${pad(s % 60)}` : `T${sign}${m}:${pad(s % 60)}`;
 }
 
+/** How far the simulation runs ahead of or behind a published time, to a tenth of a second. */
+export function offset(simulatedMinusPublished: number): string {
+  const tenths = Math.round(simulatedMinusPublished * 10) / 10;
+  if (tenths === 0) return 'on time';
+  return `${Math.abs(tenths).toFixed(1)} s ${tenths > 0 ? 'late' : 'early'}`;
+}
+
 export function number(value: number, digits = 0): string {
   if (!Number.isFinite(value)) return '—';
   // Values that round to zero print as 0, not −0.
