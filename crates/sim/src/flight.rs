@@ -14,8 +14,8 @@ use crate::guidance::{self, Frame, InsertionTarget, UpperStage};
 use crate::mission::{BoosterRecovery, BurnGoal, BurnPlan, BurnTrigger, LandingTarget, MissionSpec, TargetOrbit};
 use crate::orbit::{self, Elements};
 use crate::record::{
-    BodyInfo, BodyKind, Event, FIELDS, Landing, Part, Peak, RunInfo, Shape, SimResult, Snapshot, Summary, Track,
-    Weather, field,
+    BodyInfo, BodyKind, Compared, Comparison, Event, FIELDS, Landing, Part, Peak, RunInfo, Shape, SimResult, Snapshot,
+    Summary, Track, Weather, field,
 };
 use crate::time::Epoch;
 use crate::vehicle::{DragCurve, FairingSpec, PayloadShape, PayloadSpec};
@@ -1611,6 +1611,23 @@ impl<'m> Plan<'m> {
         out.summary.max_q = max_q;
         out.summary.max_accel_g = max_a;
         out.events.sort_by(|a, b| a.t.total_cmp(&b.t));
+        out.summary.published = self.m.published.as_ref().map(|p| Comparison {
+            source: p.source.clone(),
+            events: p
+                .events
+                .iter()
+                .map(|e| {
+                    let sim = out.events.iter().filter(|x| x.kind == e.kind).nth(e.nth);
+                    Compared {
+                        kind: e.kind.clone(),
+                        nth: e.nth,
+                        label: sim.map_or_else(|| missing_label(&e.kind), |x| x.label.clone()),
+                        published: e.t,
+                        simulated: sim.map(|x| x.t),
+                    }
+                })
+                .collect(),
+        });
         let sun = self.env.epoch.sun_direction();
         let duration = out.bodies.iter().map(|b| b.end).fold(0.0, f64::max);
         SimResult {
@@ -2436,6 +2453,31 @@ impl<'m> Plan<'m> {
     }
 }
 
+/// What to call a published event the flight never reached; reached ones take their own label,
+/// which for burns carries the burn's name.
+fn missing_label(kind: &str) -> String {
+    match kind {
+        "mach1" => "Mach 1",
+        "maxq" => "Max-Q",
+        "sideBoosterSep" => "Strap-on separation",
+        "meco" => "Main engine cutoff",
+        "stageSep" => "Stage separation",
+        "ses1" => "Second-stage ignition",
+        "fairingSep" => "Fairing separation",
+        "seco1" => "Second-stage cutoff",
+        "burn" => "Upper-stage burn",
+        "burnEnd" => "Upper-stage cutoff",
+        "boostback" => "Boostback burn",
+        "boostbackEnd" => "Boostback shutdown",
+        "entryBurn" => "Entry burn",
+        "entryBurnEnd" => "Entry burn shutdown",
+        "landingBurn" | "landingHandover" => "Landing burn",
+        "landing" => "Landing",
+        other => other,
+    }
+    .into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2499,56 +2541,27 @@ mod tests {
         }
     }
 
-    /// SpaceX's published timelines for these flights, s after liftoff: MECO, stage separation,
-    /// second-stage ignition, fairing separation, entry burn, landing burn, landing, SECO-1.
-    const TIMELINES: [(&str, [f64; 8]); 4] = [
-        (
-            "starlink-10-50",
-            [146.0, 149.0, 156.0, 179.0, 360.0, 476.0, 499.0, 520.0],
-        ),
-        (
-            "starlink-6-100",
-            [144.0, 148.0, 156.0, 177.0, 368.0, 475.0, 500.0, 520.0],
-        ),
-        (
-            "starlink-17-52",
-            [145.0, 149.0, 156.0, 177.0, 359.0, 477.0, 499.0, 520.0],
-        ),
-        (
-            "starlink-15-18",
-            [146.0, 149.0, 156.0, 178.0, 361.0, 478.0, 500.0, 519.0],
-        ),
-    ];
-
+    /// SpaceX's timelines for the four Starlink presets. Ascent events are set by the vehicle and
+    /// hold to a few seconds; the booster's descent also depends on each flight's trajectory and
+    /// drone-ship position.
     #[test]
     fn starlink_presets_follow_the_published_timelines() {
-        const KINDS: [&str; 8] = [
-            "meco",
-            "stageSep",
-            "ses1",
-            "fairingSep",
-            "entryBurn",
-            "landingBurn",
-            "landing",
-            "seco1",
-        ];
-        // Ascent events are set by the vehicle and hold to a few seconds; the booster's descent
-        // also depends on each flight's trajectory and drone-ship position.
-        const TOLERANCE: [f64; 8] = [3.0, 3.0, 3.0, 6.0, 20.0, 15.0, 15.0, 5.0];
-        for (id, times) in TIMELINES {
+        for id in ["starlink-10-50", "starlink-6-100", "starlink-17-52", "starlink-15-18"] {
             let r = run(id);
-            for ((kind, want), tol) in KINDS.iter().zip(times).zip(TOLERANCE) {
-                let got = r
-                    .events
-                    .iter()
-                    .find(|e| e.kind == *kind)
-                    .unwrap_or_else(|| panic!("{id}: no {kind} event"))
-                    .t;
-                assert!(
-                    (got - want).abs() <= tol,
-                    "{id}: {kind} at T+{got:.1}, published T+{want}"
-                );
-            }
+            check(
+                id,
+                &r,
+                &[
+                    ("meco", 0, 3.0),
+                    ("stageSep", 0, 3.0),
+                    ("ses1", 0, 3.0),
+                    ("fairingSep", 0, 6.0),
+                    ("entryBurn", 0, 20.0),
+                    ("landingBurn", 0, 15.0),
+                    ("landing", 0, 15.0),
+                    ("seco1", 0, 5.0),
+                ],
+            );
         }
     }
 
@@ -2557,26 +2570,20 @@ mod tests {
     #[test]
     fn atlas_v_follows_the_published_amazon_leo_timeline() {
         let r = run("amazon-leo-la-07");
-        let published = [
-            ("maxq", 53.0, 5.0),
-            ("sideBoosterSep", 107.0, 2.0),
-            ("fairingSep", 185.0, 4.0),
-            ("meco", 262.0, 4.0),
-            ("stageSep", 268.0, 4.0),
-            ("ses1", 278.0, 4.0),
-            ("seco1", 1_101.0, 5.0),
-            ("burn", 3_293.0, 0.5),
-            ("burnEnd", 3_302.0, 1.0),
-        ];
-        for (kind, want, tol) in published {
-            let got = r
-                .events
-                .iter()
-                .find(|e| e.kind == kind)
-                .unwrap_or_else(|| panic!("no {kind} event"))
-                .t;
-            assert!((got - want).abs() <= tol, "{kind} at T+{got:.1}, published T+{want}");
-        }
+        check(
+            "amazon-leo-la-07",
+            &r,
+            &[
+                ("maxq", 0, 5.0),
+                ("sideBoosterSep", 0, 2.0),
+                ("fairingSep", 0, 4.0),
+                ("meco", 0, 4.0),
+                ("stageSep", 0, 4.0),
+                ("ses1", 0, 4.0),
+                ("seco1", 0, 5.0),
+                ("burnEnd", 0, 1.0),
+            ],
+        );
     }
 
     #[test]
@@ -2606,14 +2613,24 @@ mod tests {
         r.events.iter().filter(|e| e.kind == kind).map(|e| e.t).collect()
     }
 
-    fn check(id: &str, r: &SimResult, published: &[(&str, usize, f64, f64)]) {
-        for &(kind, nth, want, tol) in published {
-            let got = *times(r, kind)
-                .get(nth)
-                .unwrap_or_else(|| panic!("{id}: no {kind} event {nth}"));
+    /// Each (kind, nth, tolerance) against the mission's published time for it.
+    fn check(id: &str, r: &SimResult, tolerances: &[(&str, usize, f64)]) {
+        let published = &r
+            .summary
+            .published
+            .as_ref()
+            .unwrap_or_else(|| panic!("{id}: no published timeline"))
+            .events;
+        for &(kind, nth, tol) in tolerances {
+            let e = published
+                .iter()
+                .find(|e| e.kind == kind && e.nth == nth)
+                .unwrap_or_else(|| panic!("{id}: nothing published for {kind} {nth}"));
+            let got = e.simulated.unwrap_or_else(|| panic!("{id}: no {kind} event {nth}"));
             assert!(
-                (got - want).abs() <= tol,
-                "{id}: {kind} at T+{got:.1}, published T+{want}"
+                (got - e.published).abs() <= tol,
+                "{id}: {kind} at T+{got:.1}, published T+{}",
+                e.published
             );
         }
     }
@@ -2625,46 +2642,26 @@ mod tests {
     /// against 3 s from ignition to cutoff in the timelines.
     #[test]
     fn falcon_9_follows_the_published_amazon_leo_timelines() {
-        let published: [(&str, [f64; 14]); 2] = [
-            (
-                "amazon-leo-kf-02",
-                [
-                    72.0, 145.0, 149.0, 157.0, 210.0, 361.0, 387.0, 462.0, 493.0, 511.0, 3_163.0, 3_166.0, 3_378.0,
-                    3_838.0,
-                ],
-            ),
-            (
-                "amazon-leo-kf-03",
-                [
-                    72.0, 145.0, 148.0, 156.0, 205.0, 369.0, 395.0, 468.0, 498.0, 510.0, 3_170.0, 3_173.0, 3_385.0,
-                    3_846.0,
-                ],
-            ),
-        ];
-        const KINDS: [(&str, f64); 14] = [
-            ("maxq", 3.0),
-            ("meco", 1.5),
-            ("stageSep", 1.5),
-            ("ses1", 2.0),
-            ("fairingSep", 8.0),
-            ("entryBurn", 6.0),
-            ("entryBurnEnd", 11.0),
-            ("landingBurn", 12.0),
-            ("landing", 5.0),
-            ("seco1", 1.5),
-            ("burn", 4.0),
-            ("burnEnd", 5.0),
-            ("deploy", 0.5),
-            ("deployEnd", 0.5),
-        ];
-        for (id, times) in published {
+        for id in ["amazon-leo-kf-02", "amazon-leo-kf-03"] {
             let r = run(id);
-            let rows: Vec<(&str, usize, f64, f64)> = KINDS
-                .iter()
-                .zip(times)
-                .map(|(&(kind, tol), want)| (kind, 0, want, tol))
-                .collect();
-            check(id, &r, &rows);
+            check(
+                id,
+                &r,
+                &[
+                    ("maxq", 0, 3.0),
+                    ("meco", 0, 1.5),
+                    ("stageSep", 0, 1.5),
+                    ("ses1", 0, 2.0),
+                    ("fairingSep", 0, 8.0),
+                    ("entryBurn", 0, 6.0),
+                    ("entryBurnEnd", 0, 11.0),
+                    ("landingBurn", 0, 12.0),
+                    ("landing", 0, 5.0),
+                    ("seco1", 0, 1.5),
+                    ("burn", 0, 4.0),
+                    ("burnEnd", 0, 5.0),
+                ],
+            );
             let sats = r.bodies.iter().filter(|b| b.kind == BodyKind::Payload).count();
             assert_eq!(sats, 24, "{id}");
             // McDowell's catalog has the stage in 456 × 465 km and 460 × 468 km after SES-2.
@@ -2708,19 +2705,17 @@ mod tests {
             "sxm-11",
             &r,
             &[
-                ("maxq", 0, 76.0, 5.0),
-                ("meco", 0, 148.0, 2.5),
-                ("stageSep", 0, 152.0, 3.5),
-                ("ses1", 0, 160.0, 4.5),
-                ("fairingSep", 0, 207.0, 6.5),
-                ("entryBurn", 0, 369.0, 4.0),
-                ("entryBurnEnd", 0, 396.0, 9.0),
-                ("landingBurn", 0, 488.0, 9.0),
-                ("landing", 0, 510.0, 11.5),
-                ("seco1", 0, 485.0, 2.0),
-                ("burn", 0, 1_556.0, 0.5),
-                ("burnEnd", 0, 1_603.0, 1.5),
-                ("deploy", 0, 2_074.0, 0.5),
+                ("maxq", 0, 5.0),
+                ("meco", 0, 2.5),
+                ("stageSep", 0, 3.5),
+                ("ses1", 0, 4.5),
+                ("fairingSep", 0, 6.5),
+                ("entryBurn", 0, 4.0),
+                ("entryBurnEnd", 0, 9.0),
+                ("landingBurn", 0, 9.0),
+                ("landing", 0, 11.5),
+                ("seco1", 0, 2.0),
+                ("burnEnd", 0, 1.5),
             ],
         );
         let (perigee, apogee) = burn_orbit(&r, 0);
@@ -2757,19 +2752,18 @@ mod tests {
             "cygnus-ng-24",
             &r,
             &[
-                ("maxq", 0, 68.0, 3.5),
-                ("meco", 0, 133.0, 1.0),
-                ("stageSep", 0, 136.0, 1.0),
-                ("ses1", 0, 144.0, 1.5),
-                ("boostback", 0, 149.0, 1.0),
-                ("fairingSep", 0, 173.0, 5.5),
-                ("boostbackEnd", 0, 200.0, 1.5),
-                ("entryBurn", 0, 370.0, 1.5),
-                ("entryBurnEnd", 0, 389.0, 1.5),
-                ("landingBurn", 0, 447.0, 8.0),
-                ("landing", 0, 474.0, 4.0),
-                ("seco1", 0, 513.0, 9.0),
-                ("deploy", 0, 884.0, 0.5),
+                ("maxq", 0, 3.5),
+                ("meco", 0, 1.0),
+                ("stageSep", 0, 1.0),
+                ("ses1", 0, 1.5),
+                ("boostback", 0, 1.0),
+                ("fairingSep", 0, 5.5),
+                ("boostbackEnd", 0, 1.5),
+                ("entryBurn", 0, 1.5),
+                ("entryBurnEnd", 0, 1.5),
+                ("landingBurn", 0, 8.0),
+                ("landing", 0, 4.0),
+                ("seco1", 0, 9.0),
             ],
         );
         let landing = r.summary.landing.as_ref().expect("recovers the booster");
@@ -2780,6 +2774,34 @@ mod tests {
         assert!((el.inclination - 51.66).abs() < 0.02, "{el:?}");
         let down = stage_down(&r);
         assert!((down - 4_359.0).abs() < 60.0, "stage down at T+{down:.0}");
+    }
+
+    /// Payload release and burns set by the clock happen when the mission says, and every
+    /// published event has a simulated one to compare with.
+    #[test]
+    fn scheduled_events_happen_on_time_and_published_ones_happen_at_all() {
+        for m in catalog::missions() {
+            let r = simulate(&m).expect("simulates");
+            if let Some(t) = m.deploy_time {
+                let got = times(&r, "deploy")[0];
+                assert!((got - t).abs() < 0.5, "{}: deploys at T+{got:.1}, not T+{t}", m.id);
+            }
+            let burns = times(&r, "burn");
+            for (i, plan) in m.burns.iter().chain(&m.disposal).enumerate() {
+                if let BurnTrigger::At { t } = plan.trigger {
+                    let got = burns.get(i).unwrap_or_else(|| panic!("{}: no {}", m.id, plan.name));
+                    assert!(
+                        (got - t).abs() < 0.5,
+                        "{}: {} at T+{got:.1}, not T+{t}",
+                        m.id,
+                        plan.name
+                    );
+                }
+            }
+            for e in r.summary.published.iter().flat_map(|p| &p.events) {
+                assert!(e.simulated.is_some(), "{}: no {} event {}", m.id, e.kind, e.nth);
+            }
+        }
     }
 
     /// Where the second stage re-enters, T+ s.
@@ -2801,17 +2823,16 @@ mod tests {
             "crew-12",
             &r,
             &[
-                ("meco", 0, 144.0, 1.0),
-                ("stageSep", 0, 147.0, 1.0),
-                ("ses1", 0, 155.0, 1.0),
-                ("boostback", 0, 161.0, 1.0),
-                ("boostbackEnd", 0, 207.0, 1.0),
-                ("entryBurn", 0, 380.0, 1.0),
-                ("entryBurnEnd", 0, 393.0, 1.5),
-                ("landingBurn", 0, 437.0, 7.5),
-                ("landing", 0, 462.0, 5.0),
-                ("seco1", 0, 527.0, 1.5),
-                ("deploy", 0, 577.0, 0.5),
+                ("meco", 0, 1.0),
+                ("stageSep", 0, 1.0),
+                ("ses1", 0, 1.0),
+                ("boostback", 0, 1.0),
+                ("boostbackEnd", 0, 1.0),
+                ("entryBurn", 0, 1.0),
+                ("entryBurnEnd", 0, 1.5),
+                ("landingBurn", 0, 7.5),
+                ("landing", 0, 5.0),
+                ("seco1", 0, 1.5),
             ],
         );
         // Demo-1 held 20.3-20.7 kPa from T+48 to T+78.
@@ -2845,16 +2866,15 @@ mod tests {
             "crs-34",
             &r,
             &[
-                ("maxq", 0, 68.0, 2.5),
-                ("meco", 0, 137.0, 2.5),
-                ("stageSep", 0, 138.0, 1.0),
-                ("ses1", 0, 146.0, 1.5),
-                ("boostback", 0, 151.0, 1.0),
-                ("entryBurn", 0, 379.0, 3.5),
-                ("entryBurnEnd", 0, 391.0, 2.0),
-                ("landing", 0, 462.0, 1.0),
-                ("seco1", 0, 510.0, 9.0),
-                ("deploy", 0, 562.0, 0.5),
+                ("maxq", 0, 2.5),
+                ("meco", 0, 2.5),
+                ("stageSep", 0, 1.0),
+                ("ses1", 0, 1.5),
+                ("boostback", 0, 1.0),
+                ("entryBurn", 0, 3.5),
+                ("entryBurnEnd", 0, 2.0),
+                ("landing", 0, 1.0),
+                ("seco1", 0, 9.0),
             ],
         );
         let landing = r.summary.landing.as_ref().expect("recovers the booster");
@@ -2886,50 +2906,44 @@ mod tests {
     fn ariane_64_follows_the_published_amazon_leo_timelines() {
         struct Flight {
             id: &'static str,
-            times: [f64; 5],
             /// McDowell's 150 km perigee before the second burn and the stage's catalogued
             /// apogee.
             transfer: (f64, f64),
             /// McDowell's re-entry time.
             down: f64,
         }
-        let published = [
+        let flights = [
             Flight {
                 id: "amazon-leo-le-01",
-                times: [145.0, 191.0, 463.0, 472.0, 4_260.0],
                 transfer: (150.0, 461.0),
                 down: 11_310.0,
             },
             Flight {
                 id: "amazon-leo-le-02",
-                times: [143.0, 194.0, 466.0, 474.0, 4_260.0],
                 transfer: (150.0, 470.0),
                 down: 11_265.0,
             },
-        ];
-        const KINDS: [(&str, f64); 5] = [
-            ("sideBoosterSep", 1.5),
-            ("fairingSep", 2.5),
-            ("stageSep", 4.5),
-            ("ses1", 4.0),
-            ("burn", 30.0),
         ];
         let field = |name: &str| FIELDS.iter().position(|f| *f == name).expect("field");
         let (lat, lon) = (field("lat"), field("lon"));
         for Flight {
             id,
-            times,
             transfer: (perigee, apogee),
             down,
-        } in published
+        } in flights
         {
             let r = run(id);
-            let rows: Vec<(&str, usize, f64, f64)> = KINDS
-                .iter()
-                .zip(times)
-                .map(|(&(kind, tol), want)| (kind, 0, want, tol))
-                .collect();
-            check(id, &r, &rows);
+            check(
+                id,
+                &r,
+                &[
+                    ("sideBoosterSep", 0, 1.5),
+                    ("fairingSep", 0, 2.5),
+                    ("stageSep", 0, 4.5),
+                    ("ses1", 0, 4.0),
+                    ("burn", 0, 30.0),
+                ],
+            );
             let sats = r.bodies.iter().filter(|b| b.kind == BodyKind::Payload).count();
             assert_eq!(sats, 32, "{id}");
             let el = r.summary.insertion.as_ref().expect("reaches orbit");
@@ -2971,17 +2985,15 @@ mod tests {
             "vulcan-cert-1",
             &r,
             &[
-                ("mach1", 0, 69.9, 2.0),
-                ("maxq", 0, 76.1, 3.0),
-                ("meco", 0, 298.9, 2.0),
-                ("stageSep", 0, 305.0, 2.0),
-                ("ses1", 0, 314.9, 2.0),
-                ("fairingSep", 0, 323.0, 2.0),
-                ("seco1", 0, 945.4, 5.0),
-                ("burn", 0, 2_615.7, 0.5),
-                ("burnEnd", 0, 2_857.0, 2.0),
-                ("burn", 1, 4_703.9, 0.5),
-                ("burnEnd", 1, 4_723.8, 1.0),
+                ("mach1", 0, 2.0),
+                ("maxq", 0, 3.0),
+                ("meco", 0, 2.0),
+                ("stageSep", 0, 2.0),
+                ("ses1", 0, 2.0),
+                ("fairingSep", 0, 2.0),
+                ("seco1", 0, 5.0),
+                ("burnEnd", 0, 2.0),
+                ("burnEnd", 1, 1.0),
             ],
         );
         let el = r.summary.deploy.as_ref().expect("deploys Peregrine");
@@ -3000,15 +3012,15 @@ mod tests {
             "amazon-leo-lv-01",
             &r,
             &[
-                ("mach1", 0, 37.1, 3.0),
-                ("sideBoosterSep", 0, 96.6, 3.0),
-                ("meco", 0, 297.1, 2.0),
-                ("stageSep", 0, 303.1, 2.0),
-                ("ses1", 0, 313.1, 2.0),
-                ("fairingSep", 0, 321.1, 2.0),
+                ("mach1", 0, 3.0),
+                ("sideBoosterSep", 0, 3.0),
+                ("meco", 0, 2.0),
+                ("stageSep", 0, 2.0),
+                ("ses1", 0, 2.0),
+                ("fairingSep", 0, 2.0),
                 // Inserting at perigee rather than short of it (see the mission) brings SECO-1 early.
-                ("seco1", 0, 1_018.4, 6.0),
-                ("burn", 1, 6_904.3, 0.5),
+                ("seco1", 0, 6.0),
+                ("burnEnd", 1, 1.0),
             ],
         );
         let lengths: Vec<f64> = times(&r, "burnEnd")
@@ -3030,16 +3042,15 @@ mod tests {
             "ng-2",
             &r,
             &[
-                ("meco", 0, 185.0, 1.0),
-                ("stageSep", 0, 189.0, 1.0),
-                ("ses1", 0, 197.0, 1.0),
-                ("fairingSep", 0, 230.0, 3.0),
-                ("entryBurn", 0, 408.0, 5.0),
-                ("landingBurn", 0, 507.0, 10.0),
-                ("landing", 0, 549.0, 5.0),
-                ("seco1", 0, 773.0, 3.0),
-                ("burn", 0, 1_500.0, 0.5),
-                ("burnEnd", 0, 1_604.0, 4.0),
+                ("meco", 0, 1.0),
+                ("stageSep", 0, 1.0),
+                ("ses1", 0, 1.0),
+                ("fairingSep", 0, 3.0),
+                ("entryBurn", 0, 5.0),
+                ("landingBurn", 0, 10.0),
+                ("landing", 0, 5.0),
+                ("seco1", 0, 3.0),
+                ("burnEnd", 0, 4.0),
             ],
         );
         let landing = r.summary.landing.as_ref().expect("recovers the booster");
@@ -3069,21 +3080,18 @@ mod tests {
             "ng-3",
             &r,
             &[
-                ("meco", 0, 185.0, 1.0),
-                ("stageSep", 0, 189.0, 1.0),
-                ("ses1", 0, 196.0, 1.5),
-                ("fairingSep", 0, 222.0, 6.0),
-                ("entryBurn", 0, 426.0, 2.0),
-                ("entryBurnEnd", 0, 457.0, 2.0),
-                ("landingBurn", 0, 525.0, 10.0),
-                ("landingHandover", 0, 543.0, 7.0),
-                ("landing", 0, 563.0, 7.0),
-                ("seco1", 0, 781.0, 2.0),
-                ("burn", 0, 4_181.0, 0.5),
-                ("burnEnd", 0, 4_249.0, 2.0),
-                ("deploy", 0, 4_544.0, 0.5),
-                ("burn", 1, 10_152.0, 0.5),
-                ("burnEnd", 1, 10_164.0, 1.0),
+                ("meco", 0, 1.0),
+                ("stageSep", 0, 1.0),
+                ("ses1", 0, 1.5),
+                ("fairingSep", 0, 6.0),
+                ("entryBurn", 0, 2.0),
+                ("entryBurnEnd", 0, 2.0),
+                ("landingBurn", 0, 10.0),
+                ("landingHandover", 0, 7.0),
+                ("landing", 0, 7.0),
+                ("seco1", 0, 2.0),
+                ("burnEnd", 0, 2.0),
+                ("burnEnd", 1, 1.0),
             ],
         );
         let last_engine = times(&r, "landing")[0] - times(&r, "landingHandover")[0];

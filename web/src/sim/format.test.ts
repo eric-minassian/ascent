@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { duration, mass, missionTime, number, shortTime, utcDateTime } from './format.ts';
+import { duration, mass, missionTime, number, offset, shortTime, utcDateTime } from './format.ts';
 
 describe('format', () => {
   it('writes mission time as launch broadcasts do', () => {
@@ -14,6 +14,12 @@ describe('format', () => {
     expect(number(-0.0001, 2)).toBe('0.00');
     expect(number(1234.567, 1)).toBe('1,234.6');
     expect(number(Number.NaN)).toBe('—');
+  });
+
+  it('says which way the simulation misses a published time', () => {
+    expect(offset(0.62)).toBe('0.6 s late');
+    expect(offset(-7.34)).toBe('7.3 s early');
+    expect(offset(0.04)).toBe('on time');
   });
 
   it('switches mass and duration units where they read best', () => {

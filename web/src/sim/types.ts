@@ -164,6 +164,27 @@ export interface MissionSpec {
   disposal?: BurnPlan | null;
   weather?: Sounding | null;
   duration: number;
+  /** The flight as its provider published it; edits that change the flight drop it. */
+  published?: PublishedTimeline | null;
+}
+
+export interface PublishedTimeline {
+  source: string;
+  /** By the simulator's event kind; `nth` counts events of that kind in time order. */
+  events: { kind: string; nth: number; t: number }[];
+}
+
+export interface Compared {
+  kind: string;
+  nth: number;
+  label: string;
+  published: number;
+  simulated: number | null;
+}
+
+export interface Comparison {
+  source: string;
+  events: Compared[];
 }
 
 export interface Catalog {
@@ -286,6 +307,7 @@ export interface Summary {
   landing: Landing | null;
   upperPropAtSeco: number | null;
   weather: Weather | null;
+  published: Comparison | null;
   warnings: string[];
 }
 

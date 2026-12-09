@@ -252,7 +252,28 @@ pub struct Summary {
     pub upper_prop_at_seco: Option<f64>,
     /// The sounding flown through; none for the standard atmosphere.
     pub weather: Option<Weather>,
+    /// The mission's published timeline against the simulated events.
+    pub published: Option<Comparison>,
     pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Comparison {
+    pub source: String,
+    pub events: Vec<Compared>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Compared {
+    pub kind: String,
+    pub nth: usize,
+    /// The simulated event's label, or the kind when nothing in the run matches.
+    pub label: String,
+    pub published: f64,
+    /// When the matching simulated event happened, if one did.
+    pub simulated: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize)]

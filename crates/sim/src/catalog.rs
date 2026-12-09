@@ -6,7 +6,7 @@
 use crate::atmosphere::Sounding;
 use crate::mission::{
     BoosterRecovery, BurnGoal, BurnPlan, BurnTrigger, EntryBurn, LandingIgnition, LandingTarget, LaunchSite,
-    MissionSpec, TargetOrbit,
+    MissionSpec, PublishedTimeline, TargetOrbit,
 };
 use crate::vehicle::{
     DragCurve, ElectricPropulsion, EngineSpec, FairingSpec, FlightProfile, PayloadShape, PayloadSpec, SideBoosterSpec,
@@ -1118,6 +1118,7 @@ impl Starlink {
             }),
             duration: 3.0 * 3600.0,
             weather: weather(self.id),
+            published: published(self.id),
         }
     }
 }
@@ -1165,6 +1166,7 @@ impl AtlasLeo {
             }),
             duration: 2.5 * 3600.0,
             weather: weather(self.id),
+            published: published(self.id),
         }
     }
 }
@@ -1235,6 +1237,7 @@ impl FalconLeo {
             }),
             duration: self.deorbit_time + 3_600.0,
             weather: weather(self.id),
+            published: published(self.id),
         }
     }
 }
@@ -1297,13 +1300,11 @@ impl ArianeLeo {
             }),
             duration: 4.0 * 3600.0,
             weather: weather(self.id),
+            published: published(self.id),
         }
     }
 }
 
-/// The presets. Times, orbits and recovery positions are from the launch providers' mission pages,
-/// Jonathan McDowell's catalog (first orbital elements of the stage and satellites) and the
-/// navigational warnings and AIS positions for the drone ships.
 /// A geostationary satellite on Falcon 9 with the booster on a drone ship: SECO-1 into a low
 /// parking orbit, a coast to the equator, SES-2 there into a transfer orbit with its apogee at
 /// the next crossing (turning the plane a little toward the equator as it goes), release, and
@@ -1368,6 +1369,7 @@ impl FalconGto {
             }),
             duration: 9.0 * 3600.0,
             weather: weather(self.id),
+            published: published(self.id),
         }
     }
 }
@@ -1555,6 +1557,7 @@ fn cygnus_ng24() -> MissionSpec {
         }),
         duration: deorbit_time + 3_600.0,
         weather: weather("cygnus-ng-24"),
+        published: published("cygnus-ng-24"),
     }
 }
 
@@ -1594,6 +1597,7 @@ fn crew_12() -> MissionSpec {
         }),
         duration: deorbit_time + 3_600.0,
         weather: weather("crew-12"),
+        published: published("crew-12"),
     }
 }
 
@@ -1634,9 +1638,13 @@ fn crs_34() -> MissionSpec {
         }),
         duration: deorbit_time + 3_600.0,
         weather: weather("crs-34"),
+        published: published("crs-34"),
     }
 }
 
+/// The presets. Times, orbits and recovery positions are from the launch providers' mission pages,
+/// Jonathan McDowell's catalog (first orbital elements of the stage and satellites) and the
+/// navigational warnings and AIS positions for the drone ships.
 pub fn missions() -> Vec<MissionSpec> {
     [
         Starlink {
@@ -1878,6 +1886,7 @@ fn vulcan_cert1() -> MissionSpec {
         }),
         duration: 4.5 * 3600.0,
         weather: weather("vulcan-cert-1"),
+        published: published("vulcan-cert-1"),
     }
 }
 
@@ -1932,6 +1941,7 @@ fn amazon_leo_lv01() -> MissionSpec {
         }),
         duration: 2.5 * 3600.0,
         weather: weather("amazon-leo-lv-01"),
+        published: published("amazon-leo-lv-01"),
     }
 }
 
@@ -2025,6 +2035,7 @@ fn ng2() -> MissionSpec {
         }),
         duration: 6_120.0,
         weather: weather("ng-2"),
+        published: published("ng-2"),
     }
 }
 
@@ -2126,6 +2137,7 @@ fn ng3() -> MissionSpec {
         }),
         duration: 11_400.0,
         weather: weather("ng-3"),
+        published: published("ng-3"),
     }
 }
 
@@ -2157,6 +2169,280 @@ fn weather(id: &str) -> Option<Sounding> {
         _ => return None,
     };
     Some(serde_json::from_str(json).expect("weather data is valid"))
+}
+
+/// The launch providers' timelines for the presets, as flown where the provider updated it and as
+/// planned otherwise. Only what the simulation predicts: payload release and burns the mission
+/// schedules by the clock happen when they're told to.
+fn published(id: &str) -> Option<PublishedTimeline> {
+    let (source, events): (&str, &[(&str, f64)]) = match id {
+        "starlink-10-50" => (
+            "SpaceX",
+            &[
+                ("maxq", 71.0),
+                ("meco", 146.0),
+                ("stageSep", 149.0),
+                ("ses1", 156.0),
+                ("fairingSep", 179.0),
+                ("entryBurn", 360.0),
+                ("entryBurnEnd", 382.0),
+                ("landingBurn", 476.0),
+                ("landing", 499.0),
+                ("seco1", 520.0),
+                ("burn", 3_250.0),
+                ("burnEnd", 3_251.0),
+            ],
+        ),
+        "starlink-6-100" => (
+            "SpaceX",
+            &[
+                ("maxq", 72.0),
+                ("meco", 144.0),
+                ("stageSep", 148.0),
+                ("ses1", 156.0),
+                ("fairingSep", 177.0),
+                ("entryBurn", 368.0),
+                ("entryBurnEnd", 394.0),
+                ("landingBurn", 475.0),
+                ("landing", 500.0),
+                ("seco1", 520.0),
+                ("burn", 3_232.0),
+                ("burnEnd", 3_234.0),
+            ],
+        ),
+        "starlink-17-52" => (
+            "SpaceX",
+            &[
+                ("maxq", 68.0),
+                ("meco", 145.0),
+                ("stageSep", 149.0),
+                ("ses1", 156.0),
+                ("fairingSep", 177.0),
+                ("entryBurn", 359.0),
+                ("entryBurnEnd", 382.0),
+                ("landingBurn", 477.0),
+                ("landing", 499.0),
+                ("seco1", 520.0),
+                ("burn", 3_157.0),
+                ("burnEnd", 3_158.0),
+            ],
+        ),
+        "starlink-15-18" => (
+            "SpaceX",
+            &[
+                ("maxq", 68.0),
+                ("meco", 146.0),
+                ("stageSep", 149.0),
+                ("ses1", 156.0),
+                ("fairingSep", 178.0),
+                ("entryBurn", 361.0),
+                ("entryBurnEnd", 384.0),
+                ("landingBurn", 478.0),
+                ("landing", 500.0),
+                ("seco1", 519.0),
+                ("burn", 3_187.0),
+                ("burnEnd", 3_188.0),
+            ],
+        ),
+        "amazon-leo-la-07" => (
+            "ULA",
+            &[
+                ("maxq", 53.0),
+                ("sideBoosterSep", 107.0),
+                ("fairingSep", 185.0),
+                ("meco", 262.0),
+                ("stageSep", 268.0),
+                ("ses1", 278.0),
+                ("seco1", 1_101.0),
+                ("burnEnd", 3_302.0),
+            ],
+        ),
+        "amazon-leo-kf-02" => (
+            "SpaceX",
+            &[
+                ("maxq", 72.0),
+                ("meco", 145.0),
+                ("stageSep", 149.0),
+                ("ses1", 157.0),
+                ("fairingSep", 210.0),
+                ("entryBurn", 361.0),
+                ("entryBurnEnd", 387.0),
+                ("landingBurn", 462.0),
+                ("landing", 493.0),
+                ("seco1", 511.0),
+                ("burn", 3_163.0),
+                ("burnEnd", 3_166.0),
+            ],
+        ),
+        "amazon-leo-kf-03" => (
+            "SpaceX",
+            &[
+                ("maxq", 72.0),
+                ("meco", 145.0),
+                ("stageSep", 148.0),
+                ("ses1", 156.0),
+                ("fairingSep", 205.0),
+                ("entryBurn", 369.0),
+                ("entryBurnEnd", 395.0),
+                ("landingBurn", 468.0),
+                ("landing", 498.0),
+                ("seco1", 510.0),
+                ("burn", 3_170.0),
+                ("burnEnd", 3_173.0),
+            ],
+        ),
+        // Arianespace gives the second Vinci burn only to the minute.
+        "amazon-leo-le-01" => (
+            "Arianespace",
+            &[
+                ("sideBoosterSep", 145.0),
+                ("fairingSep", 191.0),
+                ("stageSep", 463.0),
+                ("ses1", 472.0),
+                ("burn", 4_260.0),
+            ],
+        ),
+        "amazon-leo-le-02" => (
+            "Arianespace",
+            &[
+                ("sideBoosterSep", 143.0),
+                ("fairingSep", 194.0),
+                ("stageSep", 466.0),
+                ("ses1", 474.0),
+                ("burn", 4_260.0),
+            ],
+        ),
+        "sxm-11" => (
+            "SpaceX",
+            &[
+                ("maxq", 76.0),
+                ("meco", 148.0),
+                ("stageSep", 152.0),
+                ("ses1", 160.0),
+                ("fairingSep", 207.0),
+                ("entryBurn", 369.0),
+                ("entryBurnEnd", 396.0),
+                ("landingBurn", 488.0),
+                ("landing", 510.0),
+                ("seco1", 485.0),
+                ("burnEnd", 1_603.0),
+            ],
+        ),
+        "cygnus-ng-24" => (
+            "SpaceX",
+            &[
+                ("maxq", 68.0),
+                ("meco", 133.0),
+                ("stageSep", 136.0),
+                ("ses1", 144.0),
+                ("boostback", 149.0),
+                ("fairingSep", 173.0),
+                ("boostbackEnd", 200.0),
+                ("entryBurn", 370.0),
+                ("entryBurnEnd", 389.0),
+                ("landingBurn", 447.0),
+                ("landing", 474.0),
+                ("seco1", 513.0),
+            ],
+        ),
+        // SpaceX's max-Q at T+1:12 falls inside the 20.5 kPa hold (T+0:44 to T+1:24 here), where
+        // the peak has no one time.
+        "crew-12" => (
+            "SpaceX",
+            &[
+                ("meco", 144.0),
+                ("stageSep", 147.0),
+                ("ses1", 155.0),
+                ("boostback", 161.0),
+                ("boostbackEnd", 207.0),
+                ("entryBurn", 380.0),
+                ("entryBurnEnd", 393.0),
+                ("landingBurn", 437.0),
+                ("landing", 462.0),
+                ("seco1", 527.0),
+            ],
+        ),
+        "crs-34" => (
+            "SpaceX",
+            &[
+                ("maxq", 68.0),
+                ("meco", 137.0),
+                ("stageSep", 138.0),
+                ("ses1", 146.0),
+                ("boostback", 151.0),
+                ("entryBurn", 379.0),
+                ("entryBurnEnd", 391.0),
+                ("landingBurn", 452.0),
+                ("landing", 462.0),
+                ("seco1", 510.0),
+            ],
+        ),
+        "vulcan-cert-1" => (
+            "ULA",
+            &[
+                ("mach1", 69.9),
+                ("maxq", 76.1),
+                ("meco", 298.9),
+                ("stageSep", 305.0),
+                ("ses1", 314.9),
+                ("fairingSep", 323.0),
+                ("seco1", 945.4),
+                ("burnEnd", 2_857.0),
+                ("burnEnd", 4_723.8),
+            ],
+        ),
+        "amazon-leo-lv-01" => (
+            "ULA",
+            &[
+                ("mach1", 37.1),
+                ("maxq", 54.7),
+                ("sideBoosterSep", 96.6),
+                ("meco", 297.1),
+                ("stageSep", 303.1),
+                ("ses1", 313.1),
+                ("fairingSep", 321.1),
+                ("seco1", 1_018.4),
+                ("burn", 3_949.5),
+                ("burnEnd", 3_962.5),
+                ("burnEnd", 6_912.8),
+            ],
+        ),
+        "ng-2" => (
+            "Blue Origin",
+            &[
+                ("maxq", 95.0),
+                ("meco", 185.0),
+                ("stageSep", 189.0),
+                ("ses1", 197.0),
+                ("fairingSep", 230.0),
+                ("entryBurn", 408.0),
+                ("landingBurn", 507.0),
+                ("landing", 549.0),
+                ("seco1", 773.0),
+                ("burnEnd", 1_604.0),
+            ],
+        ),
+        "ng-3" => (
+            "Blue Origin",
+            &[
+                ("maxq", 96.0),
+                ("meco", 185.0),
+                ("stageSep", 189.0),
+                ("ses1", 196.0),
+                ("fairingSep", 222.0),
+                ("entryBurn", 426.0),
+                ("entryBurnEnd", 457.0),
+                ("landingBurn", 525.0),
+                ("landingHandover", 543.0),
+                ("landing", 563.0),
+                ("seco1", 781.0),
+                ("burnEnd", 4_249.0),
+                ("burnEnd", 10_164.0),
+            ],
+        ),
+        _ => return None,
+    };
+    Some(PublishedTimeline::new(source, events))
 }
 
 pub fn mission(id: &str) -> Option<MissionSpec> {

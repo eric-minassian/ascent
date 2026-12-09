@@ -197,6 +197,49 @@ pub struct MissionSpec {
     /// The air on the day: a sounding from near the launch, or the standard atmosphere without.
     #[serde(default)]
     pub weather: Option<Sounding>,
+    /// The flight as its provider published it, to compare the simulation with.
+    #[serde(default)]
+    pub published: Option<PublishedTimeline>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishedTimeline {
+    /// Whose timeline it is: "SpaceX", "ULA".
+    pub source: String,
+    pub events: Vec<PublishedEvent>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishedEvent {
+    /// The simulator's kind for the event: "meco", "burn".
+    pub kind: String,
+    /// Which of the events of that kind, in time order from 0.
+    #[serde(default)]
+    pub nth: usize,
+    /// s after liftoff.
+    pub t: f64,
+}
+
+impl PublishedTimeline {
+    /// A timeline from (kind, time) pairs in any order; a kind given more than once counts its
+    /// occurrences in the order they're given.
+    pub fn new(source: &str, events: &[(&str, f64)]) -> Self {
+        let events = events
+            .iter()
+            .enumerate()
+            .map(|(i, &(kind, t))| PublishedEvent {
+                kind: kind.into(),
+                nth: events[..i].iter().filter(|(k, _)| *k == kind).count(),
+                t,
+            })
+            .collect();
+        Self {
+            source: source.into(),
+            events,
+        }
+    }
 }
 
 fn default_duration() -> f64 {
