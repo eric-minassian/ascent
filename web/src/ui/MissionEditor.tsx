@@ -103,6 +103,9 @@ export function MissionEditor() {
   // or clock makes it another flight, but the same flight through another atmosphere still compares.
   const update = (patch: Partial<MissionSpec>) =>
     setDraft({ ...draft, ...patch, ...(Object.keys(patch).every((k) => k === 'weather') ? {} : { published: null }) });
+  // A plane fixed in space (a station's) and an azimuth the range sets hold for this pad at this
+  // moment only: another site, clock, inclination or direction flies the plane through the pad.
+  const throughPad = { ...draft.orbit, raanDeg: null, launchAzimuthDeg: null };
   const recovery = draft.recovery;
   const ship = recovery?.target.kind === 'droneShip' ? recovery.target : null;
   const preset = catalog.missions.find((m) => m.id === draft.id);
@@ -213,7 +216,7 @@ export function MissionEditor() {
               value={draft.site.id}
               onChange={(e) => {
                 const site = catalog.sites.find((s) => s.id === e.target.value);
-                if (site) update({ site, weather: null });
+                if (site) update({ site, weather: null, orbit: throughPad });
               }}
             >
               {catalog.sites.map((s) => (
@@ -233,7 +236,7 @@ export function MissionEditor() {
               size="compact"
               value={toLocalInput(draft.launchTime)}
               onChange={(e) => {
-                if (e.target.value) update({ launchTime: fromLocalInput(e.target.value) });
+                if (e.target.value) update({ launchTime: fromLocalInput(e.target.value), orbit: throughPad });
               }}
             />
           </Field>
@@ -283,7 +286,7 @@ export function MissionEditor() {
               min={0}
               max={180}
               step={0.01}
-              onChange={(inclinationDeg) => update({ orbit: { ...draft.orbit, inclinationDeg } })}
+              onChange={(inclinationDeg) => update({ orbit: { ...throughPad, inclinationDeg } })}
             />
             <Field>
               <FieldLabel htmlFor={ids.direction}>Direction</FieldLabel>
@@ -291,7 +294,7 @@ export function MissionEditor() {
                 id={ids.direction}
                 size="compact"
                 value={draft.orbit.northbound ? 'north' : 'south'}
-                onChange={(e) => update({ orbit: { ...draft.orbit, northbound: e.target.value === 'north' } })}
+                onChange={(e) => update({ orbit: { ...throughPad, northbound: e.target.value === 'north' } })}
               >
                 <NativeSelectOption value="north">Northeast</NativeSelectOption>
                 <NativeSelectOption value="south">Southeast</NativeSelectOption>

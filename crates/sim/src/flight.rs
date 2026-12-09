@@ -289,22 +289,34 @@ fn aim(o: &TargetOrbit, r0: DVec3) -> Result<Aim, String> {
         orbit::conditions_at_radius(rp, ra, r_ins, MU_EARTH).ok_or("The insertion height isn't on the target orbit")?;
     let fpa = if o.insertion_before_perigee { -climb } else { climb };
 
-    // The plane through the pad at liftoff with the target inclination (spherical Earth,
-    // geocentric latitude): sin β = cos i / cos φ.
-    let lat_c = (r0.z / r0.length()).asin();
-    let inc = o.inclination_deg.to_radians();
-    let ratio = inc.cos() / lat_c.cos();
-    let mut beta = ratio.clamp(-1.0, 1.0).asin();
-    if !o.northbound {
-        beta = PI - beta;
-    }
     let up = r0.normalize();
     let east = DVec3::Z.cross(up).normalize();
     let north = up.cross(east);
-    let dir = east * beta.sin() + north * beta.cos();
-    let normal = up.cross(dir).normalize();
+    let inc = o.inclination_deg.to_radians();
+    let (normal, beta, unreachable) = match o.raan_deg {
+        // A plane fixed in space (r0 is inertial, x toward the equinox), followed from the pad
+        // along its direction of motion there.
+        Some(raan) => {
+            let raan = raan.to_radians();
+            let normal = DVec3::new(inc.sin() * raan.sin(), -inc.sin() * raan.cos(), inc.cos());
+            let dir = normal.cross(up);
+            (normal, dir.dot(east).atan2(dir.dot(north)), false)
+        }
+        // The plane through the pad at liftoff with the target inclination (spherical Earth,
+        // geocentric latitude): sin β = cos i / cos φ.
+        None => {
+            let lat_c = (r0.z / r0.length()).asin();
+            let ratio = inc.cos() / lat_c.cos();
+            let mut beta = ratio.clamp(-1.0, 1.0).asin();
+            if !o.northbound {
+                beta = PI - beta;
+            }
+            let dir = east * beta.sin() + north * beta.cos();
+            (up.cross(dir).normalize(), beta, ratio.abs() > 1.0)
+        }
+    };
     // Aim the pitch-over so the ground-relative velocity, plus the pad's own eastward speed,
-    // points along the plane at orbital speed.
+    // points along the plane at orbital speed, unless the range sets the azimuth.
     let v_pad = OMEGA_EARTH * r0.x.hypot(r0.y);
     Ok(Aim {
         target: InsertionTarget {
@@ -314,8 +326,11 @@ fn aim(o: &TargetOrbit, r0: DVec3) -> Result<Aim, String> {
             normal,
             mu: MU_EARTH,
         },
-        azimuth: (v_ins * beta.sin() - v_pad).atan2(v_ins * beta.cos()),
-        unreachable: ratio.abs() > 1.0,
+        azimuth: o.launch_azimuth_deg.map_or_else(
+            || (v_ins * beta.sin() - v_pad).atan2(v_ins * beta.cos()),
+            f64::to_radians,
+        ),
+        unreachable,
     })
 }
 
@@ -336,7 +351,18 @@ impl<'m> Plan<'m> {
         let (rp, ra) = (R_EQ + o.perigee_km * 1000.0, R_EQ + o.apogee_km * 1000.0);
         let a = 0.5 * (rp + ra);
         let e = (ra - rp) / (ra + rp);
-        let u = (now.arg_perigee + now.true_anomaly).to_radians();
+        // Argument of latitude at cutoff. In a plane fixed beforehand, measured from that plane's
+        // node, where the prediction still lies off it while the guidance yaws in.
+        let u = (now.arg_perigee + now.true_anomaly).to_radians()
+            + o.raan_deg.map_or(0.0, |raan| {
+                let (raan, inc) = (raan.to_radians(), o.inclination_deg.to_radians());
+                let node = DVec3::new(raan.cos(), raan.sin(), 0.0);
+                let normal = DVec3::new(inc.sin() * raan.sin(), -inc.sin() * raan.cos(), inc.cos());
+                let r = p.state.r;
+                let in_target = r.dot(normal.cross(node)).atan2(r.dot(node));
+                let osc = Elements::from_state(r, p.state.v);
+                crate::frames::wrap_pi(in_target - (osc.arg_perigee + osc.true_anomaly).to_radians())
+            });
         // Entered at mean true anomaly ν: perigee where the argument of latitude is u − ν.
         let entered_at = |nu: f64| {
             let mean = Elements {
@@ -348,7 +374,7 @@ impl<'m> Plan<'m> {
                 } else {
                     now.inclination
                 },
-                raan: now.raan,
+                raan: o.raan_deg.unwrap_or(now.raan),
                 arg_perigee: (u - nu).to_degrees(),
                 true_anomaly: nu.to_degrees(),
                 ..now
@@ -3180,6 +3206,123 @@ mod tests {
         assert!(el.perigee_km > 400.0, "perigee {}", el.perigee_km);
     }
 
+    /// How far a point lies outside a lat-lon polygon, km (0 inside), on a flat map around it.
+    fn outside_km(zone: &[(f64, f64)], (lat, lon): (f64, f64)) -> f64 {
+        let k = lat.to_radians().cos();
+        let corners: Vec<(f64, f64)> = zone.iter().map(|&(a, o)| ((o - lon) * k, a - lat)).collect();
+        let (mut inside, mut nearest) = (false, f64::INFINITY);
+        for (i, &(x1, y1)) in corners.iter().enumerate() {
+            let (x2, y2) = corners[(i + 1) % corners.len()];
+            if (y1 > 0.0) != (y2 > 0.0) && x1 - y1 * (x2 - x1) / (y2 - y1) > 0.0 {
+                inside = !inside;
+            }
+            let (dx, dy) = (x2 - x1, y2 - y1);
+            let s = (-(x1 * dx + y1 * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+            nearest = nearest.min((x1 + s * dx).hypot(y1 + s * dy));
+        }
+        if inside { 0.0 } else { nearest * 111.2 }
+    }
+
+    /// JAXA's timeline for H3's seventh flight and its plan's states: 127 km and 2.7 km/s at
+    /// fairing separation, 216 km and 5.7 km/s at MECO, 228 km and 5.7 km/s at second-stage
+    /// ignition, 289 km and 7.7 km/s at SECO-1, the speeds to the nearest 0.1 km/s. What falls
+    /// back lands in the plan's drop zones and windows, but for the solids, which come down a
+    /// little north of theirs.
+    #[test]
+    fn h3_follows_the_published_htv_x1_plan() {
+        let r = run("htv-x1");
+        check(
+            "htv-x1",
+            &r,
+            &[
+                ("sideBoosterSep", 0, 1.5),
+                ("fairingSep", 0, 1.5),
+                ("meco", 0, 1.0),
+                ("stageSep", 0, 1.0),
+                ("ses1", 0, 1.0),
+                ("seco1", 0, 4.0),
+            ],
+        );
+        let field = |name: &str| FIELDS.iter().position(|f| *f == name).expect("field");
+        let (tf, alt, speed) = (field("t"), field("alt"), field("inertialSpeed"));
+        let (lat, lon) = (field("lat"), field("lon"));
+        for (kind, km, kms) in [
+            ("fairingSep", 127.0, 2.7),
+            ("meco", 216.0, 5.7),
+            ("ses1", 228.0, 5.7),
+            ("seco1", 289.0, 7.7),
+        ] {
+            let t = times(&r, kind)[0];
+            let x = r.tracks[0]
+                .chunks(FIELDS.len())
+                .min_by(|a, b| (a[tf] - t).abs().total_cmp(&(b[tf] - t).abs()))
+                .expect("track");
+            assert!((x[alt] / 1e3 - km).abs() < 3.0, "{kind} at {:.1} km", x[alt] / 1e3);
+            assert!(
+                (x[speed] / 1e3 - kms).abs() <= 0.05,
+                "{kind} at {:.3} km/s",
+                x[speed] / 1e3
+            );
+        }
+        let el = r.summary.deploy.as_ref().expect("deploys HTV-X1");
+        assert!((el.raan - 19.21).abs() < 0.02, "node {}", el.raan);
+
+        // The plan's zones, corners as (lat, lon), and when each part reaches the sea, s.
+        let solids = [
+            (28.6500, 134.0333),
+            (29.2386, 134.2050),
+            (29.2975, 134.7300),
+            (29.0000, 135.6333),
+            (28.4094, 135.4406),
+            (28.3578, 134.9800),
+        ];
+        let fairing = [
+            (26.8461, 136.6428),
+            (26.9925, 136.6500),
+            (27.8978, 137.2025),
+            (27.8667, 137.8500),
+            (26.9294, 139.3586),
+            (26.7497, 139.3500),
+            (25.8597, 138.7953),
+            (25.8900, 138.1700),
+        ];
+        let first = [
+            (16.15, 147.9667),
+            (17.6667, 149.5833),
+            (10.75, 156.0167),
+            (9.2333, 154.4167),
+        ];
+        let zones = [
+            (BodyKind::SideBooster, &solids[..], 15.0, (360.0, 660.0)),
+            (BodyKind::Fairing, &fairing[..], 0.0, (600.0, 1_560.0)),
+            (BodyKind::Booster, &first[..], 0.0, (780.0, 1_740.0)),
+        ];
+        for (kind, zone, slack_km, (from, to)) in zones {
+            for (i, _) in r.bodies.iter().enumerate().filter(|(_, b)| b.kind == kind) {
+                let end = &r.tracks[i][r.tracks[i].len() - FIELDS.len()..];
+                let off = outside_km(zone, (end[lat], end[lon]));
+                assert!(off <= slack_km, "{kind:?} down {off:.0} km outside its zone");
+                assert!((from..to).contains(&end[tf]), "{kind:?} down at T+{:.0}", end[tf]);
+            }
+        }
+        // The stage passes 80 km a few minutes before its debris reaches the sea, from T+132 min.
+        let second = [
+            (-45.0, -165.0),
+            (-49.0, -165.0),
+            (-53.0, -155.0),
+            (-53.0, -105.0),
+            (-45.0, -105.0),
+        ];
+        let end = &r.tracks[0][r.tracks[0].len() - FIELDS.len()..];
+        assert_eq!(
+            outside_km(&second, (end[lat], end[lon])),
+            0.0,
+            "stage enters at {end:?}"
+        );
+        let down = stage_down(&r);
+        assert!((7_020.0..7_920.0).contains(&down), "stage down at T+{down:.0}");
+    }
+
     /// The user's guide's ISS figures (407 km circular at 51.6°, one Centaur burn): 16.3 t on a
     /// VC2S and 21.4 t on a VC4L. They assume the Centaur loaded for the payload, which for this
     /// orbit is about 36 t of its 54.4: each tonne more costs the booster more velocity than it
@@ -3201,6 +3344,8 @@ mod tests {
                 insertion_km: None,
                 insertion_before_perigee: false,
                 apogee_at: None,
+                raan_deg: None,
+                launch_azimuth_deg: None,
                 northbound: true,
             };
             m.burns.clear();
@@ -3234,6 +3379,8 @@ mod tests {
             insertion_km: None,
             insertion_before_perigee: false,
             apogee_at: None,
+            raan_deg: None,
+            launch_azimuth_deg: None,
             northbound: true,
         };
         m.disposal = None;

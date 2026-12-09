@@ -107,6 +107,10 @@ export interface TargetOrbit {
   insertionBeforePerigee?: boolean;
   /** Mission time of the coast's first apogee, where the next burn is planned. */
   apogeeAt?: number | null;
+  /** Mean node of a plane fixed beforehand (a station's), deg; otherwise the plane through the pad. */
+  raanDeg?: number | null;
+  /** Pitch-over azimuth the range sets, deg; guidance yaws into the plane on the way up. */
+  launchAzimuthDeg?: number | null;
   northbound: boolean;
 }
 

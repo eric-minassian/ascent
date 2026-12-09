@@ -36,6 +36,15 @@ pub struct TargetOrbit {
     /// that puts cutoff. Instead of an insertion height.
     #[serde(default)]
     pub apogee_at: Option<f64>,
+    /// Right ascension of the ascending node, deg (mean, as a catalogue gives it), for a mission
+    /// launched into a plane fixed beforehand, such as the space station's. Otherwise the plane
+    /// is the one through the pad at liftoff.
+    #[serde(default)]
+    pub raan_deg: Option<f64>,
+    /// Azimuth the vehicle pitches over along, deg from north, where the range rather than the
+    /// plane sets it: guidance then yaws into the plane on the way up, a dogleg.
+    #[serde(default)]
+    pub launch_azimuth_deg: Option<f64>,
     /// Fly the northbound (ascending node) side of the plane rather than the southbound one.
     #[serde(default = "yes")]
     pub northbound: bool,
