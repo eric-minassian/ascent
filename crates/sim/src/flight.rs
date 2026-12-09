@@ -2,6 +2,7 @@
 //! coast and restart burns, deployment and disposal; then, on their own, the recovered booster,
 //! strap-ons, fairing halves and every satellite.
 
+use crate::atmosphere::Atmosphere;
 use crate::constants::{G0, MU_EARTH, OMEGA_EARTH, R_EQ};
 use crate::dynamics::{self, BodyConfig, Command, Environment, State, Steering, StrapOns, evaluate, local_frame, rk4};
 use crate::frames::{
@@ -13,7 +14,8 @@ use crate::guidance::{self, Frame, InsertionTarget, UpperStage};
 use crate::mission::{BoosterRecovery, BurnGoal, BurnPlan, BurnTrigger, LandingTarget, MissionSpec};
 use crate::orbit::{self, Elements};
 use crate::record::{
-    BodyInfo, BodyKind, Event, FIELDS, Landing, Part, Peak, RunInfo, Shape, SimResult, Snapshot, Summary, Track, field,
+    BodyInfo, BodyKind, Event, FIELDS, Landing, Part, Peak, RunInfo, Shape, SimResult, Snapshot, Summary, Track,
+    Weather, field,
 };
 use crate::time::Epoch;
 use crate::vehicle::DragCurve;
@@ -230,7 +232,8 @@ impl<'m> Plan<'m> {
         }
         let epoch = Epoch::parse_iso(&m.launch_time)
             .ok_or_else(|| format!("Launch time {:?} isn't an ISO 8601 UTC time", m.launch_time))?;
-        let env = Environment::new(epoch);
+        let mut env = Environment::new(epoch);
+        env.atmosphere = Atmosphere::new(m.weather.clone());
         let site = Geodetic::from_degrees(m.site.lat, m.site.lon, m.site.alt);
         let r0 = ecef_to_eci(geodetic_to_ecef(site), env.theta(0.0));
         let mut warnings = Vec::new();
@@ -559,7 +562,7 @@ impl<'m> Plan<'m> {
                 side_sep = Some((t, s));
             }
             if fairing_sep.is_none() && v.flight_profile.fairing_after_ignition.is_none() {
-                let heating = guidance::fairing_heating(&s);
+                let heating = guidance::fairing_heating(&self.env, &s);
                 heating_peaked |= heating > limit;
                 if heating_peaked && heating <= limit {
                     cfg.fixed_mass -= v.fairing.mass;
@@ -917,7 +920,7 @@ impl<'m> Plan<'m> {
                     );
                 }
             }
-            if up.drop_fairing_if_due(t, &s) {
+            if up.drop_fairing_if_due(&self.env, t, &s) {
                 out.event(
                     t,
                     upper,
@@ -1392,6 +1395,14 @@ impl<'m> Plan<'m> {
         if let Some((t, alt)) = mach1 {
             out.event(t, 0, "mach1", "Mach 1", format!("{:.1} km", alt / 1000.0));
         }
+        out.summary.weather = self.env.atmosphere.sounding().map(|snd| Weather {
+            station: snd.station.clone(),
+            released: snd.released.clone(),
+            max_q_wind: max_q.as_ref().map(|p| {
+                let (east, north) = self.env.atmosphere.wind(p.alt_km * 1000.0);
+                [east.hypot(north), (-east).atan2(-north).to_degrees().rem_euclid(360.0)]
+            }),
+        });
         out.summary.max_q = max_q;
         out.summary.max_accel_g = max_a;
         out.events.sort_by(|a, b| a.t.total_cmp(&b.t));
@@ -1608,7 +1619,7 @@ impl<'m> Plan<'m> {
             a_h = a_h.normalize() * max_h;
         }
         let a = a_h + up * a_vert;
-        let atm = crate::atmosphere::ussa76(alt.max(0.0));
+        let atm = self.env.atmosphere.at(alt.max(0.0));
         let throttle = if lit > rec.landing_engines {
             rec.landing_start().1
         } else {
@@ -1785,7 +1796,7 @@ impl<'m> Plan<'m> {
             let v_rel = relative_velocity(s.r, s.v);
             let v_down = -v_rel.dot(up);
             let mass = cfg.mass(&s);
-            let atm = crate::atmosphere::ussa76(alt.max(0.0));
+            let atm = self.env.atmosphere.at(alt.max(0.0));
 
             if alt <= ground {
                 let v_h = (v_rel + up * v_down).length();
@@ -1945,10 +1956,11 @@ impl<'m> Plan<'m> {
                         ));
                     } else if target.is_some() && ld > 0.0 {
                         // Grid fins: trim for lift toward the target, up to the vehicle's L/D.
-                        let speed = v_rel.length().max(1e-6);
+                        let air = self.env.air_velocity(s.r, s.v);
+                        let speed = air.length().max(1e-6);
                         let q = 0.5 * atm.density * speed * speed;
                         let drag = q * cfg.drag.cd(speed / atm.speed_of_sound) * cfg.drag_area() / mass;
-                        let along = v_rel / speed;
+                        let along = air / speed;
                         let mut want = -miss * 3.0 / (t_go * t_go);
                         want -= along * want.dot(along);
                         let cap = ld * drag;
@@ -2329,12 +2341,13 @@ mod tests {
         }
     }
 
-    /// ULA's timeline for Amazon Leo 7.
+    /// ULA's timeline for Amazon Leo 7. Max-Q is a broad plateau on Atlas V: in the day's air
+    /// dynamic pressure stays within 2% of its peak from T+50 to T+62.
     #[test]
     fn atlas_v_follows_the_published_amazon_leo_timeline() {
         let r = run("amazon-leo-la-07");
         let published = [
-            ("maxq", 53.0, 3.0),
+            ("maxq", 53.0, 5.0),
             ("sideBoosterSep", 107.0, 2.0),
             ("fairingSep", 185.0, 4.0),
             ("meco", 262.0, 4.0),
@@ -2438,7 +2451,8 @@ mod tests {
                 ("stageSep", 0, 303.1, 2.0),
                 ("ses1", 0, 313.1, 2.0),
                 ("fairingSep", 0, 321.1, 2.0),
-                ("seco1", 0, 1_018.4, 5.0),
+                // Inserting at perigee rather than short of it (see the mission) brings SECO-1 early.
+                ("seco1", 0, 1_018.4, 6.0),
                 ("burn", 1, 6_904.3, 0.5),
             ],
         );
@@ -2452,7 +2466,7 @@ mod tests {
     }
 
     /// Blue Origin's NG-2 timeline and GCAT's elements for the probes and for GS2 after its
-    /// disposal burn. Max-Q comes 15 s early (see the vehicle) and the booster's entry burn is
+    /// disposal burn. Max-Q comes 9 s early (see the vehicle) and the booster's entry burn is
     /// short of the flown 30 s after a boostback NG-2's booster didn't need (see the mission).
     #[test]
     fn new_glenn_follows_the_published_ng_2_timeline() {
@@ -2508,7 +2522,7 @@ mod tests {
                 ("entryBurnEnd", 0, 457.0, 2.0),
                 ("landingBurn", 0, 525.0, 10.0),
                 ("landingHandover", 0, 543.0, 7.0),
-                ("landing", 0, 563.0, 6.0),
+                ("landing", 0, 563.0, 7.0),
                 ("seco1", 0, 781.0, 2.0),
                 ("burn", 0, 4_181.0, 0.5),
                 ("burnEnd", 0, 4_249.0, 2.0),

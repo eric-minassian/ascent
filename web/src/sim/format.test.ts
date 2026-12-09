@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { duration, mass, missionTime, number, shortTime } from './format.ts';
+import { duration, mass, missionTime, number, shortTime, utcDateTime } from './format.ts';
 
 describe('format', () => {
   it('writes mission time as launch broadcasts do', () => {
@@ -22,5 +22,11 @@ describe('format', () => {
     expect(duration(42)).toBe('42 s');
     expect(duration(510)).toBe('8 min 30 s');
     expect(duration(3900)).toBe('1 h 05 min');
+  });
+
+  it('writes instants in UTC whatever the local zone', () => {
+    expect(utcDateTime('2025-11-13T23:15Z')).toBe('13 Nov 2025 23:15 UTC');
+    expect(utcDateTime('2026-04-19T11:25:00Z')).toBe('19 Apr 2026 11:25 UTC');
+    expect(utcDateTime('not a time')).toBe('not a time');
   });
 });

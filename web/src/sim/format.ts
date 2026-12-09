@@ -36,3 +36,12 @@ export function duration(seconds: number): string {
   if (h > 0) return `${h} h ${pad(m)} min`;
   return s % 60 === 0 ? `${m} min` : `${m} min ${s % 60} s`;
 }
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+/** An ISO 8601 instant in UTC: 13 Nov 2025 23:15 UTC. */
+export function utcDateTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return `${d.getUTCDate()} ${MONTHS[d.getUTCMonth()]} ${d.getUTCFullYear()} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())} UTC`;
+}

@@ -1,5 +1,6 @@
 //! A mission: vehicle, payload, launch site and time, target orbit and what happens after cutoff.
 
+use crate::atmosphere::Sounding;
 use crate::vehicle::{PayloadSpec, VehicleSpec};
 use serde::{Deserialize, Serialize};
 
@@ -181,6 +182,9 @@ pub struct MissionSpec {
     /// How long after liftoff the simulation runs, s.
     #[serde(default = "default_duration")]
     pub duration: f64,
+    /// The air on the day: a sounding from near the launch, or the standard atmosphere without.
+    #[serde(default)]
+    pub weather: Option<Sounding>,
 }
 
 fn default_duration() -> f64 {

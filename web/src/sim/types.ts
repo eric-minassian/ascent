@@ -133,6 +133,14 @@ export interface BurnPlan {
   throttle: number;
 }
 
+/** A radiosonde release: levels are [altitude m, temperature K, pressure Pa], winds [altitude m, east m/s, north m/s]. */
+export interface Sounding {
+  station: string;
+  released: string;
+  levels: [number, number, number][];
+  winds: [number, number, number][];
+}
+
 export interface MissionSpec {
   id: string;
   name: string;
@@ -147,6 +155,7 @@ export interface MissionSpec {
   deployTime?: number | null;
   deployDuration?: number;
   disposal?: BurnPlan | null;
+  weather?: Sounding | null;
   duration: number;
 }
 
@@ -244,6 +253,13 @@ export interface Landing {
   propLeft: number;
 }
 
+export interface Weather {
+  station: string;
+  released: string;
+  /** Wind speed (m/s) and the bearing it blows from (degrees) at max-Q. */
+  maxQWind: [number, number] | null;
+}
+
 export interface Summary {
   outcome: 'success' | 'partial' | 'failure' | '';
   liftoffMass: number;
@@ -260,6 +276,7 @@ export interface Summary {
   deployTime: number | null;
   landing: Landing | null;
   upperPropAtSeco: number | null;
+  weather: Weather | null;
   warnings: string[];
 }
 

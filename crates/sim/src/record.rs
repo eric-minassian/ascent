@@ -250,7 +250,18 @@ pub struct Summary {
     pub deploy_time: Option<f64>,
     pub landing: Option<Landing>,
     pub upper_prop_at_seco: Option<f64>,
+    /// The sounding flown through; none for the standard atmosphere.
+    pub weather: Option<Weather>,
     pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Weather {
+    pub station: String,
+    pub released: String,
+    /// The wind at max-Q: its speed (m/s) and the bearing it blows from (deg).
+    pub max_q_wind: Option<[f64; 2]>,
 }
 
 #[derive(Clone, Debug, Serialize)]

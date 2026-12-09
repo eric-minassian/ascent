@@ -55,10 +55,10 @@ pub struct Fairing {
 
 /// Free-molecular heating on a surface facing the flow, ½ρv³ (W/m²): what payload fairings are
 /// kept on for.
-pub fn fairing_heating(s: &State) -> f64 {
+pub fn fairing_heating(env: &Environment, s: &State) -> f64 {
     let alt = crate::frames::ecef_to_geodetic(s.r).alt;
-    let v = crate::frames::relative_velocity(s.r, s.v).length();
-    0.5 * crate::atmosphere::ussa76(alt).density * v * v * v
+    let v = env.air_velocity(s.r, s.v).length();
+    0.5 * env.atmosphere.at(alt).density * v * v * v
 }
 
 impl UpperStage {
@@ -76,10 +76,10 @@ impl UpperStage {
 
     /// Jettisons the fairing once heating has fallen below its limit and its time has come; true
     /// if it went now.
-    pub fn drop_fairing_if_due(&mut self, t: f64, s: &State) -> bool {
+    pub fn drop_fairing_if_due(&mut self, env: &Environment, t: f64, s: &State) -> bool {
         if let Some(f) = self.fairing
             && t >= f.not_before
-            && fairing_heating(s) <= f.heating_limit
+            && fairing_heating(env, s) <= f.heating_limit
         {
             self.cfg.fixed_mass -= f.mass;
             self.fairing = None;
@@ -228,7 +228,7 @@ pub fn predict(p: &Problem, x: [f64; 4], t0: f64, s0: State) -> Prediction {
     if let Some(leg) = p.booster {
         let mut booster = leg.stage.clone();
         for _ in 0..4000 {
-            booster.drop_fairing_if_due(t, &s);
+            booster.drop_fairing_if_due(env, t, &s);
             let cmd = Command::burn(booster.engines, booster.throttle(&s), steering);
             let (next, step, _) = step_to_energy(env, &booster.cfg, &cmd, t, &s, h, target);
             s = next;
@@ -256,7 +256,7 @@ pub fn predict(p: &Problem, x: [f64; 4], t0: f64, s0: State) -> Prediction {
         }
     }
     for _ in 0..4000 {
-        stage.drop_fairing_if_due(t, &s);
+        stage.drop_fairing_if_due(env, t, &s);
         let cmd = Command::burn(stage.engines, stage.throttle(&s), steering);
         let (next, step, reached) = step_to_energy(env, &stage.cfg, &cmd, t, &s, h, target);
         s = next;
