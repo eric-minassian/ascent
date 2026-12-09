@@ -105,21 +105,60 @@ pub struct SideBoosterSpec {
 }
 
 impl SideBoosterSpec {
-    /// The thrust curve against the fraction of propellant burnt rather than of time, which is
-    /// what the propellant left in flight gives. Mass flow follows thrust, so the burnt fraction
-    /// at a time is the area under the curve so far.
-    pub fn curve_by_propellant(&self) -> Vec<[f64; 2]> {
-        let c = &self.thrust_curve;
-        if c.len() < 2 {
-            return c.clone();
-        }
+    pub fn burn_curve(&self) -> BurnCurve {
+        BurnCurve::new(&self.thrust_curve)
+    }
+}
+
+/// A solid motor's thrust curve looked up by the share of its propellant burnt, which is what the
+/// propellant left in flight gives. Mass flow follows thrust, so the share burnt at a time is the
+/// area under the curve so far. Thrust is linear in time between the curve's points, so on each
+/// segment it goes as the square root of the area burnt, F² = F₀² + 2kA for slope k: taken as
+/// linear in the area instead, a tail-off to nothing becomes an exponential decay that only
+/// fades, and burnout comes seconds late.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BurnCurve {
+    /// (fraction of burn time, fraction of rated thrust).
+    points: Vec<[f64; 2]>,
+    /// The area under the curve up to each point, in the curve's units.
+    area: Vec<f64>,
+}
+
+impl BurnCurve {
+    pub fn new(points: &[[f64; 2]]) -> Self {
         let mut area = vec![0.0];
-        for w in c.windows(2) {
+        for w in points.windows(2) {
             let last = area[area.len() - 1];
             area.push(last + 0.5 * (w[0][1] + w[1][1]) * (w[1][0] - w[0][0]));
         }
-        let total = area[area.len() - 1].max(1e-12);
-        c.iter().zip(area).map(|(p, a)| [a / total, p[1]]).collect()
+        Self {
+            points: points.to_vec(),
+            area,
+        }
+    }
+
+    /// Thrust as a fraction of rated with `burnt` of the propellant gone: full thrust without a
+    /// curve.
+    pub fn level(&self, burnt: f64) -> f64 {
+        let p = &self.points;
+        match p.len() {
+            0 => return 1.0,
+            1 => return p[0][1],
+            _ => {}
+        }
+        let total = self.area[self.area.len() - 1];
+        if burnt <= 0.0 || total <= 0.0 {
+            return p[0][1];
+        }
+        let a = burnt.min(1.0) * total;
+        // The segment the area falls in: the first point the area reaches no further than ends it.
+        let end = self.area.partition_point(|&x| x < a).clamp(1, p.len() - 1);
+        let ([t0, f0], [t1, f1]) = (p[end - 1], p[end]);
+        if t1 <= t0 {
+            return f1;
+        }
+        let k = (f1 - f0) / (t1 - t0);
+        (f0 * f0 + 2.0 * k * (a - self.area[end - 1])).max(0.0).sqrt()
     }
 }
 
@@ -401,5 +440,29 @@ mod tests {
         assert_eq!(c.cd(0.5), 0.4);
         assert_eq!(c.cd(5.0), 0.4);
         assert_eq!(c.cd(-1.0), 0.3);
+    }
+
+    #[test]
+    fn burning_by_propellant_gives_back_the_curve_in_time() {
+        let points = [[0.0, 0.9], [0.1, 1.0], [0.8, 0.6], [0.95, 0.3], [1.0, 0.0]];
+        let curve = BurnCurve::new(&points);
+        let total = curve.area[curve.area.len() - 1];
+        // Mass flow follows thrust: d(burnt)/dt = F / (area under the whole curve).
+        let rate = |b: f64| curve.level(b) / total;
+        let (mut t, mut b, h) = (0.0, 0.0, 1e-4);
+        while curve.level(b) > 0.005 {
+            let k1 = rate(b);
+            let k2 = rate(b + 0.5 * h * k1);
+            let k3 = rate(b + 0.5 * h * k2);
+            let k4 = rate(b + h * k3);
+            b += h / 6.0 * (k1 + 2.0 * k2 + 2.0 * k3 + k4);
+            t += h;
+            assert!((curve.level(b) - interpolate(&points, t)).abs() < 1e-3, "at {t}");
+        }
+        // The tail falls from 0.3 to nothing over the last 5% of the burn and crosses 0.005 at
+        // 0.99917.
+        assert!((t - 0.99917).abs() < 2e-4, "burnt out at {t}");
+        assert_eq!(BurnCurve::default().level(0.5), 1.0);
+        assert_eq!(curve.level(1.5), 0.0);
     }
 }
