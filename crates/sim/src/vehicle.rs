@@ -189,7 +189,9 @@ pub struct VehicleSpec {
     pub stages: Vec<StageSpec>,
     #[serde(default)]
     pub side_boosters: Option<SideBoosterSpec>,
-    pub fairing: FairingSpec,
+    /// None: the payload rides uncovered on top of the upper stage, as Dragon does.
+    #[serde(default)]
+    pub fairing: Option<FairingSpec>,
     /// Drag of the whole vehicle flying nose first.
     pub ascent_drag: DragCurve,
     /// Drag of a first stage built to fly back, falling engines first (grid fins out). Only
@@ -211,17 +213,26 @@ impl VehicleSpec {
                 .side_boosters
                 .as_ref()
                 .map_or(0.0, |b| (b.dry_mass + b.propellant) * b.count as f64)
-            + self.fairing.mass
+            + self.fairing_mass()
             + payload
     }
 
-    pub fn reference_area(&self) -> f64 {
+    pub fn fairing_mass(&self) -> f64 {
+        self.fairing.as_ref().map_or(0.0, |f| f.mass)
+    }
+
+    /// Diameter of the nose: the fairing, or the payload itself when it flies uncovered.
+    pub fn nose_diameter(&self, payload: &PayloadSpec) -> f64 {
+        self.fairing.as_ref().map_or_else(|| payload.diameter(), |f| f.diameter)
+    }
+
+    pub fn reference_area(&self, payload: &PayloadSpec) -> f64 {
         let d = self
             .stages
             .iter()
             .map(|s| s.diameter)
             .fold(0.0, f64::max)
-            .max(self.fairing.diameter);
+            .max(self.nose_diameter(payload));
         std::f64::consts::PI * d * d / 4.0
     }
 }
@@ -252,6 +263,10 @@ pub struct FlightProfile {
     /// holds 2.5 g until it drops the fairing during the booster phase.
     #[serde(default)]
     pub max_accel_g_with_fairing: Option<f64>,
+    /// First-stage dynamic-pressure limit, kPa: the engines throttle back to hold it through
+    /// max-Q, during the gravity turn.
+    #[serde(default)]
+    pub max_q_kpa: Option<f64>,
     /// Upper-stage acceleration limit, g.
     pub upper_max_accel_g: f64,
     /// Altitude the kick is tuned to reach at first-stage cutoff, km. The kick angle is solved
@@ -282,6 +297,7 @@ impl Default for FlightProfile {
             throttle_schedule: Vec::new(),
             max_accel_g: 6.0,
             max_accel_g_with_fairing: None,
+            max_q_kpa: None,
             upper_max_accel_g: 6.0,
             meco_altitude_km: 65.0,
             separation_delay: 3.0,
@@ -329,6 +345,19 @@ pub struct PayloadSpec {
     /// Operational orbit the satellites raise themselves to, km.
     #[serde(default)]
     pub operational_altitude_km: Option<f64>,
+    #[serde(default)]
+    pub shape: PayloadShape,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PayloadShape {
+    /// Carried inside a fairing; `size` is the bus without its solar arrays.
+    #[default]
+    Satellite,
+    /// A capsule on its service section, flying uncovered on top of the upper stage; `size` is
+    /// (diameter, diameter, height).
+    Capsule,
 }
 
 fn default_sat_cd() -> f64 {
@@ -338,6 +367,10 @@ fn default_sat_cd() -> f64 {
 impl PayloadSpec {
     pub fn total_mass(&self) -> f64 {
         self.mass * self.count as f64 + self.adapter_mass
+    }
+
+    pub fn diameter(&self) -> f64 {
+        self.size[0].max(self.size[1])
     }
 }
 

@@ -162,6 +162,34 @@ test('boosts NG-24’s booster back to LZ-40', async ({ page }) => {
   expect(errors).toEqual([]);
 });
 
+test('flies Crew Dragon uncovered on top and won’t put a satellite there', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto('/');
+  await expect(page.getByText('Success', { exact: true })).toBeVisible({ timeout: 60_000 });
+  await page.getByRole('tab', { name: 'Mission' }).click();
+  await page.getByLabel('Preset').selectOption('crew-12');
+  await page.getByRole('button', { name: 'Simulate' }).click();
+  await page.getByRole('tab', { name: 'Events' }).click();
+  await expect(page.getByRole('button', { name: /Payload deployment/ })).toContainText('Crew Dragon', {
+    timeout: 60_000,
+  });
+  await expect(page.getByRole('button', { name: /Fairing separation/ })).toHaveCount(0);
+  await page.getByRole('tab', { name: 'Summary' }).click();
+  await expect(page.getByText('LZ-40')).toBeVisible();
+  await expect(page.getByText('Landed', { exact: true })).toBeVisible();
+
+  await page.getByRole('tab', { name: 'Mission' }).click();
+  await page.getByLabel('Payload').selectOption('starlink-v2-mini');
+  await page.getByRole('button', { name: 'Simulate' }).click();
+  await expect(
+    page.getByText('Falcon 9 (Crew Dragon) has no payload fairing to carry Starlink V2 Mini in'),
+  ).toBeVisible({
+    timeout: 60_000,
+  });
+  expect(errors).toEqual([]);
+});
+
 test('flies in the launch-day sounding or the standard atmosphere', async ({ page }) => {
   await page.goto('/');
   await expect(page.getByText('Success', { exact: true })).toBeVisible({ timeout: 60_000 });

@@ -1,5 +1,6 @@
-// Vehicle models built from the simulator's parts list: stages, fairings, strap-ons and satellites
-// stacked along +y (the vehicle's long axis), with an exhaust plume that grows as the air thins.
+// Vehicle models built from the simulator's parts list: stages, fairings, strap-ons, satellites and
+// capsules stacked along +y (the vehicle's long axis), with an exhaust plume that grows as the air
+// thins.
 import * as THREE from 'three';
 import type { BodyInfo, Part } from '../sim/types.ts';
 
@@ -155,6 +156,51 @@ function satellite(part: Part): THREE.Group {
 }
 
 /**
+ * A crew or cargo capsule on its trunk, base at y = 0, in Dragon's proportions: the trunk takes
+ * the lower 45% (solar cells round half of it, four fins at its foot), the capsule's sidewall
+ * narrows to 55% of its base over the next 38%, and the nose cone caps it.
+ */
+function capsule(part: Part): THREE.Group {
+  const g = new THREE.Group();
+  const r = part.diameter / 2;
+  const trunkLength = part.length * 0.45;
+  const bodyLength = part.length * 0.38;
+  const noseLength = part.length - trunkLength - bodyLength;
+  const top = r * 0.55;
+  const trunkRadius = r * 0.925;
+  const trunk = new THREE.Mesh(new THREE.CylinderGeometry(trunkRadius, trunkRadius, trunkLength, 40), white);
+  trunk.position.y = trunkLength / 2;
+  const cells = new THREE.Mesh(
+    new THREE.CylinderGeometry(trunkRadius * 1.01, trunkRadius * 1.01, trunkLength * 0.7, 40, 1, true, 0, Math.PI),
+    panel,
+  );
+  cells.position.y = trunkLength * 0.55;
+  g.add(trunk, cells);
+  for (let i = 0; i < 4; i++) {
+    const a = (i / 4) * Math.PI * 2 + Math.PI / 4;
+    const fin = new THREE.Mesh(new THREE.BoxGeometry(r * 0.35, trunkLength * 0.3, 0.08), white);
+    fin.position.set(
+      Math.cos(a) * (trunkRadius + r * 0.17),
+      trunkLength * 0.15,
+      Math.sin(a) * (trunkRadius + r * 0.17),
+    );
+    fin.rotation.y = -a;
+    g.add(fin);
+  }
+  const shield = new THREE.Mesh(new THREE.CylinderGeometry(r, r, 0.15, 48), black);
+  shield.position.y = trunkLength + 0.075;
+  const body = new THREE.Mesh(new THREE.CylinderGeometry(top, r, bodyLength, 48), white);
+  body.position.y = trunkLength + bodyLength / 2;
+  const nose = new THREE.Mesh(
+    new THREE.SphereGeometry(top, 32, 12, 0, Math.PI * 2, 0, Math.PI / 2).scale(1, noseLength / top, 1),
+    white,
+  );
+  nose.position.y = trunkLength + bodyLength;
+  g.add(shield, body, nose);
+  return g;
+}
+
+/**
  * A unit exhaust plume hanging below the nozzles (from y = 0 down to y = −1, radius 1 at the
  * nozzles), white-hot at the top and fading out downstream; additive blending turns the fade into
  * transparency. At sea level the air pinches it into a column that narrows downstream; its morph
@@ -266,6 +312,14 @@ export function buildModel(parts: Part[], booster: boolean, recoverable: boolean
         group.add(satellite(part));
         y = part.length;
         radius = part.diameter;
+        break;
+      }
+      case 'capsule': {
+        const m = capsule(part);
+        m.position.y = y;
+        group.add(m);
+        y += part.length;
+        if (coreRadius === null) radius = part.diameter / 2;
         break;
       }
     }

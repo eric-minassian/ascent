@@ -9,8 +9,8 @@ use crate::mission::{
     MissionSpec, TargetOrbit,
 };
 use crate::vehicle::{
-    DragCurve, ElectricPropulsion, EngineSpec, FairingSpec, FlightProfile, PayloadSpec, SideBoosterSpec, StageSpec,
-    VehicleSpec,
+    DragCurve, ElectricPropulsion, EngineSpec, FairingSpec, FlightProfile, PayloadShape, PayloadSpec, SideBoosterSpec,
+    StageSpec, VehicleSpec,
 };
 use serde::Serialize;
 
@@ -73,13 +73,13 @@ pub fn falcon9() -> VehicleSpec {
             },
         ],
         side_boosters: None,
-        fairing: FairingSpec {
+        fairing: Some(FairingSpec {
             mass: 1_750.0,
             diameter: 5.2,
             length: 13.2,
             encloses_upper_stage: false,
             recovered: true,
-        },
+        }),
         ascent_drag: DragCurve {
             points: vec![
                 [0.0, 0.30],
@@ -122,6 +122,7 @@ pub fn falcon9() -> VehicleSpec {
             throttle_schedule: Vec::new(),
             max_accel_g: 5.0,
             max_accel_g_with_fairing: None,
+            max_q_kpa: None,
             // SXM-11's 47 s SES-2 from its parking orbit to its catalogued transfer orbit: the
             // stage throttles back to 5 g for the last 30 s of it (at 6 g it takes 42 s).
             upper_max_accel_g: 5.0,
@@ -135,6 +136,34 @@ pub fn falcon9() -> VehicleSpec {
             separation_dv: 1.5,
         },
     }
+}
+
+/// Falcon 9 flying Dragon: the capsule rides uncovered on top of the second stage. Cargo flights
+/// fly Falcon 9's usual profile: CRS-34 and CRS-35 cut off at T+2:15-2:17 and T+8:30, as it gives.
+pub fn falcon9_dragon() -> VehicleSpec {
+    let mut v = falcon9();
+    v.id = "falcon9-dragon".into();
+    v.name = "Falcon 9 (Dragon)".into();
+    v.description = "Block 5 with Dragon on top, no fairing".into();
+    v.fairing = None;
+    v
+}
+
+/// Falcon 9 flying crew, held to gentler loads: Crew-12 and Crew-13 cut off at T+2:24 and T+8:47
+/// with a lighter Dragon to a lower orbit than the cargo flights.
+pub fn falcon9_crew() -> VehicleSpec {
+    let mut v = falcon9_dragon();
+    v.id = "falcon9-crew".into();
+    v.name = "Falcon 9 (Crew Dragon)".into();
+    v.description = "Block 5 with crew aboard, held to 20.5 kPa and 4 g".into();
+    let p = &mut v.flight_profile;
+    // Demo-1's webcast telemetry: the engines throttle back from T+44 to T+71 to hold dynamic
+    // pressure at 20.3-20.7 kPa, the first stage holds 4 g until cutoff, and the second stage
+    // tops out at 3.6 g before throttling back.
+    p.max_q_kpa = Some(20.5);
+    p.max_accel_g = 4.0;
+    p.upper_max_accel_g = 3.6;
+    v
 }
 
 pub fn rd180() -> EngineSpec {
@@ -253,7 +282,7 @@ pub fn atlas_v_551() -> VehicleSpec {
             },
         ],
         side_boosters: Some(gem63(5)),
-        fairing: FairingSpec {
+        fairing: Some(FairingSpec {
             // The medium fairing (4,003 kg) and the Centaur forward load reactor (275 kg) that
             // goes with it.
             mass: 4_278.0,
@@ -261,7 +290,7 @@ pub fn atlas_v_551() -> VehicleSpec {
             length: 23.4,
             encloses_upper_stage: true,
             recovered: false,
-        },
+        }),
         // No published curve: the same generic shape as Falcon 9's, on the 5.4 m fairing.
         ascent_drag: falcon9().ascent_drag,
         booster_descent_drag: None,
@@ -283,6 +312,7 @@ pub fn atlas_v_551() -> VehicleSpec {
             // Up to 4.6 g near burnout; 2.5 g while the fairing is still on.
             max_accel_g: 4.6,
             max_accel_g_with_fairing: Some(2.5),
+            max_q_kpa: None,
             upper_max_accel_g: 6.0,
             // Unused: the pitch-over is given.
             meco_altitude_km: 120.0,
@@ -457,13 +487,13 @@ pub fn vulcan(solids: u32, centaur: CentaurV, long_fairing: bool) -> VehicleSpec
             },
         ],
         side_boosters: (solids > 0).then(|| gem63xl(solids)),
-        fairing: FairingSpec {
+        fairing: Some(FairingSpec {
             mass: fairing_mass,
             diameter: 5.4,
             length: fairing_length,
             encloses_upper_stage: false,
             recovered: false,
-        },
+        }),
         ascent_drag: falcon9().ascent_drag,
         booster_descent_drag: None,
         booster_lift_to_drag: 0.0,
@@ -493,6 +523,7 @@ pub fn vulcan(solids: u32, centaur: CentaurV, long_fairing: bool) -> VehicleSpec
             // User's guide: the BE-4s throttle near burnout to hold axial acceleration to 4.6 g.
             max_accel_g: 4.6,
             max_accel_g_with_fairing: None,
+            max_q_kpa: None,
             upper_max_accel_g: 6.0,
             // Unused: the pitch-over is given.
             meco_altitude_km: 120.0,
@@ -527,6 +558,7 @@ pub fn starlink_v2_mini() -> PayloadSpec {
             propellant: 50.0,
         }),
         operational_altitude_km: Some(480.0),
+        shape: PayloadShape::Satellite,
     }
 }
 
@@ -549,6 +581,7 @@ pub fn amazon_leo() -> PayloadSpec {
         // Krypton Hall thrusters, specifications unpublished.
         propulsion: None,
         operational_altitude_km: Some(630.0),
+        shape: PayloadShape::Satellite,
     }
 }
 
@@ -726,13 +759,13 @@ pub fn new_glenn(block: NewGlenn) -> VehicleSpec {
             },
         ],
         side_boosters: None,
-        fairing: FairingSpec {
+        fairing: Some(FairingSpec {
             mass: 4_800.0,
             diameter: 7.0,
             length: 21.9,
             encloses_upper_stage: false,
             recovered: false,
-        },
+        }),
         ascent_drag: falcon9().ascent_drag,
         // Nothing is published for New Glenn's booster. NG-3's falls more slowly after its entry
         // burn than flown; 25% less drag would fit it but light NG-2's landing burn 22 s early.
@@ -750,6 +783,7 @@ pub fn new_glenn(block: NewGlenn) -> VehicleSpec {
             // User's guide: payload axial loads held under 6 g by throttling.
             max_accel_g: 6.0,
             max_accel_g_with_fairing: None,
+            max_q_kpa: None,
             upper_max_accel_g: 6.0,
             // Brings SECO-1, the fairing (on the heating limit) and the booster's entry burn to
             // NG-2's T+12:53, T+3:50 and T+6:48, and NG-3's T+13:01, T+3:42 and T+7:06.
@@ -918,13 +952,13 @@ pub fn ariane64() -> VehicleSpec {
         ],
         side_boosters: Some(p120c(4)),
         // Beyond Gravity builds it as well as Atlas V's and Vulcan's; scaled as Vulcan's are.
-        fairing: FairingSpec {
+        fairing: Some(FairingSpec {
             mass: 3_420.0,
             diameter: 5.4,
             length: 20.0,
             encloses_upper_stage: false,
             recovered: false,
-        },
+        }),
         ascent_drag: falcon9().ascent_drag,
         booster_descent_drag: None,
         booster_lift_to_drag: 0.0,
@@ -938,6 +972,7 @@ pub fn ariane64() -> VehicleSpec {
             throttle_schedule: Vec::new(),
             max_accel_g: 6.0,
             max_accel_g_with_fairing: None,
+            max_q_kpa: None,
             upper_max_accel_g: 6.0,
             // Unused: the pitch-over is given.
             meco_altitude_km: 120.0,
@@ -955,6 +990,8 @@ pub fn ariane64() -> VehicleSpec {
 pub fn vehicles() -> Vec<VehicleSpec> {
     vec![
         falcon9(),
+        falcon9_dragon(),
+        falcon9_crew(),
         atlas_v_551(),
         vulcan_vc2s(),
         vulcan_vc4s(),
@@ -975,6 +1012,8 @@ pub fn payloads() -> Vec<PayloadSpec> {
         echostar_xxv(),
         sxm_11(),
         cygnus_xl(),
+        crew_dragon(),
+        cargo_dragon(),
     ]
 }
 
@@ -1349,6 +1388,7 @@ pub fn echostar_xxv() -> PayloadSpec {
         separation_speed: 0.3,
         propulsion: None,
         operational_altitude_km: None,
+        shape: PayloadShape::Satellite,
     }
 }
 
@@ -1368,6 +1408,7 @@ pub fn sxm_11() -> PayloadSpec {
         separation_speed: 0.3,
         propulsion: None,
         operational_altitude_km: None,
+        shape: PayloadShape::Satellite,
     }
 }
 
@@ -1387,6 +1428,38 @@ pub fn cygnus_xl() -> PayloadSpec {
         separation_speed: 0.3,
         propulsion: None,
         operational_altitude_km: None,
+        shape: PayloadShape::Satellite,
+    }
+}
+
+/// Crew Dragon with its trunk, four crew and cargo, as launched on Crew-12 (McDowell's catalog).
+pub fn crew_dragon() -> PayloadSpec {
+    PayloadSpec {
+        id: "crew-dragon".into(),
+        name: "Crew Dragon".into(),
+        operator: "SpaceX".into(),
+        mass: 13_055.0,
+        count: 1,
+        adapter_mass: 0.0,
+        // 4 m across and 8.1 m tall with the trunk.
+        size: [4.0, 4.0, 8.1],
+        drag_area: 12.6,
+        drag_cd: 2.2,
+        separation_speed: 0.3,
+        propulsion: None,
+        operational_altitude_km: None,
+        shape: PayloadShape::Capsule,
+    }
+}
+
+/// Cargo Dragon with pressurised cargo and two payloads in its trunk, as launched on CRS-34
+/// (McDowell's catalog).
+pub fn cargo_dragon() -> PayloadSpec {
+    PayloadSpec {
+        id: "cargo-dragon".into(),
+        name: "Cargo Dragon".into(),
+        mass: 15_248.0,
+        ..crew_dragon()
     }
 }
 
@@ -1429,6 +1502,24 @@ fn falcon9_rtls() -> BoosterRecovery {
     }
 }
 
+/// Return to LZ-40 as Dragon flights fly it, fitted to Crew-12's published times: boostback
+/// 3° below the horizon, a lower entry burn cut off sooner than NG-24's. CRS-34 comes back on
+/// time with the same burns.
+fn dragon_rtls(reserve_kg: f64) -> BoosterRecovery {
+    BoosterRecovery {
+        reserve_kg,
+        boostback_pitch_deg: -3.0,
+        boostback_throttle: 0.85,
+        entry_burn: Some(EntryBurn {
+            engines: 3,
+            throttle: 0.6,
+            start_km: 50.0,
+            end_speed: 860.0,
+        }),
+        ..falcon9_rtls()
+    }
+}
+
 /// Cygnus NG-24 to the ISS, the second Cygnus XL, with the booster back on LZ-40.
 fn cygnus_ng24() -> MissionSpec {
     // McDowell's catalog has the stage down about T+1:12:39 near 160° W, which a burn at T+47:50
@@ -1464,6 +1555,85 @@ fn cygnus_ng24() -> MissionSpec {
         }),
         duration: deorbit_time + 3_600.0,
         weather: weather("cygnus-ng-24"),
+    }
+}
+
+/// Crew-12 to the ISS from LC-39A, the booster back on LZ-40.
+fn crew_12() -> MissionSpec {
+    // McDowell's catalog has the stage down about T+1:14 near 156° W 35° S, which a burn at
+    // T+49:20 gives.
+    let deorbit_time = 2_960.0;
+    MissionSpec {
+        id: "crew-12".into(),
+        name: "Crew-12".into(),
+        description: "Crew Dragon Freedom to the space station's orbit, booster back on LZ-40".into(),
+        vehicle: falcon9_crew(),
+        payload: crew_dragon(),
+        site: lc39a(),
+        launch_time: "2026-02-13T10:15:55Z".into(),
+        // Dragon's first orbit, from McDowell's catalog.
+        orbit: TargetOrbit {
+            perigee_km: 208.0,
+            apogee_km: 241.0,
+            inclination_deg: 51.63,
+            insertion_km: None,
+            insertion_before_perigee: false,
+            northbound: true,
+        },
+        // What cuts the engines at T+2:24. About 3.2 t is left at touchdown.
+        recovery: Some(dragon_rtls(50_000.0)),
+        burns: Vec::new(),
+        // Dragon away at T+9:37 (SpaceX's timeline).
+        deploy_time: Some(577.0),
+        deploy_duration: 0.0,
+        disposal: Some(BurnPlan {
+            name: "Deorbit burn".into(),
+            trigger: BurnTrigger::At { t: deorbit_time },
+            goal: BurnGoal::LowerPerigee { km: -50.0 },
+            throttle: 1.0,
+        }),
+        duration: deorbit_time + 3_600.0,
+        weather: weather("crew-12"),
+    }
+}
+
+/// CRS-34, Cargo Dragon to the ISS from SLC-40, the booster back on LZ-40.
+fn crs_34() -> MissionSpec {
+    // McDowell's catalog has the stage down near 159° W 36° S about T+1:12:19; a burn at T+45:00
+    // brings it in there a minute later.
+    let deorbit_time = 2_700.0;
+    MissionSpec {
+        id: "crs-34".into(),
+        name: "CRS-34".into(),
+        description: "A 15.2 t Cargo Dragon to the space station's orbit, booster back on LZ-40".into(),
+        vehicle: falcon9_dragon(),
+        payload: cargo_dragon(),
+        site: slc40(),
+        launch_time: "2026-05-15T22:05:41Z".into(),
+        // Dragon's first orbit, from McDowell's catalog.
+        orbit: TargetOrbit {
+            perigee_km: 207.0,
+            apogee_km: 305.0,
+            inclination_deg: 51.65,
+            insertion_km: None,
+            insertion_before_perigee: false,
+            northbound: true,
+        },
+        // What cuts the engines at T+2:15, two seconds before the published T+2:17: the
+        // boostback, entry and landing then come on time. About 4.8 t is left at touchdown.
+        recovery: Some(dragon_rtls(55_000.0)),
+        burns: Vec::new(),
+        // Dragon away at T+9:22 (SpaceX's timeline).
+        deploy_time: Some(562.0),
+        deploy_duration: 0.0,
+        disposal: Some(BurnPlan {
+            name: "Deorbit burn".into(),
+            trigger: BurnTrigger::At { t: deorbit_time },
+            goal: BurnGoal::LowerPerigee { km: -50.0 },
+            throttle: 1.0,
+        }),
+        duration: deorbit_time + 3_600.0,
+        weather: weather("crs-34"),
     }
 }
 
@@ -1634,7 +1804,7 @@ pub fn missions() -> Vec<MissionSpec> {
         .into_iter()
         .map(FalconGto::mission),
     )
-    .chain([cygnus_ng24(), vulcan_cert1(), amazon_leo_lv01(), ng2(), ng3()])
+    .chain([cygnus_ng24(), crew_12(), crs_34(), vulcan_cert1(), amazon_leo_lv01(), ng2(), ng3()])
     .collect()
 }
 
@@ -1653,6 +1823,7 @@ pub fn peregrine() -> PayloadSpec {
         separation_speed: 0.3,
         propulsion: None,
         operational_altitude_km: None,
+        shape: PayloadShape::Satellite,
     }
 }
 
@@ -1779,6 +1950,7 @@ pub fn escapade() -> PayloadSpec {
         separation_speed: 0.3,
         propulsion: None,
         operational_altitude_km: None,
+        shape: PayloadShape::Satellite,
     }
 }
 
@@ -1873,6 +2045,7 @@ pub fn bluebird_block2() -> PayloadSpec {
         separation_speed: 0.3,
         propulsion: None,
         operational_altitude_km: None,
+        shape: PayloadShape::Satellite,
     }
 }
 
@@ -1979,6 +2152,8 @@ fn weather(id: &str) -> Option<Sounding> {
         "echostar-xxv" => include_str!("../data/weather/echostar-xxv.json"),
         "sxm-11" => include_str!("../data/weather/sxm-11.json"),
         "cygnus-ng-24" => include_str!("../data/weather/cygnus-ng-24.json"),
+        "crew-12" => include_str!("../data/weather/crew-12.json"),
+        "crs-34" => include_str!("../data/weather/crs-34.json"),
         _ => return None,
     };
     Some(serde_json::from_str(json).expect("weather data is valid"))
