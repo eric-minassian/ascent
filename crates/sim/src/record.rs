@@ -3,6 +3,7 @@
 use crate::dynamics::{Diagnostics, Environment, State};
 use crate::frames::{Geodetic, surface_distance, wrap_pi};
 use crate::orbit::Elements;
+use crate::vehicle::Propellant;
 use serde::Serialize;
 
 /// Columns of a track sample, in order. Positions and velocities are inertial (m, m/s);
@@ -61,6 +62,8 @@ pub struct Part {
     pub count: u32,
     /// Engines at the base of each copy.
     pub engines: u32,
+    /// What those engines burn.
+    pub propellant: Option<Propellant>,
 }
 
 /// The parts a body is made of from time `from` on.
@@ -300,6 +303,11 @@ pub struct RunInfo {
     pub omega: f64,
     /// Unit vector to the Sun at liftoff (inertial).
     pub sun: [f64; 3],
+    /// Earth–Sun distance at liftoff, AU.
+    pub sun_distance: f64,
+    /// Every `EPHEMERIS_STEP` s from liftoff to past the end: time (s), unit vector to the Sun
+    /// and the Moon's geocentric position (m), inertial.
+    pub ephemeris: Vec<[f64; 7]>,
     pub site: [f64; 3],
     pub fields: Vec<&'static str>,
     pub duration: f64,

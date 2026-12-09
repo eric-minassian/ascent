@@ -88,6 +88,13 @@ impl Epoch {
         DVec3::new(lambda.cos(), eps.cos() * lambda.sin(), eps.sin() * lambda.sin()).normalize()
     }
 
+    /// Distance from Earth to the Sun, AU, from the same formulae.
+    pub fn sun_distance_au(self) -> f64 {
+        let n = self.julian_date() - JD_J2000;
+        let g = (357.528 + 0.985_600_3 * n).to_radians();
+        1.000_14 - 0.016_71 * g.cos() - 0.000_14 * (2.0 * g).cos()
+    }
+
     /// Calendar date and time (UTC) as `YYYY-MM-DDTHH:MM:SS.sssZ`.
     pub fn to_iso(self) -> String {
         let jd = self.julian_date() + 0.5;
@@ -155,6 +162,15 @@ mod tests {
         let e = Epoch::from_calendar(1992, 8, 20, 12, 14, 0.0);
         let gmst = e.gmst().to_degrees();
         assert!((gmst - 152.578_787_886).abs() < 1e-4, "{gmst}");
+    }
+
+    #[test]
+    fn sun_nearest_in_january() {
+        let perihelion = Epoch::from_calendar(2025, 1, 4, 13, 28, 0.0).sun_distance_au();
+        let aphelion = Epoch::from_calendar(2025, 7, 3, 19, 55, 0.0).sun_distance_au();
+        // The Astronomical Almanac: 0.983 327 and 1.016 644 AU.
+        assert!((perihelion - 0.983_327).abs() < 1e-4, "{perihelion}");
+        assert!((aphelion - 1.016_644).abs() < 1e-4, "{aphelion}");
     }
 
     #[test]

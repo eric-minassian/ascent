@@ -1,13 +1,27 @@
 // Runs the Rust simulator (compiled to WebAssembly) off the main thread.
-import init, { catalogJson, simulate } from '../wasm/ascent.js';
+import init, { blackbodyTable, catalogJson, simulate, skyLayout, skyTables } from '../wasm/ascent.js';
 import wasmUrl from '../wasm/ascent_bg.wasm?url';
-import type { MissionSpec } from './types.ts';
+import type { MissionSpec, Sounding } from './types.ts';
 
-export type WorkerRequest = { id: number; type: 'catalog' } | { id: number; type: 'simulate'; mission: MissionSpec };
+export type WorkerRequest =
+  | { id: number; type: 'catalog' }
+  | { id: number; type: 'simulate'; mission: MissionSpec }
+  | { id: number; type: 'sky'; weather: Sounding | null };
+
+export interface SkyTablesMessage {
+  layout: string;
+  transmittance: Float32Array;
+  multipleScattering: Float32Array;
+  irradiance: Float32Array;
+  density: Float32Array;
+  coefficients: number[];
+  blackbody: Float32Array;
+}
 
 export type WorkerResponse =
   | { id: number; type: 'catalog'; catalog: string }
   | { id: number; type: 'simulate'; result: string; tracks: Float64Array[]; elapsedMs: number }
+  | { id: number; type: 'sky'; sky: SkyTablesMessage }
   | { id: number; type: 'error'; message: string };
 
 const ready = init({ module_or_path: wasmUrl });
@@ -16,8 +30,35 @@ const post = (message: WorkerResponse, transfer: Transferable[] = []) => {
   self.postMessage(message, { transfer });
 };
 
+function sky(weather: Sounding | null): SkyTablesMessage {
+  const tables = skyTables(weather ? JSON.stringify(weather) : undefined);
+  try {
+    return {
+      layout: skyLayout(),
+      transmittance: tables.transmittance(),
+      multipleScattering: tables.multipleScattering(),
+      irradiance: tables.irradiance(),
+      density: tables.density(),
+      coefficients: [...tables.coefficients()],
+      blackbody: blackbodyTable(),
+    };
+  } finally {
+    tables.free();
+  }
+}
+
+function transfers(response: WorkerResponse): Transferable[] {
+  if (response.type === 'simulate') return response.tracks.map((t) => t.buffer);
+  if (response.type === 'sky') {
+    const s = response.sky;
+    return [s.transmittance, s.multipleScattering, s.irradiance, s.density, s.blackbody].map((a) => a.buffer);
+  }
+  return [];
+}
+
 function run(request: WorkerRequest): WorkerResponse {
   if (request.type === 'catalog') return { id: request.id, type: 'catalog', catalog: catalogJson() };
+  if (request.type === 'sky') return { id: request.id, type: 'sky', sky: sky(request.weather) };
   const started = performance.now();
   const result = simulate(JSON.stringify(request.mission));
   try {
@@ -44,7 +85,7 @@ async function handle(request: WorkerRequest): Promise<void> {
   }
   try {
     const response = run(request);
-    post(response, response.type === 'simulate' ? response.tracks.map((t) => t.buffer) : []);
+    post(response, transfers(response));
   } catch (error) {
     post({ id: request.id, type: 'error', message: error instanceof Error ? error.message : String(error) });
   }

@@ -1,21 +1,115 @@
-// Earth (WGS84 ellipsoid, day and night imagery lit by the Sun), its atmosphere's glow and the
-// stars. Built in the Earth-fixed frame with z through the North Pole.
+// The Earth's surface (the WGS84 ellipsoid in the Earth-fixed frame, z through the North Pole) as
+// light leaves it: sunlight and moonlight through the air plus the sky's light, reflected by the
+// land's albedo; the sea's Fresnel reflection of the sky and its sunglint off wind-driven waves; and
+// the cities' lights on the night side. Radiance in cd/m², pre-multiplied by the camera's exposure.
 import * as THREE from 'three';
 import { FLATTENING, geodeticToEcef, R_EQ } from '../sim/geo.ts';
 import type { Vec3 } from '../sim/track.ts';
-import { disposeMaterial } from './dispose.ts';
+import { AIR_GLSL, type Air, stretch } from './sky/air.ts';
 
-export interface EarthObjects {
-  group: THREE.Group;
-  /** A high-resolution piece of the surface (see `surfacePatch`) that shares the globe's look. */
-  addPatch: (latDeg: number, lonDeg: number, radiusM: number) => THREE.Mesh;
-  clearPatches: () => void;
-  stars: THREE.Points;
-  starMaterial: THREE.PointsMaterial;
-  sunLight: THREE.DirectionalLight;
-  setSun: (dirEcef: THREE.Vector3) => void;
-  dispose: () => void;
+/**
+ * Reflectance from the day imagery. The imagery is rendered for display, its bright deserts pushed
+ * almost to white; a shoulder fitted to MODIS visible albedos undoes that. Texture luminance to
+ * albedo: rain forest 0.038 → 0.046 (measured ≈ 0.05), grassland 0.13 → 0.12 (≈ 0.09–0.12), Sahara
+ * 0.88 → 0.31 (≈ 0.3), while neutral near-white texels (ice sheets) keep 0.9 of theirs.
+ */
+export const EARTH_REFLECTANCE_GLSL = /* glsl */ `
+vec3 earthReflectance(vec3 texel) {
+  float l = dot(texel, vec3(0.2126, 0.7152, 0.0722));
+  float albedo = 1.3 * l / (1.0 + 3.06 * l);
+  float ice = smoothstep(0.8, 0.97, min(texel.r, min(texel.g, texel.b)));
+  albedo = mix(albedo, 0.9 * l, ice);
+  return texel * (albedo / max(l, 1e-6));
 }
+`;
+
+/** Luminance of the brightest city cores, cd/m²: VIIRS's ~300 nW/cm²/sr across its band. */
+const CITY_LUMINANCE = 0.75;
+/** Street lighting's colour temperature, K. */
+const CITY_KELVIN = 2_700;
+/** The night imagery's floor (dark land), below which there are no lights. */
+const NIGHT_FLOOR = 0.015;
+/** Wind over the sea when the flight's sounding has none, m/s (the global mean over the oceans). */
+export const DEFAULT_SEA_WIND = 7;
+
+const VERTEX = /* glsl */ `
+#include <common>
+#include <logdepthbuf_pars_vertex>
+varying vec2 vUv;
+varying vec3 vNormal;
+varying vec3 vWorld;
+void main() {
+  vUv = uv;
+  vNormal = normalize(mat3(modelMatrix) * normal);
+  vWorld = (modelMatrix * vec4(position, 1.0)).xyz;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  #include <logdepthbuf_vertex>
+}`;
+
+const FRAGMENT = /* glsl */ `
+#include <common>
+#include <logdepthbuf_pars_fragment>
+${AIR_GLSL}
+${EARTH_REFLECTANCE_GLSL}
+uniform sampler2D dayMap;
+uniform sampler2D nightMap;
+uniform sampler2D waterMap;
+uniform vec3 sunWorld;
+uniform vec3 moonWorld;
+uniform vec3 moonDirection;
+uniform vec3 moonIlluminance;
+uniform float slopeVariance;
+uniform vec3 cityLight;
+uniform float exposure;
+varying vec2 vUv;
+varying vec3 vNormal;
+varying vec3 vWorld;
+
+// Water's reflectance at incidence cosine c (Schlick, n = 1.33).
+float fresnelWater(float c) {
+  return 0.02 + 0.98 * pow(1.0 - clamp(c, 0.0, 1.0), 5.0);
+}
+
+// Radiance of the light from direction l glinting off a sea whose facets tilt with Cox and Munk's
+// Gaussian slope distribution, per unit illuminance.
+float glint(vec3 n, vec3 v, vec3 l) {
+  float nl = dot(n, l);
+  float nv = dot(n, v);
+  if (nl <= 0.0 || nv <= 0.0) return 0.0;
+  vec3 h = normalize(l + v);
+  // Facets tilted this far are vanishingly rare; past them, 0 × ∞ at grazing angles is a NaN.
+  float c2 = max(dot(n, h) * dot(n, h), 1e-4);
+  float tan2 = (1.0 - c2) / c2;
+  if (tan2 > 40.0 * slopeVariance) return 0.0;
+  float slopes = exp(-tan2 / slopeVariance) / (PI * slopeVariance);
+  return fresnelWater(dot(v, h)) * slopes / (4.0 * max(nv, 0.01) * c2 * c2);
+}
+
+void main() {
+  #include <logdepthbuf_fragment>
+  vec3 n = normalize(vNormal);
+  vec3 v = normalize(cameraPosition - vWorld);
+  vec3 up = normalize(stretched(vWorld));
+  float muS = dot(up, sunDirection);
+  vec3 sun = sunIlluminance * sunTransmittance(RB, muS);
+  vec3 sky = sunIlluminance * skyIrradiance(RB, muS);
+  vec3 moon = moonIlluminance * sunTransmittance(RB, dot(up, moonDirection));
+  vec3 albedo = earthReflectance(texture2D(dayMap, vUv).rgb);
+  vec3 diffuse = albedo / PI * (sun * max(dot(n, sunWorld), 0.0) + moon * max(dot(n, moonWorld), 0.0) + sky);
+  vec3 c = diffuse;
+  float water = texture2D(waterMap, vUv).r;
+  if (water > 0.0) {
+    // What leaves the water from below, the sky's light reflected (as its mean radiance) and the
+    // glints of the Sun and the Moon.
+    float f = fresnelWater(dot(n, v));
+    vec3 sea = diffuse * (1.0 - f) + f * sky / PI + sun * glint(n, v, sunWorld) + moon * glint(n, v, moonWorld);
+    c = mix(diffuse, sea, water);
+  }
+  float lights = max(dot(texture2D(nightMap, vUv).rgb, vec3(0.2126, 0.7152, 0.0722)) - ${NIGHT_FLOOR}, 0.0) / ${(1 - NIGHT_FLOOR).toFixed(3)};
+  // Street lights come on as the Sun sets (2° up) and are all on by the end of civil twilight.
+  c += cityLight * lights * (1.0 - smoothstep(-0.105, 0.035, dot(up, sunDirection)));
+  gl_FragColor = vec4(min(c * exposure, vec3(6e4)), 1.0);
+}`;
 
 function textureSize(renderer: THREE.WebGLRenderer): number {
   return renderer.capabilities.maxTextureSize >= 8192 && window.devicePixelRatio * window.innerWidth >= 1600
@@ -23,169 +117,120 @@ function textureSize(renderer: THREE.WebGLRenderer): number {
     : 4096;
 }
 
-export function createEarth(renderer: THREE.WebGLRenderer): EarthObjects {
-  const group = new THREE.Group();
-  const loader = new THREE.TextureLoader();
-  const size = textureSize(renderer);
-  const anisotropy = renderer.capabilities.getMaxAnisotropy();
-  const load = (url: string, srgb: boolean) => {
-    const t = loader.load(url);
-    t.anisotropy = anisotropy;
-    if (srgb) t.colorSpace = THREE.SRGBColorSpace;
-    return t;
+export class Earth {
+  readonly group = new THREE.Group();
+  readonly dayMap: THREE.Texture;
+  private readonly nightMap: THREE.Texture;
+  private readonly waterMap: THREE.Texture;
+  private readonly geometry: THREE.BufferGeometry;
+  private readonly globe: THREE.Mesh;
+  private readonly patches: THREE.Mesh[] = [];
+  private readonly exposure: THREE.IUniform<number>;
+  private material: THREE.ShaderMaterial | null = null;
+  private readonly lights = {
+    sunWorld: { value: new THREE.Vector3(1, 0, 0) },
+    moonWorld: { value: new THREE.Vector3(1, 0, 0) },
+    moonDirection: { value: new THREE.Vector3(1, 0, 0) },
+    moonIlluminance: { value: new THREE.Vector3() },
+    slopeVariance: { value: slopeVariance(DEFAULT_SEA_WIND) },
   };
-  const day = load(`/textures/earth-day-${size}.jpg`, true);
-  const night = load(`/textures/earth-night-${size}.jpg`, true);
+  private readonly hidden = new THREE.MeshBasicMaterial({ colorWrite: false });
 
-  // SphereGeometry has its poles on y and longitude −180° at −x; turned about x, its texture lines
-  // up with the Earth-fixed frame (x through 0° longitude, z north). Then flatten to the ellipsoid.
-  const geometry = new THREE.SphereGeometry(R_EQ, 512, 256);
-  geometry.rotateX(Math.PI / 2);
-  geometry.scale(1, 1, 1 - FLATTENING);
+  constructor(renderer: THREE.WebGLRenderer, exposure: THREE.IUniform<number>) {
+    this.exposure = exposure;
+    const loader = new THREE.TextureLoader();
+    const size = textureSize(renderer);
+    const anisotropy = renderer.capabilities.getMaxAnisotropy();
+    const load = (url: string, srgb: boolean) => {
+      const t = loader.load(url);
+      t.anisotropy = anisotropy;
+      if (srgb) t.colorSpace = THREE.SRGBColorSpace;
+      return t;
+    };
+    this.dayMap = load(`/textures/earth-day-${size}.jpg`, true);
+    this.nightMap = load(`/textures/earth-night-${size}.jpg`, true);
+    this.waterMap = load(`/textures/earth-water-${size}.png`, false);
 
-  const sunDir = { value: new THREE.Vector3(1, 0, 0) };
-  const material = new THREE.MeshPhongMaterial({
-    map: day,
-    emissiveMap: night,
-    emissive: new THREE.Color(0xffd9a0),
-    emissiveIntensity: 1.4,
-    shininess: 12,
-    specular: new THREE.Color(0x1a2a3a),
-  });
-  // City lights only on the night side, fading through twilight.
-  material.onBeforeCompile = (shader) => {
-    shader.uniforms.sunDir = sunDir;
-    shader.vertexShader = shader.vertexShader
-      .replace('#include <common>', '#include <common>\nvarying vec3 vEarthNormal;')
-      .replace(
-        '#include <beginnormal_vertex>',
-        '#include <beginnormal_vertex>\nvEarthNormal = normalize(objectNormal);',
-      );
-    shader.fragmentShader = shader.fragmentShader
-      .replace('#include <common>', '#include <common>\nvarying vec3 vEarthNormal;\nuniform vec3 sunDir;')
-      .replace(
-        '#include <emissivemap_fragment>',
-        '#include <emissivemap_fragment>\ntotalEmissiveRadiance *= smoothstep(0.05, -0.2, dot(normalize(vEarthNormal), sunDir));',
-      );
-  };
-  const earth = new THREE.Mesh(geometry, material);
-  group.add(earth);
-
-  // Limb glow: a shell a little above the surface, brightest edge-on and on the lit side.
-  const atmosphere = new THREE.Mesh(
-    new THREE.SphereGeometry(R_EQ * 1.018, 128, 64).rotateX(Math.PI / 2).scale(1, 1, 1 - FLATTENING),
-    new THREE.ShaderMaterial({
-      uniforms: { sunDir },
-      vertexShader: /* glsl */ `
-        #include <common>
-        #include <logdepthbuf_pars_vertex>
-        varying vec3 vNormal;
-        varying vec3 vView;
-        varying vec3 vWorldNormal;
-        void main() {
-          vec4 mv = modelViewMatrix * vec4(position, 1.0);
-          vNormal = normalize(normalMatrix * normal);
-          vView = normalize(-mv.xyz);
-          vWorldNormal = normalize(normal);
-          gl_Position = projectionMatrix * mv;
-          #include <logdepthbuf_vertex>
-        }`,
-      fragmentShader: /* glsl */ `
-        #include <common>
-        #include <logdepthbuf_pars_fragment>
-        uniform vec3 sunDir;
-        varying vec3 vNormal;
-        varying vec3 vView;
-        varying vec3 vWorldNormal;
-        void main() {
-          #include <logdepthbuf_fragment>
-          float rim = 1.0 - abs(dot(vNormal, vView));
-          float glow = pow(rim, 3.5);
-          float lit = smoothstep(-0.35, 0.4, dot(vWorldNormal, sunDir));
-          vec3 color = mix(vec3(0.05, 0.08, 0.2), vec3(0.35, 0.6, 1.0), lit);
-          gl_FragColor = vec4(color * glow * (0.25 + 1.1 * lit), glow * (0.15 + 0.85 * lit));
-        }`,
-      side: THREE.BackSide,
-      transparent: true,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-    }),
-  );
-  group.add(atmosphere);
-
-  // Stars: fixed in the inertial frame, so the caller turns them against Earth's rotation.
-  const count = 6000;
-  const positions = new Float32Array(count * 3);
-  const colors = new Float32Array(count * 3);
-  let seed = 12345;
-  const random = () => {
-    seed = (seed * 1_664_525 + 1_013_904_223) >>> 0;
-    return seed / 4_294_967_296;
-  };
-  for (let i = 0; i < count; i++) {
-    const z = random() * 2 - 1;
-    const phi = random() * Math.PI * 2;
-    const r = Math.sqrt(1 - z * z);
-    const dist = 5e10;
-    positions.set([r * Math.cos(phi) * dist, r * Math.sin(phi) * dist, z * dist], i * 3);
-    const b = 0.35 + 0.65 * random() ** 3;
-    const warm = random();
-    colors.set([b * (0.85 + 0.15 * warm), b * 0.9, b * (1.0 - 0.15 * warm)], i * 3);
+    // SphereGeometry has its poles on y and longitude −180° at −x; turned about x, its texture lines
+    // up with the Earth-fixed frame (x through 0° longitude, z north). Then flatten to the ellipsoid.
+    this.geometry = new THREE.SphereGeometry(R_EQ, 512, 256).rotateX(Math.PI / 2).scale(1, 1, 1 - FLATTENING);
+    this.globe = new THREE.Mesh(this.geometry, this.hidden);
+    this.globe.visible = false;
+    this.group.add(this.globe);
   }
-  const starGeometry = new THREE.BufferGeometry();
-  starGeometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-  starGeometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-  const starMaterial = new THREE.PointsMaterial({
-    size: 1.6,
-    sizeAttenuation: false,
-    vertexColors: true,
-    depthWrite: false,
-    fog: false,
-    transparent: true,
-  });
-  const stars = new THREE.Points(starGeometry, starMaterial);
 
-  const sunLight = new THREE.DirectionalLight(0xffffff, 2.6);
-  group.add(sunLight);
-  group.add(sunLight.target);
+  /** Shades the surface with this air's light; hidden until there is one. */
+  setAir(air: Air | null): void {
+    this.material?.dispose();
+    this.material = null;
+    if (air) {
+      const city = air.blackbody(CITY_KELVIN, new THREE.Vector3());
+      city.multiplyScalar(CITY_LUMINANCE / (0.2126 * city.x + 0.7152 * city.y + 0.0722 * city.z));
+      this.material = new THREE.ShaderMaterial({
+        vertexShader: VERTEX,
+        fragmentShader: FRAGMENT,
+        defines: air.defines,
+        uniforms: {
+          ...air.uniforms,
+          dayMap: { value: this.dayMap },
+          nightMap: { value: this.nightMap },
+          waterMap: { value: this.waterMap },
+          ...this.lights,
+          cityLight: { value: city },
+          exposure: this.exposure,
+        },
+      });
+    }
+    for (const mesh of [this.globe, ...this.patches]) {
+      mesh.material = this.material ?? this.hidden;
+      mesh.visible = this.material !== null;
+    }
+  }
 
-  const patches: THREE.Mesh[] = [];
-  return {
-    group,
-    addPatch: (latDeg, lonDeg, radiusM) => {
-      const patch = new THREE.Mesh(surfacePatch(latDeg, lonDeg, radiusM), material);
-      const centre = geodeticToEcef(latDeg, lonDeg, 0);
-      patch.position.set(centre[0], centre[1], centre[2]);
-      group.add(patch);
-      patches.push(patch);
-      return patch;
-    },
-    clearPatches: () => {
-      for (const p of patches) {
-        p.geometry.dispose();
-        group.remove(p);
-      }
-      patches.length = 0;
-    },
-    stars,
-    starMaterial,
-    sunLight,
-    setSun: (dir) => {
-      sunDir.value.copy(dir);
-      sunLight.position.copy(dir).multiplyScalar(1.5e11);
-    },
-    dispose: () => {
-      for (const p of patches) p.geometry.dispose();
-      geometry.dispose();
-      material.dispose();
-      day.dispose();
-      night.dispose();
-      atmosphere.geometry.dispose();
-      disposeMaterial(atmosphere.material);
-      starGeometry.dispose();
-      disposeMaterial(stars.material);
-    },
-  };
+  /**
+   * Lights the surface: the Sun and the Moon along Earth-fixed unit vectors, the Moon's
+   * illuminance above the air (lux), and the wind over the sea (m/s), which roughens it.
+   */
+  setLights(sun: THREE.Vector3, moon: THREE.Vector3, moonIlluminance: THREE.Vector3, wind: number): void {
+    const u = this.lights;
+    u.sunWorld.value.copy(sun);
+    u.moonWorld.value.copy(moon);
+    stretch(u.moonDirection.value.copy(moon)).normalize();
+    u.moonIlluminance.value.copy(moonIlluminance);
+    u.slopeVariance.value = slopeVariance(wind);
+  }
+
+  /** A high-resolution piece of the surface (see `surfacePatch`) that shares the globe's look. */
+  addPatch(latDeg: number, lonDeg: number, radiusM: number): THREE.Mesh {
+    const patch = new THREE.Mesh(surfacePatch(latDeg, lonDeg, radiusM), this.material ?? this.hidden);
+    patch.visible = this.material !== null;
+    const centre = geodeticToEcef(latDeg, lonDeg, 0);
+    patch.position.set(centre[0], centre[1], centre[2]);
+    this.group.add(patch);
+    this.patches.push(patch);
+    return patch;
+  }
+
+  clearPatches(): void {
+    for (const p of this.patches) {
+      p.geometry.dispose();
+      this.group.remove(p);
+    }
+    this.patches.length = 0;
+  }
+
+  dispose(): void {
+    this.clearPatches();
+    this.geometry.dispose();
+    this.material?.dispose();
+    this.hidden.dispose();
+    for (const t of [this.dayMap, this.nightMap, this.waterMap]) t.dispose();
+  }
+}
+
+/** Mean square slope of the sea surface in wind of `speed` m/s (Cox and Munk 1954, clean surface). */
+export function slopeVariance(speed: number): number {
+  return 0.003 + 0.00512 * Math.max(speed, 0);
 }
 
 /**

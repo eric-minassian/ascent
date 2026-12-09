@@ -18,9 +18,9 @@ export function SceneView() {
     observer.observe(element);
 
     let state = useStore.getState();
-    world.setRun(state.run, state.tracks);
+    world.setRun(state.run, state.tracks, state.sky);
     const unsubscribe = useStore.subscribe((next) => {
-      if (next.run !== state.run) world.setRun(next.run, next.tracks);
+      if (next.run !== state.run || next.sky !== state.sky) world.setRun(next.run, next.tracks, next.sky);
       state = next;
     });
 

@@ -9,14 +9,15 @@ use crate::mission::{
     LaunchSite, MissionSpec, PublishedTimeline, TargetOrbit,
 };
 use crate::vehicle::{
-    DragCurve, ElectricPropulsion, EngineSpec, FairingSpec, FlightProfile, PayloadShape, PayloadSpec, SideBoosterSpec,
-    StageSpec, VehicleSpec,
+    DragCurve, ElectricPropulsion, EngineSpec, FairingSpec, FlightProfile, PayloadShape, PayloadSpec, Propellant,
+    SideBoosterSpec, StageSpec, VehicleSpec,
 };
 use serde::Serialize;
 
 pub fn merlin_1d() -> EngineSpec {
     EngineSpec {
         name: "Merlin 1D".into(),
+        propellant: Propellant::Kerolox,
         // SpaceX: 7,607 kN at sea level and 8,227 kN in vacuum for nine engines.
         thrust_vac: 914_100.0,
         thrust_sl: Some(845_200.0),
@@ -30,6 +31,7 @@ pub fn merlin_1d() -> EngineSpec {
 pub fn merlin_vac() -> EngineSpec {
     EngineSpec {
         name: "Merlin Vacuum".into(),
+        propellant: Propellant::Kerolox,
         thrust_vac: 981_000.0,
         thrust_sl: None,
         isp_vac: 348.0,
@@ -169,6 +171,7 @@ pub fn falcon9_crew() -> VehicleSpec {
 pub fn rd180() -> EngineSpec {
     EngineSpec {
         name: "RD-180".into(),
+        propellant: Propellant::Kerolox,
         // Atlas V user's guide: 3,827 kN at sea level, 4,152 kN in vacuum, 311.3 / 337.8 s.
         thrust_vac: 4_152_000.0,
         thrust_sl: Some(3_827_000.0),
@@ -181,6 +184,7 @@ pub fn rd180() -> EngineSpec {
 pub fn rl10c_1_1() -> EngineSpec {
     EngineSpec {
         name: "RL10C-1-1".into(),
+        propellant: Propellant::Hydrolox,
         // L3Harris: 106.0 kN (23,825 lbf), 453.8 s. It doesn't throttle.
         thrust_vac: 106_000.0,
         thrust_sl: None,
@@ -234,6 +238,7 @@ pub fn gem63(count: u32) -> SideBoosterSpec {
         propellant: 44_531.0,
         engine: EngineSpec {
             name: "GEM 63".into(),
+            propellant: Propellant::Solid,
             thrust_vac: 1_649_600.0,
             // 1.49 m nozzle exit: 178 kN less at sea level.
             thrust_sl: Some(1_472_100.0),
@@ -335,6 +340,7 @@ pub fn atlas_v_551() -> VehicleSpec {
 pub fn be4() -> EngineSpec {
     EngineSpec {
         name: "BE-4".into(),
+        propellant: Propellant::Methalox,
         // Blue Origin and ULA: 550,000 lbf at sea level. Neither publishes Isp: the FAA's New
         // Glenn assessment models the engine at 939 kg/s for 660,000 lbf, 319 s at sea level, and
         // Blue Origin has quoted 340 s in vacuum. That mass flow empties ULA's 481.7 t load (366.5 t
@@ -416,6 +422,7 @@ pub fn gem63xl(count: u32) -> SideBoosterSpec {
         propellant: 48_513.0,
         engine: EngineSpec {
             name: "GEM 63XL".into(),
+            propellant: Propellant::Solid,
             // 463,249 lbf peak.
             thrust_vac: 2_060_600.0,
             // 1.53 m nozzle exit: 187 kN less at sea level.
@@ -695,6 +702,7 @@ pub fn vulcan_vc6l() -> VehicleSpec {
 pub fn be3u(block: NewGlenn) -> EngineSpec {
     EngineSpec {
         name: "BE-3U".into(),
+        propellant: Propellant::Hydrolox,
         thrust_vac: match block {
             NewGlenn::Initial => 778_400.0,
             NewGlenn::Uprated => 889_600.0,
@@ -830,6 +838,7 @@ pub fn new_glenn(block: NewGlenn) -> VehicleSpec {
 pub fn vulcain_2_1() -> EngineSpec {
     EngineSpec {
         name: "Vulcain 2.1".into(),
+        propellant: Propellant::Hydrolox,
         // ESA: 1,371 kN, burning 154 t of LOX and LH2 in 468 s (329 kg/s), which is 424.8 s.
         // Sea-level thrust isn't published. Vulcain 2's nozzle loses 399 kN at sea level (960
         // against 1,359 kN); with four P120Cs at ESA's 3,500 kN that makes the launch kits'
@@ -845,6 +854,7 @@ pub fn vulcain_2_1() -> EngineSpec {
 pub fn vinci() -> EngineSpec {
     EngineSpec {
         name: "Vinci".into(),
+        propellant: Propellant::Hydrolox,
         // The launch kits: 180 kN.
         thrust_vac: 180_000.0,
         thrust_sl: None,
@@ -927,6 +937,7 @@ pub fn p120c(count: u32) -> SideBoosterSpec {
         propellant: 141_634.0,
         engine: EngineSpec {
             name: "P120C".into(),
+            propellant: Propellant::Solid,
             thrust_vac: 4_714_000.0,
             // ESA's 3,500 kN at liftoff, where the curve starts near 4,000 kN in vacuum: a nozzle
             // exit of about 4.9 m².
@@ -1017,6 +1028,7 @@ pub fn ariane64() -> VehicleSpec {
 pub fn le9() -> EngineSpec {
     EngineSpec {
         name: "LE-9".into(),
+        propellant: Propellant::Hydrolox,
         // 150 tf and 422 s in vacuum (JAXA's H3 pages).
         thrust_vac: 1_471_000.0,
         isp_vac: 422.0,
@@ -1033,6 +1045,7 @@ pub fn le9() -> EngineSpec {
 pub fn le5b3() -> EngineSpec {
     EngineSpec {
         name: "LE-5B-3".into(),
+        propellant: Propellant::Hydrolox,
         thrust_vac: 137_000.0,
         isp_vac: 448.0,
         thrust_sl: None,
@@ -1066,6 +1079,7 @@ pub fn srb3(count: u32) -> SideBoosterSpec {
         propellant: 67_200.0,
         engine: EngineSpec {
             name: "SRB-3".into(),
+            propellant: Propellant::Solid,
             thrust_vac: 2_300_000.0,
             // JAXA's 2020 firing of a flight-spec qualification motor at Tanegashima peaked at
             // 2,173 kN: against the 2,300 kN maximum in vacuum, a 1.25 m² nozzle exit.

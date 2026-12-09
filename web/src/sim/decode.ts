@@ -1,6 +1,6 @@
 // Checks on the JSON the simulator hands back, so a mismatch between the Rust and TypeScript types
 // fails loudly at the boundary instead of as undefined values deep in the UI.
-import type { BodyInfo, Catalog, RunInfo, SimEvent, Summary } from './types.ts';
+import type { BodyInfo, Catalog, RunInfo, SimEvent, SkyLayout, Summary } from './types.ts';
 
 type Guard<T> = (value: unknown) => value is T;
 
@@ -21,6 +21,8 @@ const isRunInfo = (v: unknown): v is RunInfo =>
   isNumber(v.duration) &&
   arrayOf(isString)(v.fields) &&
   arrayOf(isNumber)(v.sun) &&
+  isNumber(v.sunDistance) &&
+  arrayOf(arrayOf(isNumber))(v.ephemeris) &&
   arrayOf(isNumber)(v.site);
 
 const BODY_KINDS = new Set(['upper', 'booster', 'sideBooster', 'fairing', 'payload']);
@@ -70,5 +72,17 @@ function decode<T>(text: string, guard: Guard<T>, what: string): T {
   return value;
 }
 
+const isSkyLayout = (v: unknown): v is SkyLayout =>
+  isRecord(v) &&
+  isNumber(v.top) &&
+  isNumber(v.multipleScattering) &&
+  isNumber(v.densitySamples) &&
+  isNumber(v.sunRadius) &&
+  arrayOf(isNumber)(v.transmittance) &&
+  arrayOf(isNumber)(v.irradiance) &&
+  arrayOf(isNumber)(v.sunAt1Au) &&
+  arrayOf(isNumber)(v.blackbodyRange);
+
 export const decodeRun = (text: string): RunResult => decode(text, isRunResult, 'result');
+export const decodeSkyLayout = (text: string): SkyLayout => decode(text, isSkyLayout, 'sky layout');
 export const decodeCatalog = (text: string): Catalog => decode(text, isCatalog, 'catalog');
