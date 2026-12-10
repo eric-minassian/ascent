@@ -228,6 +228,25 @@ test('boosts NG-24’s booster back to LZ-40', async ({ page }) => {
   expect(errors).toEqual([]);
 });
 
+test('flies Falcon Heavy to Roman’s escape orbit and lands both side boosters', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto('/');
+  await expect(page.getByText('Success', { exact: true })).toBeVisible({ timeout: 60_000 });
+  await page.getByRole('tab', { name: 'Mission' }).click();
+  await page.getByLabel('Preset').selectOption('roman');
+  await expect(page.getByLabel('Side boosters')).toHaveValue('return');
+  await page.getByRole('button', { name: 'Simulate' }).click();
+  await page.getByRole('tab', { name: 'Events' }).click();
+  await expect(page.getByRole('button', { name: /Side booster separation/ })).toBeVisible({ timeout: 60_000 });
+  await page.getByRole('tab', { name: 'Summary' }).click();
+  await expect(page.getByText('LZ-2', { exact: true })).toBeVisible();
+  await expect(page.getByText('LZ-40', { exact: true })).toBeVisible();
+  await expect(page.getByText('Landed', { exact: true })).toHaveCount(2);
+  await expect(page.getByText('-0.66 km²/s²')).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
 test('flies Crew Dragon uncovered on top and won’t put a satellite there', async ({ page }) => {
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(e.message));
@@ -289,7 +308,7 @@ test('builds a vehicle in the Design tab, keeps it and flies it', async ({ page 
   await expect(paper).toContainText('Falcon 9 second stage');
 
   await design.getByLabel('Vehicle').fill('Falcon 9 with solids');
-  await design.getByLabel('Motor').selectOption({ label: 'GEM 63XL' });
+  await design.getByLabel('Booster', { exact: true }).selectOption({ label: 'GEM 63XL' });
   await design.getByLabel('Count').fill('4');
   await expect(paper).toContainText('Falcon 9 first stage with 4 × GEM 63XL');
   await design.getByRole('button', { name: 'Simulate' }).click();
@@ -304,7 +323,7 @@ test('builds a vehicle in the Design tab, keeps it and flies it', async ({ page 
   const mission = page.getByRole('tabpanel', { name: 'Mission' });
   await mission.getByLabel('Vehicle').selectOption({ label: 'Falcon 9 with solids' });
   await page.getByRole('tab', { name: 'Design' }).click();
-  await expect(design.getByLabel('Motor')).toHaveValue('1');
+  await expect(design.getByLabel('Booster', { exact: true })).toHaveValue('2');
   await design.getByRole('button', { name: 'Delete vehicle' }).click();
   await page.getByRole('button', { name: 'Delete', exact: true }).click();
   await expect(design.getByLabel('Vehicle')).toHaveValue('Falcon 9');
