@@ -10,7 +10,9 @@ export default defineConfig({
   testDir: 'e2e',
   forbidOnly: !!process.env.CI,
   reporter: process.env.CI ? [['github'], ['list']] : 'list',
-  timeout: 60_000,
+  // Each test flies two or three missions with WebGL drawn in software (SwiftShader): the H3
+  // ones have taken 50-60 s on CI runners.
+  timeout: 90_000,
   use: {
     baseURL,
     storageState: deploymentState(),

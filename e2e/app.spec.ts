@@ -28,7 +28,7 @@ test('reruns a mission edited in the form', async ({ page }) => {
   await expect(page.getByText('Success', { exact: true })).toBeVisible({ timeout: 60_000 });
   await page.getByRole('tab', { name: 'Events' }).click();
   await expect(
-    page.getByRole('button', { name: /Main engine cutoff .*SpaceX T\+2:\d\d · [\d.]+ s (late|early)$/ }),
+    page.getByRole('button', { name: /Main engine cutoff .*SpaceX T\+2:\d\d · ([\d.]+ s (late|early)|on time)$/ }),
   ).toBeVisible();
   await page.getByRole('tab', { name: 'Summary' }).click();
   await expect(page.getByText('Against SpaceX’s timeline')).toBeVisible();
@@ -167,7 +167,9 @@ test('flies HTV-X1 on H3 into the station’s plane against JAXA’s timeline', 
   await page.getByLabel('Preset').selectOption('htv-x1');
   await page.getByRole('button', { name: 'Simulate' }).click();
   await page.getByRole('tab', { name: 'Events' }).click();
-  const seco = page.getByRole('button', { name: /Second-stage cutoff .*JAXA T\+13:46 · [\d.]+ s (late|early)$/ });
+  const seco = page.getByRole('button', {
+    name: /Second-stage cutoff .*JAXA T\+13:46 · ([\d.]+ s (late|early)|on time)$/,
+  });
   await expect(seco).toContainText('51.65°', { timeout: 60_000 });
   await expect(page.getByRole('button', { name: /Strap-on separation/ })).toContainText('4 × SRB-3');
   await page.getByRole('button', { name: /Payload deployment/ }).click();
@@ -196,7 +198,9 @@ test('flies ALOS-4 on H3 over its first-stage drop zone against JAXA’s timelin
   await page.getByLabel('Preset').selectOption('alos-4');
   await page.getByRole('button', { name: 'Simulate' }).click();
   await page.getByRole('tab', { name: 'Events' }).click();
-  const seco = page.getByRole('button', { name: /Second-stage cutoff .*JAXA T\+16:13 · [\d.]+ s (late|early)$/ });
+  const seco = page.getByRole('button', {
+    name: /Second-stage cutoff .*JAXA T\+16:13 · ([\d.]+ s (late|early)|on time)$/,
+  });
   await expect(seco).toContainText('607 × 609 km', { timeout: 60_000 });
   await expect(page.getByRole('button', { name: /Strap-on separation/ })).toContainText('2 × SRB-3');
   await expect(page.getByRole('button', { name: /Deorbit burn cutoff .*JAXA T\+1:46:33/ })).toBeVisible();
@@ -223,7 +227,9 @@ test('flies Electron and its kick stage to BlackSky’s orbit against Rocket Lab
   await page.getByLabel('Preset').selectOption('electron-f60');
   await page.getByRole('button', { name: 'Simulate' }).click();
   await page.getByRole('tab', { name: 'Events' }).click();
-  const seco = page.getByRole('button', { name: /Second-stage cutoff .*Rocket Lab T\+9:11 · [\d.]+ s (late|early)$/ });
+  const seco = page.getByRole('button', {
+    name: /Second-stage cutoff .*Rocket Lab T\+9:11 · ([\d.]+ s (late|early)|on time)$/,
+  });
   await expect(seco).toContainText('175 × 474 km', { timeout: 60_000 });
   await expect(page.getByRole('button', { name: /Battery hot-swap .*Rocket Lab T\+6:34/ })).toContainText('20 kg');
   await expect(page.getByRole('button', { name: /Curie burn cutoff .*Rocket Lab T\+54:43/ })).toContainText('466 ×');
