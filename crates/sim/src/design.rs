@@ -15,6 +15,8 @@ use serde::Serialize;
 /// satellites in a fairing.
 const MOST_ENGINES: u32 = 64;
 const MOST_STRAP_ONS: u32 = 12;
+/// As many stages as any vehicle that has flown (Minotaur V).
+const MOST_STAGES: usize = 5;
 const MOST_SATELLITES: u32 = 1_000;
 
 fn require(ok: bool, problem: impl FnOnce() -> String) -> Result<(), String> {
@@ -108,6 +110,18 @@ fn check_stage(s: &StageSpec) -> Result<(), String> {
         count(n, "vacuum engines", g.count, MOST_ENGINES)?;
         check_engine(&g.engine)?;
     }
+    if let Some(st) = &s.staging {
+        not_negative(n, "separation delay", st.separation_delay)?;
+        not_negative(n, "ignition delay", st.ignition_delay)?;
+        not_negative(n, "separation impulse", st.separation_dv)?;
+    }
+    for j in &s.jettisons {
+        positive(n, &format!("{} mass", j.name), j.mass)?;
+        not_negative(n, &format!("time to {}", j.name), j.after_ignition)?;
+    }
+    require(s.jettisons.iter().map(|j| j.mass).sum::<f64>() < s.dry_mass, || {
+        format!("{n}: it can't drop more than its dry mass")
+    })?;
     check_engine(&s.engine)
 }
 
@@ -196,7 +210,9 @@ fn check_profile(owner: &str, p: &FlightProfile) -> Result<(), String> {
 
 pub fn check_vehicle(v: &VehicleSpec) -> Result<(), String> {
     let n = &v.name;
-    require(!v.stages.is_empty(), || format!("{n} has no stages"))?;
+    require((2..=MOST_STAGES).contains(&v.stages.len()), || {
+        format!("{n} needs from 2 to {MOST_STAGES} stages")
+    })?;
     for s in &v.stages {
         check_stage(s)?;
     }
@@ -211,6 +227,9 @@ pub fn check_vehicle(v: &VehicleSpec) -> Result<(), String> {
     let upper = v.stages.len() - 1;
     require(v.stages[..upper].iter().all(|s| !s.look.nose), || {
         format!("{n}: only the top stage can end in its own nose")
+    })?;
+    require(v.stages[0].jettisons.is_empty(), || {
+        format!("{n}: only stages above the first drop anything partway through their burn")
     })?;
     // The first stage's own flight never lights any: vacuum nozzles can't fire in thick air.
     require(v.stages[..upper].iter().all(|s| s.vacuum_engines.is_none()), || {

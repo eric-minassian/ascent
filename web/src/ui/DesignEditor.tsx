@@ -20,6 +20,7 @@ import type {
   Catalog,
   DesignCheck,
   EngineSpec,
+  Finish,
   PayloadSpec,
   SideBoosterSpec,
   StageLook,
@@ -138,6 +139,7 @@ function StageFields({
   upper,
   flownBack,
   onChange,
+  onRemove,
 }: {
   title: string;
   stage: StageSpec;
@@ -147,6 +149,8 @@ function StageFields({
   /** Built to fly back: grid fins and legs on a booster, flaps on an upper stage. */
   flownBack: boolean;
   onChange: (stage: StageSpec) => void;
+  /** Takes the stage out of the stack, where it can go. */
+  onRemove?: () => void;
 }) {
   const id = useId();
   const vacuumId = useId();
@@ -274,10 +278,9 @@ function StageFields({
                 id={finishId}
                 size="compact"
                 value={look.finish ?? 'paint'}
-                onChange={(e) => setLook({ finish: e.target.value === 'stainless' ? 'stainless' : 'paint' })}
+                onChange={(e) => setLook({ finish: finishOf(e.target.value) })}
               >
-                <NativeSelectOption value="paint">Painted</NativeSelectOption>
-                <NativeSelectOption value="stainless">Bare stainless steel</NativeSelectOption>
+                <FinishOptions steel />
               </NativeSelect>
             </Field>
             {upper && (
@@ -317,6 +320,11 @@ function StageFields({
             )}
           </FieldGroup>
         </FieldSet>
+        {onRemove && (
+          <Button type="button" variant="ghost-destructive" size="xs" className="self-start" onClick={onRemove}>
+            Remove {title.toLowerCase()}
+          </Button>
+        )}
       </FieldGroup>
     </FieldSet>
   );
@@ -372,6 +380,23 @@ function StrapOnFields({
       </FieldGroup>
     </FieldSet>
   );
+}
+
+const FINISHES: { value: Finish; label: string }[] = [
+  { value: 'paint', label: 'Painted' },
+  { value: 'stainless', label: 'Bare stainless steel' },
+  { value: 'carbon', label: 'Carbon composite' },
+];
+
+const finishOf = (value: string): Finish => FINISHES.find((f) => f.value === value)?.value ?? 'paint';
+
+/** The finishes a hull can have; a fairing can't be bare steel. */
+function FinishOptions({ steel = false }: { steel?: boolean }) {
+  return FINISHES.filter((f) => steel || f.value !== 'stainless').map((f) => (
+    <NativeSelectOption key={f.value} value={f.value}>
+      {f.label}
+    </NativeSelectOption>
+  ));
 }
 
 function FairingFields({
@@ -430,6 +455,17 @@ function FairingFields({
               step={0.1}
               onChange={(length) => onChange({ ...fairing, length })}
             />
+            <Field>
+              <FieldLabel htmlFor={`${id}-finish`}>Finish</FieldLabel>
+              <NativeSelect
+                id={`${id}-finish`}
+                size="compact"
+                value={fairing.finish ?? 'paint'}
+                onChange={(e) => onChange({ ...fairing, finish: finishOf(e.target.value) })}
+              >
+                <FinishOptions />
+              </NativeSelect>
+            </Field>
           </div>
         )}
       </FieldGroup>
@@ -593,7 +629,32 @@ function PayloadFields({
   );
 }
 
-const STAGE_TITLES = ['First stage', 'Upper stage'];
+const ORDINALS = ['First', 'Second', 'Third', 'Fourth', 'Fifth'];
+
+/** The first stage, the upper stage on top, and what's between by its place in the stack. */
+function stageTitle(i: number, count: number): string {
+  if (i === count - 1) return 'Upper stage';
+  const nth = ORDINALS[i];
+  return nth ? `${nth} stage` : `Stage ${i + 1}`;
+}
+
+/** Most stages a design stacks: as many as any vehicle that has flown. */
+const MOST_STAGES = 5;
+
+/**
+ * A stage to slot in under the upper stage: a copy of the middle stage already there, or of the
+ * upper stage on a two-stage vehicle (its own nose, flaps and vacuum engines left on top), staging
+ * as the flight program does.
+ */
+function middleStage(vehicle: VehicleSpec): StageSpec {
+  const model = vehicle.stages.length > 2 ? vehicle.stages.at(-2) : vehicle.stages.at(-1);
+  if (!model) throw new Error('a vehicle has stages');
+  const { vacuumEngines: _vacuum, staging: _staging, ...rest } = structuredClone(model);
+  // Named by its place in the stack, unless a stage already goes by that.
+  let n = vehicle.stages.length;
+  while (vehicle.stages.some((s) => s.name === `Stage ${n}`)) n++;
+  return { ...rest, name: `Stage ${n}`, look: { finish: model.look?.finish ?? 'paint' } };
+}
 
 export function DesignEditor() {
   const catalog = useStore((s) => s.catalog);
@@ -614,29 +675,47 @@ export function DesignEditor() {
 
       <OnPaper vehicle={vehicle} payload={payload} />
 
-      {vehicle.stages
-        .map((stage, i) => ({ stage, i, title: STAGE_TITLES[i] ?? `Stage ${i + 1}` }))
-        .map(({ stage, i, title }) => {
-          const upper = i === vehicle.stages.length - 1;
-          return (
-            <StageFields
-              key={title}
-              title={title}
-              stage={stage}
-              engines={catalog.engines}
-              upper={upper}
-              flownBack={upper ? vehicle.upperDescentDrag != null : vehicle.boosterDescentDrag != null}
-              onChange={(next) =>
-                editVehicle((v) => ({
-                  ...v,
-                  stages: v.stages.map((s, j) => (j === i ? next : s)),
-                  // A stage with its own nose carries the payload inside, where no fairing goes.
-                  fairing: upper && next.look?.nose ? null : v.fairing,
-                }))
-              }
-            />
-          );
-        })}
+      {vehicle.stages.map((stage, i, stages) => {
+        const upper = i === stages.length - 1;
+        const title = stageTitle(i, stages.length);
+        return (
+          <StageFields
+            key={title}
+            title={title}
+            stage={stage}
+            engines={catalog.engines}
+            upper={upper}
+            // Only the first stage flies back from the ascent, and only the top one from orbit.
+            flownBack={upper ? vehicle.upperDescentDrag != null : i === 0 && vehicle.boosterDescentDrag != null}
+            onChange={(next) =>
+              editVehicle((v) => ({
+                ...v,
+                stages: v.stages.map((s, j) => (j === i ? next : s)),
+                // A stage with its own nose carries the payload inside, where no fairing goes.
+                fairing: upper && next.look?.nose ? null : v.fairing,
+              }))
+            }
+            onRemove={
+              i > 0 && !upper
+                ? () => editVehicle((v) => ({ ...v, stages: v.stages.filter((_, j) => j !== i) }))
+                : undefined
+            }
+          />
+        );
+      })}
+      {vehicle.stages.length < MOST_STAGES && (
+        <Button
+          type="button"
+          variant="outline"
+          size="xs"
+          className="self-start"
+          onClick={() =>
+            editVehicle((v) => ({ ...v, stages: [...v.stages.slice(0, -1), middleStage(v), ...v.stages.slice(-1)] }))
+          }
+        >
+          Add stage
+        </Button>
+      )}
 
       <StrapOnFields
         current={vehicle.sideBoosters ?? null}

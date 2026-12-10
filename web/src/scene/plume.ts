@@ -100,6 +100,19 @@ const MIXTURES: Record<Propellant, Mixture> = {
     radicals: 0,
     afterburning: [2_340, 1_950],
   },
+  // Nitrogen tetroxide and UDMH at O/F 2.6 (the simulator's ground cloud has the arithmetic): no
+  // soot to speak of, a third of the exhaust water. Less is left to burn in the air than methane's
+  // exhaust leaves, so its sheath is taken as somewhat cooler (an estimate).
+  storable: {
+    molarMass: 0.0249,
+    condensed: 0,
+    soot: 0,
+    alumina: 0,
+    albedo: 0,
+    ice: 8,
+    radicals: 1.5e6,
+    afterburning: [2_300, 1_700],
+  },
 };
 
 const GAS_CONSTANT = 8.314_462;

@@ -161,13 +161,16 @@ pub struct Skirt {
 }
 
 /// Mean molar mass of the chamber gas at the usual mixture ratio, kg/kmol (NASA CEA): kerosene at
-/// O/F 2.3, methane at 3.5, hydrogen at 5.5-6.
+/// O/F 2.3, methane at 3.5, hydrogen at 5.5-6. Nitrogen tetroxide and UDMH at 2.6: carbon to CO,
+/// hydrogen to water and the oxygen left turning CO to CO₂, 8.7 mol of gas from 216 g, as the same
+/// count gives kerosene's.
 fn molar_mass(propellant: Propellant) -> f64 {
     match propellant {
         Propellant::Kerolox => 23.3,
         Propellant::Methalox => 20.5,
         Propellant::Hydrolox => 13.0,
         Propellant::Solid => 28.0,
+        Propellant::Storable => 24.9,
     }
 }
 

@@ -18,6 +18,8 @@ pub enum Propellant {
     Hydrolox,
     /// Aluminized ammonium perchlorate composite.
     Solid,
+    /// Nitrogen tetroxide and a hydrazine (UDMH or MMH): hypergolic, and kept at room temperature.
+    Storable,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -119,8 +121,39 @@ pub struct StageSpec {
     /// relights and lands on. Their nozzles are too large to fire in thick air.
     #[serde(default)]
     pub vacuum_engines: Option<EngineGroup>,
+    /// How it parts from the stage below and lights, where that differs from the flight
+    /// profile's staging. Meaningless on the first stage.
+    #[serde(default)]
+    pub staging: Option<Staging>,
+    /// What it drops partway through its burn, part of its dry mass until then. Not on the
+    /// first stage.
+    #[serde(default)]
+    pub jettisons: Vec<Jettison>,
     #[serde(default)]
     pub look: StageLook,
+}
+
+/// How a stage parts from the one below it and lights.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Staging {
+    /// Cutoff of the stage below to separation, s.
+    pub separation_delay: f64,
+    /// Separation to this stage's ignition, s.
+    pub ignition_delay: f64,
+    /// Separation impulse between the two, m/s (springs or pushers).
+    pub separation_dv: f64,
+}
+
+/// Something a stage drops partway through its burn: Electron's second stage sheds two of its
+/// three batteries once they've run down.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Jettison {
+    pub name: String,
+    pub mass: f64,
+    /// How long after the stage lights it goes, s.
+    pub after_ignition: f64,
 }
 
 /// Engines of one kind and how many there are.
@@ -158,6 +191,8 @@ pub enum Finish {
     Paint,
     /// Bare stainless steel.
     Stainless,
+    /// Carbon-fibre composite under a clear coat, black: Electron's.
+    Carbon,
 }
 
 impl StageSpec {
@@ -320,13 +355,15 @@ pub struct FairingSpec {
     pub mass: f64,
     pub diameter: f64,
     pub length: f64,
-    /// The fairing covers the upper stage too and sits on the first stage (Atlas V's 5-m
-    /// fairing), rather than on top of the upper stage.
+    /// The fairing covers the top stage too and sits on the one below it, rather than on top of
+    /// it: Atlas V's 5-m fairing covers Centaur, Electron's its kick stage.
     #[serde(default)]
     pub encloses_upper_stage: bool,
     /// The halves come down under parafoils to be caught or fished out, rather than falling.
     #[serde(default)]
     pub recovered: bool,
+    #[serde(default)]
+    pub finish: Finish,
 }
 
 /// Drag coefficient against Mach number, on the vehicle's largest cross-section.
@@ -424,13 +461,33 @@ impl VehicleSpec {
     }
 
     pub fn reference_area(&self, payload: &PayloadSpec) -> f64 {
-        let d = self
-            .stages
+        self.reference_area_from(0, payload)
+    }
+
+    /// Cross-section of the stack from stage `base` up, m²: its widest stage or its nose.
+    pub fn reference_area_from(&self, base: usize, payload: &PayloadSpec) -> f64 {
+        let d = self.stages[base..]
             .iter()
             .map(|s| s.diameter)
             .fold(0.0, f64::max)
             .max(self.nose_diameter(payload));
         std::f64::consts::PI * d * d / 4.0
+    }
+
+    /// How stage `k` (from 1) parts from the one below and lights: its own staging, or the
+    /// flight profile's.
+    pub fn staging(&self, k: usize) -> Staging {
+        let p = &self.flight_profile;
+        self.stages[k].staging.unwrap_or(Staging {
+            separation_delay: p.separation_delay,
+            ignition_delay: p.ignition_delay,
+            separation_dv: p.separation_dv,
+        })
+    }
+
+    /// Mass of stages `from..` fuelled, kg.
+    pub fn wet_mass_from(&self, from: usize) -> f64 {
+        self.stages[from..].iter().map(StageSpec::wet_mass).sum()
     }
 }
 

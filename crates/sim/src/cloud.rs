@@ -191,12 +191,40 @@ fn composite() -> Products {
     }
 }
 
+/// Nitrogen tetroxide and UDMH at O/F 2.6, as Proton's and the Long Marches' first stages burn them
+/// (RD-275 at 2.67). (CH₃)₂N₂H₂ + 2 N₂O₄ → 2 CO₂ + 4 H₂O + 3 N₂ takes 3.06, so the air finishes
+/// the fuel-rich rest. Heats of formation (kJ/mol): UDMH(l) +48.3, N₂O₄(l) −19.56; both are loaded
+/// at about 25 °C.
+fn storable() -> Products {
+    let ratio = 2.6;
+    let m_udmh = 0.060_098;
+    let m_n2o4 = 0.092_011;
+    let m_n2 = 0.028_014;
+    let fuel = 1.0 / (1.0 + ratio) / m_udmh;
+    let oxidiser = ratio / (1.0 + ratio) / m_n2o4;
+    let water = 4.0 * fuel * M_WATER;
+    let co2 = 2.0 * fuel * M_CO2;
+    let n2 = (fuel + oxidiser) * m_n2;
+    let formed = co2 / M_CO2 * -393.51e3 + water / M_WATER * -241.83e3;
+    Products {
+        water,
+        gas: co2 + n2,
+        gas_r: co2 * R_CO2 + n2 * R_N2,
+        gas_cp: co2 * CP_CO2 + n2 * CP_N2,
+        alumina: 0.0,
+        soot: 0.0,
+        oxygen: water + co2 + n2 - 1.0,
+        heat: fuel * 48.3e3 + oxidiser * -19.56e3 - formed,
+    }
+}
+
 pub fn products(p: Propellant) -> Products {
     match p {
         Propellant::Kerolox => liquid(&KEROLOX),
         Propellant::Methalox => liquid(&METHALOX),
         Propellant::Hydrolox => liquid(&HYDROLOX),
         Propellant::Solid => composite(),
+        Propellant::Storable => storable(),
     }
 }
 

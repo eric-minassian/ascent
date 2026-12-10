@@ -86,7 +86,7 @@ const isRunInfo = (v: unknown): v is RunInfo =>
   arrayOf(isExhaust)(v.exhausts) &&
   isCloudInfo(v.cloud);
 
-const BODY_KINDS = new Set(['upper', 'booster', 'sideBooster', 'fairing', 'payload']);
+const BODY_KINDS = new Set(['upper', 'booster', 'stage', 'sideBooster', 'fairing', 'payload']);
 
 const isBodyInfo = (v: unknown): v is BodyInfo =>
   isRecord(v) &&

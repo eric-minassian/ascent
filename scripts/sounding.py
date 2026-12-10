@@ -20,6 +20,7 @@ STATIONS = {
     "USM00072250": "Brownsville",
     "FGM00081405": "Cayenne",
     "JAM00047827": "Kagoshima",
+    "NZM00093417": "Paraparaumu",
 }
 # Geopotential to geometric height, with the radius the US Standard Atmosphere uses.
 R0 = 6_356_766.0
@@ -32,11 +33,18 @@ SPACING = 200.0
 
 def release_time(header):
     year, month, day, hour = (int(header[a:b]) for a, b in ((13, 17), (18, 20), (21, 23), (24, 26)))
+    nominal = dt.datetime(year, month, day, 0 if hour == 99 else hour, tzinfo=dt.UTC)
     rel = header[27:31]
-    if rel.strip() and rel[:2] != "99":
-        minute = int(rel[2:]) if rel[2:] != "99" else 0
-        return dt.datetime(year, month, day, int(rel[:2]), minute, tzinfo=dt.UTC)
-    return dt.datetime(year, month, day, 0 if hour == 99 else hour, tzinfo=dt.UTC)
+    if not rel.strip() or rel[:2] == "99":
+        return nominal
+    minute = int(rel[2:]) if rel[2:] != "99" else 0
+    released = nominal.replace(hour=int(rel[:2]), minute=minute)
+    # The header's date is the nominal time's: a sonde sent up at 2315 for 00 UTC went the day before.
+    if released - nominal > dt.timedelta(hours=12):
+        released -= dt.timedelta(days=1)
+    elif nominal - released > dt.timedelta(hours=12):
+        released += dt.timedelta(days=1)
+    return released
 
 
 def field(line, a, b):
