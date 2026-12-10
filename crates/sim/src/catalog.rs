@@ -9,6 +9,7 @@ use crate::mission::{
     LaunchSite, MissionSpec, PublishedTimeline, TargetOrbit,
 };
 use crate::nozzle::Nozzle;
+use crate::skirt::{Film, Skirt, SkirtMaterial};
 use crate::vehicle::{
     DragCurve, ElectricPropulsion, EngineSpec, FairingSpec, FlightProfile, PayloadShape, PayloadSpec, Propellant,
     SideBoosterSpec, StageSpec, VehicleSpec,
@@ -36,6 +37,7 @@ pub fn merlin_1d() -> EngineSpec {
         // Falcon user's guide (2025): 845 kN down to 482 kN at sea level.
         throttle_min: 0.57,
         throttle_max: 1.0,
+        skirt: None,
     }
 }
 
@@ -57,6 +59,22 @@ pub fn merlin_vac() -> EngineSpec {
         // Falcon user's guide (2025): 981 kN down to 626 kN.
         throttle_min: 0.64,
         throttle_max: 1.0,
+        // The niobium-alloy skirt hangs from the regenerative nozzle at 18:1, measured against the
+        // throat in SpaceX's photo of an engine shipped without it, and the gas generator's exhaust
+        // feeds a ring there that lays it along the wall. SpaceX publishes neither the sheet's gauge
+        // (0.8 mm here, as such skirts are rolled) nor that flow: a kerosene gas generator burns a
+        // few percent of the propellant, and the F-1's, which cooled its extension the same way,
+        // left its turbine at about 920 K (1,200 °F).
+        skirt: Some(Skirt {
+            from: 18.0,
+            material: SkirtMaterial::Niobium,
+            thickness: 0.8e-3,
+            film: Some(Film {
+                share: 0.03,
+                temperature: 920.0,
+                specific_heat: 2_300.0,
+            }),
+        }),
     }
 }
 
@@ -206,6 +224,7 @@ pub fn rd180() -> EngineSpec {
         isp_vac: 337.8,
         throttle_min: 0.47,
         throttle_max: 1.0,
+        skirt: None,
     }
 }
 
@@ -228,6 +247,15 @@ pub fn rl10c_1_1() -> EngineSpec {
         isp_vac: 453.8,
         throttle_min: 1.0,
         throttle_max: 1.0,
+        // The RL10B-2's tube-wall nozzle ends at 77:1 (Ellis et al., AIAA 98-3363), and a shortened
+        // version of its carbon-carbon extension (ULA, 2014) runs from there; its thickness isn't
+        // published.
+        skirt: Some(Skirt {
+            from: 77.0,
+            material: SkirtMaterial::CarbonCarbon,
+            thickness: 2e-3,
+            film: None,
+        }),
     }
 }
 
@@ -292,6 +320,7 @@ pub fn gem63(count: u32) -> SideBoosterSpec {
             isp_vac: 276.1,
             throttle_min: 1.0,
             throttle_max: 1.0,
+            skirt: None,
         },
         diameter: 1.6,
         length: 20.1,
@@ -410,6 +439,7 @@ pub fn be4() -> EngineSpec {
         // 40% of this engine's rating.
         throttle_min: 0.4,
         throttle_max: 1.0,
+        skirt: None,
     }
 }
 
@@ -495,6 +525,7 @@ pub fn gem63xl(count: u32) -> SideBoosterSpec {
             isp_vac: 276.5,
             throttle_min: 1.0,
             throttle_max: 1.0,
+            skirt: None,
         },
         diameter: 1.62,
         length: 21.98,
@@ -790,6 +821,7 @@ pub fn be3u(block: NewGlenn) -> EngineSpec {
         // User's guide: 88-100%.
         throttle_min: 0.88,
         throttle_max: 1.0,
+        skirt: None,
     }
 }
 
@@ -942,6 +974,7 @@ pub fn vulcain_2_1() -> EngineSpec {
         isp_vac: 424.8,
         throttle_min: 1.0,
         throttle_max: 1.0,
+        skirt: None,
     }
 }
 
@@ -963,6 +996,15 @@ pub fn vinci() -> EngineSpec {
         isp_vac: 457.2,
         throttle_min: 1.0,
         throttle_max: 1.0,
+        // The extension runs from 22.5:1 (Coperet, IAC-17-C4.1.7): an oxidation-protected
+        // carbon-carbon forward cone, the hotter, then a C/C-SiC aft cone much like it in emissivity
+        // and heat capacity. Its thickness isn't published.
+        skirt: Some(Skirt {
+            from: 22.5,
+            material: SkirtMaterial::CarbonCarbon,
+            thickness: 2e-3,
+            film: None,
+        }),
     }
 }
 
@@ -1055,6 +1097,7 @@ pub fn p120c(count: u32) -> SideBoosterSpec {
             isp_vac: 280.1,
             throttle_min: 1.0,
             throttle_max: 1.0,
+            skirt: None,
         },
         diameter: 3.4,
         // With its nose cone, as Arianespace's launch kits give it.
@@ -1156,6 +1199,7 @@ pub fn le9() -> EngineSpec {
         // Throttles to about 66% near burnout on H3-2x flights; HTV-X1's flew it at full thrust.
         throttle_min: 0.63,
         throttle_max: 1.0,
+        skirt: None,
     }
 }
 
@@ -1177,6 +1221,10 @@ pub fn le5b3() -> EngineSpec {
         thrust_sl: None,
         throttle_min: 1.0,
         throttle_max: 1.0,
+        // Below its dump-cooled tubes the turbine's hydrogen is laid along an uncooled skirt (MHI
+        // Technical Review 35-5, 1998), but neither where that skirt begins nor what it's made of is
+        // published.
+        skirt: None,
     }
 }
 
@@ -1222,6 +1270,7 @@ pub fn srb3(count: u32) -> SideBoosterSpec {
             isp_vac: 283.6,
             throttle_min: 1.0,
             throttle_max: 1.0,
+            skirt: None,
         },
         diameter: 2.5,
         length: 15.0,

@@ -325,6 +325,8 @@ pub struct SimResult {
     pub info: RunInfo,
     pub bodies: Vec<BodyInfo>,
     pub tracks: Vec<Vec<f64>>,
+    /// Each body's skirt temperatures (see `skirt::record`), empty for those without one.
+    pub walls: Vec<Vec<f32>>,
     pub events: Vec<Event>,
     pub summary: Summary,
 }

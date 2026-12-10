@@ -54,6 +54,12 @@ export class SimClient {
   async simulate(mission: MissionSpec): Promise<SimRun> {
     const response = await this.request({ type: 'simulate', mission });
     if (response.type !== 'simulate') throw new Error('Unexpected response');
-    return { mission, ...decodeRun(response.result), tracks: response.tracks, elapsedMs: response.elapsedMs };
+    return {
+      mission,
+      ...decodeRun(response.result),
+      tracks: response.tracks,
+      walls: response.walls,
+      elapsedMs: response.elapsedMs,
+    };
   }
 }

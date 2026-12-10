@@ -3,6 +3,7 @@
 
 use crate::constants::{G0, P_SL};
 use crate::nozzle::{Exhaust, Nozzle};
+use crate::skirt::{Skirt, SkirtView, Wall};
 use serde::{Deserialize, Serialize};
 
 /// What an engine burns, which sets how its exhaust looks.
@@ -38,6 +39,9 @@ pub struct EngineSpec {
     pub throttle_min: f64,
     #[serde(default = "one")]
     pub throttle_max: f64,
+    /// The radiatively cooled section at the bottom of its nozzle, if it has one.
+    #[serde(default)]
+    pub skirt: Option<Skirt>,
 }
 
 fn one() -> f64 {
@@ -74,7 +78,10 @@ impl EngineSpec {
 
     /// What a renderer needs to draw this engine's exhaust.
     pub fn exhaust(&self) -> Exhaust {
-        Exhaust::new(&self.nozzle, self.exit_diameter(), self.thrust_vac)
+        Exhaust {
+            skirt: Wall::new(self).map(|w| SkirtView::new(&w)),
+            ..Exhaust::new(&self.nozzle, self.exit_diameter(), self.thrust_vac)
+        }
     }
 
     pub fn isp_sl(&self) -> f64 {
@@ -475,6 +482,7 @@ mod tests {
             thrust_sl: Some(845_000.0),
             throttle_min: 0.4,
             throttle_max: 1.0,
+            skirt: None,
         };
         assert!((e.thrust(1.0, P_SL) - 845_000.0).abs() < 1e-6);
         assert!((e.thrust(1.0, 0.0) - 914_000.0).abs() < 1e-6);
@@ -531,6 +539,7 @@ mod tests {
                 thrust_sl: None,
                 throttle_min: 1.0,
                 throttle_max: 1.0,
+                skirt: None,
             },
             diameter: 1.6,
             length: 20.0,

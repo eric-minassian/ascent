@@ -17,6 +17,7 @@ pub mod nozzle;
 pub mod optics;
 pub mod orbit;
 pub mod record;
+pub mod skirt;
 pub mod time;
 pub mod vehicle;
 

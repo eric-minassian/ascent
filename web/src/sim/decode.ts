@@ -1,6 +1,6 @@
 // Checks on the JSON the simulator hands back, so a mismatch between the Rust and TypeScript types
 // fails loudly at the boundary instead of as undefined values deep in the UI.
-import type { BodyInfo, Catalog, Exhaust, RunInfo, SimEvent, SkyLayout, Summary } from './types.ts';
+import type { BodyInfo, Catalog, Exhaust, RunInfo, SimEvent, SkirtView, SkyLayout, Summary } from './types.ts';
 
 type Guard<T> = (value: unknown) => value is T;
 
@@ -11,6 +11,15 @@ const arrayOf =
   <T>(item: Guard<T>): Guard<T[]> =>
   (v: unknown): v is T[] =>
     Array.isArray(v) && v.every(item);
+
+const SKIRT_MATERIALS = new Set(['niobium', 'carbonCarbon', 'carbonSiliconCarbide']);
+
+const isSkirtView = (v: unknown): v is SkirtView =>
+  isRecord(v) &&
+  isString(v.material) &&
+  SKIRT_MATERIALS.has(v.material) &&
+  arrayOf(isNumber)(v.stations) &&
+  arrayOf(arrayOf(isNumber))(v.emissivity);
 
 const isExhaust = (v: unknown): v is Exhaust =>
   isRecord(v) &&
@@ -24,7 +33,8 @@ const isExhaust = (v: unknown): v is Exhaust =>
   isNumber(v.chamberTemperature) &&
   isNumber(v.gamma) &&
   isNumber(v.jetStep) &&
-  arrayOf(arrayOf(isNumber))(v.jet);
+  arrayOf(arrayOf(isNumber))(v.jet) &&
+  (v.skirt === null || isSkirtView(v.skirt));
 
 const isRunInfo = (v: unknown): v is RunInfo =>
   isRecord(v) &&

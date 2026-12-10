@@ -21,7 +21,7 @@ export interface SkyTablesMessage {
 
 export type WorkerResponse =
   | { id: number; type: 'catalog'; catalog: string }
-  | { id: number; type: 'simulate'; result: string; tracks: Float64Array[]; elapsedMs: number }
+  | { id: number; type: 'simulate'; result: string; tracks: Float64Array[]; walls: Float32Array[]; elapsedMs: number }
   | { id: number; type: 'sky'; sky: SkyTablesMessage }
   | { id: number; type: 'error'; message: string };
 
@@ -50,7 +50,7 @@ function sky(weather: Sounding | null): SkyTablesMessage {
 }
 
 function transfers(response: WorkerResponse): Transferable[] {
-  if (response.type === 'simulate') return response.tracks.map((t) => t.buffer);
+  if (response.type === 'simulate') return [...response.tracks, ...response.walls].map((t) => t.buffer);
   if (response.type === 'sky') {
     const s = response.sky;
     return [s.transmittance, s.multipleScattering, s.irradiance, s.density, s.pressure, s.blackbody].map(
@@ -67,12 +67,17 @@ function run(request: WorkerRequest): WorkerResponse {
   const result = simulate(JSON.stringify(request.mission));
   try {
     const tracks: Float64Array[] = [];
-    for (let i = 0; i < result.bodyCount(); i++) tracks.push(result.track(i));
+    const walls: Float32Array[] = [];
+    for (let i = 0; i < result.bodyCount(); i++) {
+      tracks.push(result.track(i));
+      walls.push(result.wall(i));
+    }
     return {
       id: request.id,
       type: 'simulate',
       result: result.resultJson(),
       tracks,
+      walls,
       elapsedMs: performance.now() - started,
     };
   } finally {
