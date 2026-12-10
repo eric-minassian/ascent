@@ -378,6 +378,15 @@ pub struct FlightProfile {
     pub fairing_after_ignition: Option<f64>,
     /// Separation impulse between stages, m/s (pushers).
     pub separation_dv: f64,
+    /// How long the first stage's engines run held down on the pad before it's released, s.
+    #[serde(default = "hold_down")]
+    pub hold_down: f64,
+}
+
+/// Liquid first stages run a few seconds on the hold-downs while their engines come up to thrust
+/// and are checked: Falcon 9's three.
+fn hold_down() -> f64 {
+    3.0
 }
 
 impl Default for FlightProfile {
@@ -398,6 +407,7 @@ impl Default for FlightProfile {
             fairing_heating_limit: 1_135.0,
             fairing_after_ignition: None,
             separation_dv: 1.0,
+            hold_down: hold_down(),
         }
     }
 }

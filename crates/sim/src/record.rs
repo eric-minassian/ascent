@@ -1,5 +1,6 @@
 //! What a run produces: a sampled track per body, the events, and a summary.
 
+use crate::cloud::CloudInfo;
 use crate::dynamics::{Diagnostics, Environment, State};
 use crate::frames::{Geodetic, surface_distance, wrap_pi};
 use crate::nozzle::Exhaust;
@@ -320,6 +321,8 @@ pub struct RunInfo {
     pub exhausts: Vec<Exhaust>,
     pub fields: Vec<&'static str>,
     pub duration: f64,
+    /// The ground cloud's layout (its samples are `SimResult::cloud`).
+    pub cloud: CloudInfo,
 }
 
 pub struct SimResult {
@@ -328,6 +331,8 @@ pub struct SimResult {
     pub tracks: Vec<Vec<f64>>,
     /// Each body's skirt temperatures (see `skirt::record`), empty for those without one.
     pub walls: Vec<Vec<f32>>,
+    /// The ground cloud, sample by sample, lump by lump (see `cloud::CLOUD_FIELDS`).
+    pub cloud: Vec<f32>,
     pub events: Vec<Event>,
     pub summary: Summary,
 }

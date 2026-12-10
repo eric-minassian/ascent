@@ -6,7 +6,7 @@
 use crate::atmosphere::Sounding;
 use crate::mission::{
     BoosterRecovery, BurnGoal, BurnPlan, BurnTrigger, EntryBurn, GroundPoint, LandingIgnition, LandingTarget,
-    LaunchSite, MissionSpec, PublishedTimeline, TargetOrbit,
+    LaunchSite, MissionSpec, Pad, PublishedTimeline, TargetOrbit, TrenchExit, Water, WaterInto,
 };
 use crate::nozzle::Nozzle;
 use crate::skirt::{Film, Skirt, SkirtMaterial};
@@ -173,6 +173,8 @@ pub fn falcon9() -> VehicleSpec {
             fairing_heating_limit: 1_135.0,
             fairing_after_ignition: None,
             separation_dv: 1.5,
+            // Merlin ignition at T−3 s, liftoff at T−0 (SpaceX countdowns).
+            hold_down: 3.0,
         },
     }
 }
@@ -408,6 +410,8 @@ pub fn atlas_v_551() -> VehicleSpec {
             fairing_heating_limit: 1_135.0,
             fairing_after_ignition: None,
             separation_dv: 1.0,
+            // RD-180 ignition at T−2.7 s (ULA countdowns), liftoff once the solids lit at T−0 lift it.
+            hold_down: 2.7 + gem63(5).lit_before_liftoff,
         },
     }
 }
@@ -651,6 +655,8 @@ pub fn vulcan(solids: u32, centaur: CentaurV, long_fairing: bool) -> VehicleSpec
             // ULA's timelines: 8 s after Centaur ignition on every flight.
             fairing_after_ignition: Some(8.0),
             separation_dv: 1.0,
+            // BE-4 start at T−5 s (ULA countdowns), liftoff once the solids lit at T−0 lift it.
+            hold_down: 5.0 + gem63xl(solids).lit_before_liftoff,
         },
     }
 }
@@ -709,6 +715,23 @@ pub fn slc40() -> LaunchSite {
         lat: 28.561_857,
         lon: -80.577_366,
         alt: 0.0,
+        pad: Pad {
+            // The mount stands over the Titan-era concrete diverter, which SpaceX lined with
+            // water-cooled steel pipes in 2017. The opening and the drop to the diverter (8–12 m)
+            // are estimates.
+            opening: Some(10.0),
+            depth: 10.0,
+            // A covered duct running east (imagery: about 18 m wide, ending 22 m out); its height
+            // is an estimate.
+            exits: vec![exit(90.0, 22.0, 18.0, 7.5, 1.0)],
+            // No more than 379 m³ a launch (FAA's 2025 draft EA). Deck water from T−7 s, the
+            // diverter's heavy flow from ignition; the rates are estimates that put about 70% of
+            // that through these minutes, the rest wetting the pad beforehand.
+            water: vec![
+                water(WaterInto::Deck, 3_000.0, -7.0, 20.0),
+                water(WaterInto::Trench, 8_000.0, -3.0, 20.0),
+            ],
+        },
     }
 }
 
@@ -719,6 +742,19 @@ pub fn lc39a() -> LaunchSite {
         lat: 28.608_389,
         lon: -80.604_333,
         alt: 0.0,
+        pad: Pad {
+            // The Shuttle-era trench, 17.7 m wide and 12.8 m deep (NASA's LC-39 fact sheet),
+            // roofed over; the exhaust drops through an opening under the mount (estimated) and
+            // leaves by the north portal. The south half lies under the erector's ramp.
+            opening: Some(10.0),
+            depth: 12.0,
+            exits: vec![exit(0.0, 58.0, 17.7, 12.8, 1.0)],
+            // Falcon's flows here are unpublished: taken as SLC-40's.
+            water: vec![
+                water(WaterInto::Deck, 3_000.0, -7.0, 20.0),
+                water(WaterInto::Trench, 8_000.0, -3.0, 20.0),
+            ],
+        },
     }
 }
 
@@ -729,6 +765,21 @@ pub fn slc4e() -> LaunchSite {
         lat: 34.632_093,
         lon: -120.610_829,
         alt: 0.0,
+        pad: Pad {
+            // A flame bucket under the mount, pre-filled with water, into a concrete duct south
+            // toward Spring Canyon (imagery: 11 m wide, covered to about 37 m). The opening, the
+            // drop and the duct's height are estimates.
+            opening: Some(10.0),
+            depth: 10.0,
+            exits: vec![exit(182.0, 37.0, 11.0, 7.0, 1.0)],
+            // 416–435 m³ a launch, a third to a half of it vaporised (Central Coast Water Board,
+            // 2026), from towers spraying into the exhaust and the bucket; the rates are estimates
+            // that put about 70% of it through these minutes, as at SLC-40.
+            water: vec![
+                water(WaterInto::Deck, 3_500.0, -7.0, 20.0),
+                water(WaterInto::Trench, 9_000.0, -3.0, 20.0),
+            ],
+        },
     }
 }
 
@@ -739,6 +790,21 @@ pub fn slc41() -> LaunchSite {
         lat: 28.583_468,
         lon: -80.582_876,
         alt: 0.0,
+        pad: Pad {
+            // The launch platform's opening (about 10 m on Vulcan's, 8 m on Atlas's, both
+            // estimated) over a flame bucket in the Titan-era duct, which runs east to a portal
+            // about 38 m out and 16 m wide (imagery); its height and the drop are estimates.
+            opening: Some(10.0),
+            depth: 12.5,
+            exits: vec![exit(92.0, 38.0, 16.0, 7.5, 1.0)],
+            // The acoustic suppression system injects water into the plume over the pad, more
+            // into the duct, from just before ignition. ULA's same-design SLC-3E uses 651 m³ for
+            // Atlas V and 680 m³ for Vulcan; the rates and times are estimates.
+            water: vec![
+                water(WaterInto::Deck, 8_000.0, -8.0, 25.0),
+                water(WaterInto::Trench, 4_000.0, -8.0, 25.0),
+            ],
+        },
     }
 }
 
@@ -749,6 +815,20 @@ pub fn lc36() -> LaunchSite {
         lat: 28.470_6,
         lon: -80.538_1,
         alt: 0.0,
+        pad: Pad {
+            // A one-sided trench sending the plume and the water north-east (FAA's 2026 draft
+            // EA); its opening, depth and portal are estimated from imagery.
+            opening: Some(14.0),
+            depth: 15.0,
+            exits: vec![exit(40.0, 32.0, 25.0, 11.0, 1.0)],
+            // Up to 3,785 m³ a launch, about 90% of it to steam (Florida DEP permit FLAB07454), on
+            // from T−30 s (NASA's ESCAPADE timeline), from nozzles at the base of the mount aimed
+            // at the engines and plume. About 52 m³/s at the peak, from an unverified source.
+            water: vec![
+                water(WaterInto::Deck, 30_000.0, -30.0, 20.0),
+                water(WaterInto::Trench, 22_000.0, -30.0, 20.0),
+            ],
+        },
     }
 }
 
@@ -760,6 +840,22 @@ pub fn ela4() -> LaunchSite {
         lat: 5.262_58,
         lon: -52.790_74,
         alt: 0.0,
+        pad: Pad {
+            // A wedge deflector 21 m under Vulcain's exit splits the jet into two ducts, each
+            // 16 m wide and 20 m high at its portal 90 m out, east and west (CNES's ELA-4 permit
+            // application). The launch table's opening is about 11 m.
+            opening: Some(11.0),
+            depth: 21.0,
+            exits: vec![exit(70.0, 90.0, 16.0, 20.0, 0.5), exit(250.0, 90.0, 16.0, 20.0, 0.5)],
+            // CNES and ESA: 16 m³/s into the ducts from T−8 s, and a 30 m³/s carpet over the table
+            // from liftoff, about 625 m³ in 20 s; the mast and deflector spray from T−30 s at an
+            // estimated 2 m³/s.
+            water: vec![
+                water(WaterInto::Trench, 16_000.0, -8.0, 12.0),
+                water(WaterInto::Deck, 30_000.0, 0.0, 20.0),
+                water(WaterInto::Trench, 2_000.0, -30.0, 20.0),
+            ],
+        },
     }
 }
 
@@ -771,7 +867,37 @@ pub fn tnsc_lp2() -> LaunchSite {
         lat: 30.4009,
         lon: 130.9754,
         alt: 0.0,
+        pad: Pad {
+            // ML5's single opening for every jet (an estimated 13.5 m) over a one-sided deflector
+            // turning the exhaust into a tunnel south-east to a portal about 32 m out, then an
+            // open trench to the sea (GSI terrain); the drop and the portal are estimates.
+            opening: Some(13.5),
+            depth: 19.0,
+            exits: vec![exit(135.0, 32.0, 17.0, 13.0, 1.0)],
+            // JAXA: the water curtain from X−35 s and the deflector's cooling, rated 3.3 m³/s,
+            // from X−33 s; the tunnel's injection and the curtain's rate are estimates. None on
+            // the launcher.
+            water: vec![
+                water(WaterInto::Trench, 3_300.0, -33.0, 15.0),
+                water(WaterInto::Trench, 2_500.0, -33.0, 15.0),
+                water(WaterInto::Deck, 600.0, -35.0, 15.0),
+            ],
+        },
     }
+}
+
+fn exit(azimuth_deg: f64, distance: f64, width: f64, height: f64, share: f64) -> TrenchExit {
+    TrenchExit {
+        azimuth_deg,
+        distance,
+        width,
+        height,
+        share,
+    }
+}
+
+fn water(into: WaterInto, rate: f64, start: f64, end: f64) -> Water {
+    Water { into, rate, start, end }
 }
 
 pub fn sites() -> Vec<LaunchSite> {
@@ -949,6 +1075,8 @@ pub fn new_glenn(block: NewGlenn) -> VehicleSpec {
             fairing_heating_limit: 1_009.0,
             fairing_after_ignition: None,
             separation_dv: 1.0,
+            // BE-4 ignition at T−5.6 s, liftoff at T−0 (NASA's ESCAPADE timeline).
+            hold_down: 5.6,
         },
     }
 }
@@ -1173,6 +1301,8 @@ pub fn ariane64() -> VehicleSpec {
             fairing_heating_limit: 1_135.0,
             fairing_after_ignition: None,
             separation_dv: 1.0,
+            // Vulcain 2.1 ignition 7 s before the boosters light and lift it (CNES).
+            hold_down: 7.0,
         },
     }
 }
@@ -1393,6 +1523,8 @@ pub fn h3(solids: u32, fairing: H3Fairing) -> VehicleSpec {
             fairing_heating_limit: 85.0,
             fairing_after_ignition: None,
             separation_dv: 1.0,
+            // LE-9 ignition at X−6.3 s, liftoff at X−0 (JAXA).
+            hold_down: 6.3,
         },
     }
 }

@@ -195,12 +195,16 @@ export interface BurnPlan {
   throttle: number;
 }
 
-/** A radiosonde release: levels are [altitude m, temperature K, pressure Pa], winds [altitude m, east m/s, north m/s]. */
+/**
+ * A radiosonde release: levels are [altitude m, temperature K, pressure Pa], winds [altitude m,
+ * east m/s, north m/s], dew points [altitude m, K] (absent from missions exported before they were).
+ */
 export interface Sounding {
   station: string;
   released: string;
   levels: [number, number, number][];
   winds: [number, number, number][];
+  dewpoints?: [number, number][];
 }
 
 export interface MissionSpec {

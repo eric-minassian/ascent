@@ -1,5 +1,5 @@
 """Picks the radiosonde sounding nearest a launch from an IGRA2 station file and writes it as a
-mission's weather (crates/sim/data/weather/<mission>.json).
+mission's weather, with the dew point wherever the sonde measured humidity (crates/sim/data/weather/<mission>.json).
 
     unzip -p USM00074794-data.txt.zip | python3 scripts/sounding.py 2025-11-13T20:55:01Z > out.json
 
@@ -56,6 +56,8 @@ def soundings(lines):
                     "p": field(line, 9, 15),
                     "z": field(line, 16, 21),
                     "t": field(line, 22, 27),
+                    "rh": field(line, 28, 33),
+                    "dpdp": field(line, 34, 39),
                     "dir": field(line, 40, 45),
                     "speed": field(line, 46, 51),
                 }
@@ -90,6 +92,19 @@ def geopotential(rows):
     return out
 
 
+def dewpoint(r):
+    """Dew point, K, from the dewpoint depression or, without one, the relative humidity (over
+    water, Magnus–Tetens with Alduchov & Eskridge's coefficients)."""
+    t = r["t"] / 10
+    if r["dpdp"] is not None:
+        return t - r["dpdp"] / 10 + 273.15
+    if r["rh"] is not None and r["rh"] > 0:
+        a, b = 17.625, 243.04
+        g = math.log(r["rh"] / 1000) + a * t / (b + t)
+        return b * g / (a - g) + 273.15
+    return None
+
+
 def convert(snd):
     def geometric(h):
         return R0 * h / (R0 - h)
@@ -104,6 +119,15 @@ def convert(snd):
             if l1 <= lp <= l0:
                 return z0 + (z1 - z0) * (lp - l0) / (l1 - l0)
         return None
+
+    humidity = []
+    for r in snd["rows"]:
+        if not r["p"] or r["t"] is None:
+            continue
+        td = dewpoint(r)
+        z = height_at(r["p"])
+        if td is not None and z is not None:
+            humidity.append((z, round(td, 2)))
 
     winds = []
     for r in snd["rows"]:
@@ -120,6 +144,7 @@ def convert(snd):
         "released": snd["released"].strftime("%Y-%m-%dT%H:%MZ"),
         "levels": [[round(z, 1), round(t, 2), round(p, 1)] for z, t, p in thermo],
         "winds": [[round(z, 1), u, v] for z, u, v in thin(winds)],
+        "dewpoints": [[round(z, 1), td] for z, td in thin(humidity)],
     }
 
 

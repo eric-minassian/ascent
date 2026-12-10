@@ -3,6 +3,7 @@
 //! strap-ons, fairing halves and every satellite.
 
 use crate::atmosphere::Atmosphere;
+use crate::cloud;
 use crate::constants::{G0, MU_EARTH, OMEGA_EARTH, R_EQ};
 use crate::dynamics::{self, BodyConfig, Command, Environment, State, Steering, StrapOns, evaluate, local_frame, rk4};
 use crate::frames::{
@@ -19,7 +20,7 @@ use crate::record::{
 };
 use crate::skirt::{self, Wall};
 use crate::time::Epoch;
-use crate::vehicle::{DragCurve, FairingSpec, PayloadShape, PayloadSpec};
+use crate::vehicle::{DragCurve, FairingSpec, PayloadShape, PayloadSpec, Propellant};
 use glam::DVec3;
 use std::cell::Cell;
 use std::f64::consts::PI;
@@ -41,6 +42,9 @@ const GUIDANCE_CYCLE: f64 = 2.0;
 const GUIDANCE_FREEZE: f64 = 12.0;
 /// Upper stage and debris below this height are taken to break up on re-entry, m.
 const REENTRY_ALT: f64 = 80_000.0;
+/// The exhaust column is followed to `cloud::COLUMN_TOP`, or this long after liftoff for a vehicle
+/// that never gets there, s.
+const CLOUD_SOURCE_END: f64 = 300.0;
 
 pub fn simulate(m: &MissionSpec) -> Result<SimResult, String> {
     Plan::new(m)?.run()
@@ -809,7 +813,8 @@ impl<'m> Plan<'m> {
             record(&self.env, &mut out.tracks[upper], &cfg, &cmd, t, &state);
         }
         out.end(upper, PAD_ABORT_END, "Pad abort");
-        let mut result = self.finish(out);
+        // The engines light at t = 0 here, so no hold-down before it.
+        let mut result = self.finish(out, 0.0);
         // Nothing flew: no dynamic pressure but the wind's, and the pad, not the engines, holds it up.
         result.summary.max_q = None;
         result.summary.max_accel_g = None;
@@ -1163,7 +1168,7 @@ impl<'m> Plan<'m> {
             out.summary.outcome = "failure".into();
             out.summary.warnings.push(f.clone());
             out.end(upper, st1.t, f);
-            return Ok(self.finish(out));
+            return Ok(self.finish(out, self.m.vehicle.flight_profile.hold_down));
         }
 
         // Main engine cutoff, then the stack coasts briefly before separating.
@@ -1744,10 +1749,123 @@ impl<'m> Plan<'m> {
                 Spawn::Payloads(releases) => self.fly_payloads(&mut out, upper, &releases),
             }
         }
-        self.finish(out)
+        self.finish(out, self.m.vehicle.flight_profile.hold_down)
     }
 
-    fn finish(&self, mut out: Output) -> SimResult {
+    /// What the first stage and strap-ons burn while the exhaust could still reach the ground:
+    /// `hold_down` s held on the pad, then the stack's track until it's well clear.
+    fn firings(&self, track: &Track, hold_down: f64) -> Vec<cloud::Firing> {
+        let v = &self.m.vehicle;
+        let s1 = &v.stages[0];
+        let sb = v.side_boosters.as_ref();
+        let site = self.m.site.clone();
+        let ground = self.env.atmosphere.at(site.alt).pressure;
+        let core_exit = s1.engine.exit_diameter() * (s1.engine.nozzle.chambers.max(1) as f64).sqrt();
+        let side_exit = sb.map_or(0.0, |b| {
+            b.engine.exit_diameter() * (b.engine.nozzle.chambers.max(1) as f64).sqrt()
+        });
+        let firing = |t: f64, at: [DVec3; 3], engines: f64, throttle: f64, strap: f64, thrust: f64| {
+            let mut flows = Vec::new();
+            if engines > 0.0 && throttle > 0.0 {
+                flows.push((s1.engine.propellant, engines * throttle * s1.engine.mass_flow()));
+            }
+            let lit = sb.filter(|_| strap > 0.0);
+            if let Some(b) = lit {
+                flows.push((b.engine.propellant, b.count as f64 * strap * b.engine.mass_flow()));
+            }
+            let side = lit.map_or(0.0, |b| b.count as f64 * side_exit * side_exit);
+            let [position, axis, velocity] = at;
+            cloud::Firing {
+                t,
+                position,
+                axis,
+                velocity,
+                flows,
+                thrust,
+                exit_diameter: (engines * core_exit * core_exit + side).sqrt(),
+            }
+        };
+        let mut out = Vec::new();
+        let steps = (hold_down / cloud::RELEASE).round() as usize;
+        for i in 0..steps {
+            let t = -hold_down + i as f64 * cloud::RELEASE;
+            let n = s1.engine_count as f64;
+            let mut thrust = n * s1.engine.thrust(s1.engine.throttle_max, ground);
+            let strap = sb.map_or(0.0, |b| {
+                if t >= -b.lit_before_liftoff {
+                    let level = b.burn_curve().level(0.0);
+                    thrust += b.count as f64 * b.engine.thrust(level, ground);
+                    level
+                } else {
+                    0.0
+                }
+            });
+            let standing = [DVec3::ZERO, DVec3::Z, DVec3::ZERO];
+            out.push(firing(t, standing, n, s1.engine.throttle_max, strap, thrust));
+        }
+        let f = |name| field(name);
+        let (ft, flat, flon, falt) = (f("t"), f("lat"), f("lon"), f("alt"));
+        let (fe, fth, fs, fthrust) = (f("engines"), f("throttle"), f("strapOn"), f("thrust"));
+        let columns = |names: [&'static str; 3]| names.map(field);
+        let (fr, fv, fa) = (
+            columns(["x", "y", "z"]),
+            columns(["vx", "vy", "vz"]),
+            columns(["ax", "ay", "az"]),
+        );
+        let vec = |i: usize, c: [usize; 3]| DVec3::new(track.get(i, c[0]), track.get(i, c[1]), track.get(i, c[2]));
+        let metres = R_EQ * PI / 180.0;
+        for i in 0..track.len() {
+            let up = track.get(i, falt) - site.alt;
+            let t = track.get(i, ft);
+            if up > cloud::COLUMN_TOP || t > CLOUD_SOURCE_END {
+                break;
+            }
+            let (lat, lon) = (track.get(i, flat), track.get(i, flon));
+            let position = DVec3::new(
+                (lon - site.lon) * metres * site.lat.to_radians().cos(),
+                (lat - site.lat) * metres,
+                up,
+            );
+            // The axis and the velocity over the ground in the local east, north and up.
+            let theta = self.env.theta(t);
+            let (east, north, zenith) = enu_basis(lat.to_radians(), lon.to_radians());
+            let local = |v: DVec3| {
+                let e = eci_to_ecef(v, theta);
+                DVec3::new(e.dot(east), e.dot(north), e.dot(zenith))
+            };
+            let axis = local(vec(i, fa)).normalize_or(DVec3::Z);
+            let velocity = local(relative_velocity(vec(i, fr), vec(i, fv)));
+            out.push(firing(
+                t,
+                [position, axis, velocity],
+                track.get(i, fe),
+                track.get(i, fth),
+                track.get(i, fs),
+                track.get(i, fthrust),
+            ));
+        }
+        out
+    }
+
+    /// Share of the exhaust's heat the plume radiates away before it mixes: what solid motors'
+    /// glowing alumina loses against the gas alone (see `cloud::RADIATED`).
+    fn radiated(&self, firings: &[cloud::Firing]) -> f64 {
+        let (mut solid, mut all) = (0.0, 0.0);
+        for f in firings {
+            for &(p, flow) in &f.flows {
+                all += flow;
+                if p == Propellant::Solid {
+                    solid += flow;
+                }
+            }
+        }
+        if all <= 0.0 {
+            return cloud::RADIATED_GAS;
+        }
+        cloud::RADIATED_GAS + (cloud::RADIATED_SOLID - cloud::RADIATED_GAS) * solid / all
+    }
+
+    fn finish(&self, mut out: Output, hold_down: f64) -> SimResult {
         // Max-Q and peak acceleration over the ascent, from the upper stage's track.
         let tr = &out.tracks[0];
         let (qf, af, tf, hf, mf) = (field("q"), field("accel"), field("t"), field("alt"), field("mach"));
@@ -1836,6 +1954,15 @@ impl<'m> Plan<'m> {
             .map(|s| &s.engine)
             .chain(v.side_boosters.iter().map(|b| &b.engine));
         let skirts: Vec<_> = engines.map(Wall::new).collect();
+        let firings = self.firings(&out.tracks[0], hold_down);
+        let radiated = self.radiated(&firings);
+        let ground_cloud = cloud::simulate(
+            &self.env.atmosphere,
+            &self.m.site.pad,
+            self.m.site.alt,
+            &firings,
+            radiated,
+        );
         let walls = out
             .bodies
             .iter()
@@ -1863,10 +1990,12 @@ impl<'m> Plan<'m> {
                     .collect(),
                 fields: FIELDS.to_vec(),
                 duration,
+                cloud: ground_cloud.info,
             },
             bodies: out.bodies,
             tracks: out.tracks.into_iter().map(|t| t.data).collect(),
             walls,
+            cloud: ground_cloud.data,
             events: out.events,
             summary: out.summary,
         }
@@ -2732,10 +2861,33 @@ mod tests {
         simulate(&m).expect("simulates")
     }
 
+    /// A cloud that's all there, stays over the range, and is white with the deluge's spray and
+    /// steam at liftoff.
+    fn leaves_a_ground_cloud(m: &MissionSpec, r: &SimResult) {
+        let c = &r.info.cloud;
+        let n = cloud::CLOUD_FIELDS.len();
+        assert!(c.lumps > 0, "{} has a cloud", m.id);
+        assert_eq!(r.cloud.len(), c.lumps * c.times.len() * n, "{}", m.id);
+        assert!(r.cloud.iter().all(|v| v.is_finite()), "{} cloud is finite", m.id);
+        let mut white = false;
+        for (k, &t) in c.times.iter().enumerate() {
+            for l in r.cloud[k * c.lumps * n..(k + 1) * c.lumps * n].chunks(n) {
+                if l[6] <= 0.0 {
+                    continue;
+                }
+                assert!(l[2].max(l[5]) < 30_000.0, "{} lump at {} m", m.id, l[2]);
+                assert!(l[0].hypot(l[1]) < 100_000.0, "{} lump {} m out", m.id, l[0].hypot(l[1]));
+                white |= t < 30.0 && l[7] + l[8] > 2e-3 && l[2] < 1_000.0;
+            }
+        }
+        assert!(white, "{} is white at liftoff", m.id);
+    }
+
     #[test]
     fn every_preset_reaches_its_orbit_and_recovers_what_it_should() {
         for m in catalog::missions() {
             let r = simulate(&m).expect("simulates");
+            leaves_a_ground_cloud(&m, &r);
             let s = &r.summary;
             let ins = s.insertion.as_ref().expect("reaches orbit");
             let o = &m.orbit;
