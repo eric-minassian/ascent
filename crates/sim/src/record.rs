@@ -220,7 +220,11 @@ pub struct Snapshot {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Landing {
+    /// The body that landed.
+    pub booster: String,
     pub target: String,
+    /// On a drone ship rather than a landing zone.
+    pub ship: bool,
     pub lat: f64,
     pub lon: f64,
     pub downrange_km: f64,
@@ -260,6 +264,8 @@ pub struct Summary {
     pub deploy_c3: Option<f64>,
     pub deploy_time: Option<f64>,
     pub landing: Option<Landing>,
+    /// The strap-ons flown back, in order.
+    pub side_landings: Vec<Landing>,
     pub upper_prop_at_seco: Option<f64>,
     /// The sounding flown through; none for the standard atmosphere.
     pub weather: Option<Weather>,

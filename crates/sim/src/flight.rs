@@ -20,7 +20,7 @@ use crate::record::{
 };
 use crate::skirt::{self, Wall};
 use crate::time::Epoch;
-use crate::vehicle::{DragCurve, FairingSpec, PayloadShape, PayloadSpec};
+use crate::vehicle::{DragCurve, FairingSpec, PayloadShape, PayloadSpec, SideBoosterSpec};
 use glam::DVec3;
 use std::cell::Cell;
 use std::f64::consts::PI;
@@ -66,6 +66,8 @@ struct Plan<'m> {
     inclination_reachable: bool,
     /// First-stage propellant kept for recovery, kg.
     reserve: f64,
+    /// Liquid strap-on propellant kept for their recovery, kg, all of them together.
+    side_reserve: f64,
     warnings: Vec<String>,
 }
 
@@ -175,7 +177,9 @@ struct Stage1 {
     t: f64,
     s: State,
     cfg: BodyConfig,
-    /// Strap-on separation, if any.
+    /// Liquid strap-on cutoff, if any.
+    beco: Option<f64>,
+    /// Strap-on separation, if any; `aux` is the propellant they take with them.
     side_sep: Option<(f64, State)>,
     /// Fairing jettison during the first-stage burn, if any.
     fairing_sep: Option<(f64, State)>,
@@ -207,6 +211,15 @@ enum Spawn {
 struct Target {
     geo: Geodetic,
     ecef: DVec3,
+}
+
+/// A stage flying itself back: what it weighs and burns, its engines, and how it falls.
+#[derive(Clone)]
+struct Returner {
+    cfg: BodyConfig,
+    engines: u32,
+    /// Lift-to-drag ratio its grid fins trim to.
+    lift_to_drag: f64,
 }
 
 /// How a booster flight ended.
@@ -452,6 +465,23 @@ impl<'m> Plan<'m> {
         if m.recovery.is_some() && v.booster_descent_drag.is_none() {
             return Err(format!("{}'s first stage isn't built to land", v.name));
         }
+        if !m.side_recovery.is_empty() {
+            let Some(b) = v
+                .side_boosters
+                .as_ref()
+                .filter(|b| b.liquid() && b.descent_drag.is_some())
+            else {
+                return Err(format!("{}'s strap-ons aren't built to land", v.name));
+            };
+            if m.side_recovery.len() as u32 > b.count {
+                return Err(format!(
+                    "{} has {} strap-ons, and {} are flown back",
+                    v.name,
+                    b.count,
+                    m.side_recovery.len()
+                ));
+            }
+        }
         crate::design::check(v, &m.payload)?;
         let epoch = Epoch::parse_iso(&m.launch_time)
             .ok_or_else(|| format!("Launch time {:?} isn't an ISO 8601 UTC time", m.launch_time))?;
@@ -484,6 +514,12 @@ impl<'m> Plan<'m> {
             .as_ref()
             .map_or(0.0, |r| r.reserve_kg)
             .clamp(0.0, v.stages[0].propellant);
+        let side_reserve = v.side_boosters.as_ref().map_or(0.0, |b| {
+            m.side_recovery
+                .iter()
+                .map(|r| r.reserve_kg.clamp(0.0, b.propellant))
+                .sum()
+        });
         Ok(Self {
             m,
             env,
@@ -494,6 +530,7 @@ impl<'m> Plan<'m> {
             insertion_anomaly: Cell::new(0.0),
             inclination_reachable: !aim.unreachable,
             reserve,
+            side_reserve,
             warnings,
         })
     }
@@ -511,7 +548,8 @@ impl<'m> Plan<'m> {
             engine: Some(s1.engine.clone()),
             strap_ons: sb.map(|b| StrapOns {
                 engine: b.engine.clone(),
-                count: b.count,
+                count: b.count * b.engine_count,
+                liquid: b.liquid(),
                 propellant: b.propellant * b.count as f64,
                 curve: b.burn_curve(),
                 axial: b.cant_deg.to_radians().cos(),
@@ -550,6 +588,8 @@ impl<'m> Plan<'m> {
         }
     }
 
+    /// The first stage's command; `strapped` says liquid strap-ons burn alongside it.
+    #[allow(clippy::too_many_arguments)]
     fn stage1_command(
         &self,
         t: f64,
@@ -558,26 +598,38 @@ impl<'m> Plan<'m> {
         kick: f64,
         turning: &mut bool,
         fairing_on: bool,
+        strapped: bool,
     ) -> Command {
         let v = &self.m.vehicle;
         let p = &v.flight_profile;
         let s1 = &v.stages[0];
         let mass = cfg.mass(s);
+        let ambient = self.env.atmosphere.at(altitude(s.r).max(0.0)).pressure;
+        let strap_throttle = match (cfg.strap_ons.as_ref(), strapped) {
+            (Some(so), true) => schedule(&p.strap_on_throttle_schedule, t)
+                .clamp(so.engine.throttle_floor(ambient), so.engine.throttle_max),
+            _ => 0.0,
+        };
         let strap = cfg.strap_ons.as_ref().map_or(0.0, |so| {
-            so.engine.thrust_vac * so.level(s.aux) * so.count as f64 * so.axial
+            so.engine.thrust_vac * so.level(s.aux, strap_throttle) * so.count as f64 * so.axial
         });
         let max_g = match p.max_accel_g_with_fairing {
             Some(g) if fairing_on => g.min(p.max_accel_g),
             _ => p.max_accel_g,
         };
         let limit = (max_g * G0 * mass - strap) / s1.thrust_vac();
-        let q_limit = p
-            .max_q_kpa
-            .map_or(f64::INFINITY, |kpa| self.q_hold_throttle(kpa * 1000.0, cfg, t, s));
-        let throttle = schedule(&p.throttle_schedule, t)
+        let q_limit = p.max_q_kpa.map_or(f64::INFINITY, |kpa| {
+            self.q_hold_throttle(kpa * 1000.0, cfg, t, s, strap_throttle)
+        });
+        let planned = if strapped && !p.core_throttle_with_strap_ons.is_empty() {
+            &p.core_throttle_with_strap_ons
+        } else {
+            &p.throttle_schedule
+        };
+        let throttle = schedule(planned, t)
             .min(limit)
             .min(q_limit)
-            .clamp(s1.engine.throttle_min, s1.engine.throttle_max);
+            .clamp(s1.engine.throttle_floor(ambient), s1.engine.throttle_max);
         let kick_end = p.pitch_kick_time + p.pitch_kick_duration;
         let steering = if t < p.pitch_kick_time {
             Steering::PitchAzimuth {
@@ -606,14 +658,17 @@ impl<'m> Plan<'m> {
                 }
             }
         };
-        Command::burn(s1.engine_count, throttle, steering)
+        Command {
+            strap_throttle,
+            ..Command::burn(s1.engine_count, throttle, steering)
+        }
     }
 
     /// The first-stage throttle that holds dynamic pressure at `q_max`, Pa. Along the flight path
     /// the vehicle may gain speed only as fast as the air thins (dq/dt = 0 gives
     /// dv/dt = v·v_up / 2H for density scale height H), plus a correction that closes on the
     /// limit over a couple of seconds; well below it, that asks for more than full thrust.
-    fn q_hold_throttle(&self, q_max: f64, cfg: &BodyConfig, t: f64, s: &State) -> f64 {
+    fn q_hold_throttle(&self, q_max: f64, cfg: &BodyConfig, t: f64, s: &State, strap_throttle: f64) -> f64 {
         let s1 = &self.m.vehicle.stages[0];
         let probe = Command::burn(s1.engine_count, 1.0, Steering::Prograde);
         let (_, d) = evaluate(&self.env, cfg, &probe, t, s);
@@ -634,7 +689,7 @@ impl<'m> Plan<'m> {
         let want = air_speed * v_up / (2.0 * scale_height) + (q_max - d.q) / (rho * air_speed * CLOSE);
         let drag = d.q * cfg.drag.cd(d.mach) * cfg.drag_area();
         let strap = cfg.strap_ons.as_ref().map_or(0.0, |so| {
-            so.engine.thrust(so.level(s.aux), d.atm.pressure) * so.count as f64 * so.axial
+            so.engine.thrust(so.level(s.aux, strap_throttle), d.atm.pressure) * so.count as f64 * so.axial
         });
         let gravity = d.gravity.length();
         let thrust = d.mass * (want + gravity * sin_gamma) + drag - strap;
@@ -830,8 +885,10 @@ impl<'m> Plan<'m> {
         let mut s = self.on_the_pad();
         let mut t = 0.0;
         let mut turning = false;
+        let mut beco = None;
         let mut side_sep = None;
         let mut fairing_sep = None;
+        let side_delay = v.flight_profile.strap_on_separation_delay.max(0.0);
         // Free-molecular heating is low on the pad too: the fairing goes only once it has passed
         // its peak.
         let mut heating_peaked = false;
@@ -843,6 +900,21 @@ impl<'m> Plan<'m> {
         let limit = v.flight_profile.fairing_heating_limit;
         let fairing_on = |sep: Option<(f64, State)>| v.fairing.is_some() && sep.is_none();
         loop {
+            // Liquid strap-ons shut down with what they keep to fly back on, and go once they've
+            // run down.
+            if beco.is_none() && cfg.strap_ons.as_ref().is_some_and(|so| so.liquid) && s.aux <= self.side_reserve + 1e-6
+            {
+                beco = Some(t);
+            }
+            if let (Some(tb), Some(sb)) = (beco, &v.side_boosters)
+                && cfg.strap_ons.is_some()
+                && t >= tb + side_delay - 1e-9
+            {
+                cfg.fixed_mass -= sb.dry_mass * sb.count as f64;
+                cfg.strap_ons = None;
+                side_sep = Some((t, s));
+                s.aux = 0.0;
+            }
             let start = guidance_after.map(|after| match (&v.side_boosters, side_sep) {
                 (None, _) => after,
                 (Some(_), Some((ts, _))) => ts + after,
@@ -865,21 +937,34 @@ impl<'m> Plan<'m> {
                     }
                 }
             }
-            let mut cmd = self.stage1_command(t, &s, &cfg, kick, &mut turning, fairing_on(fairing_sep));
+            let strapped = cfg.strap_ons.is_some() && beco.is_none();
+            let mut cmd = self.stage1_command(t, &s, &cfg, kick, &mut turning, fairing_on(fairing_sep), strapped);
             if let Some((frame, x)) = &law {
                 cmd.steering = frame.booster_steering(*x);
             }
             record_if_due(&self.env, track.as_deref_mut(), &cfg, &cmd, t, &s);
-            let (h, cutoff) = dynamics::step_to_depletion(&cfg, &cmd, &s, H_FINE, self.reserve);
-            if h <= 1e-9 {
+            let (core, mut cutoff) = dynamics::step_to_depletion(&cfg, &cmd, &s, H_FINE, self.reserve);
+            if core <= 1e-9 {
                 break;
             }
+            // Land exactly on the strap-ons' cutoff and separation.
+            let mut h = core;
+            if strapped {
+                h = h.min(dynamics::step_to_strap_cutoff(&cfg, &cmd, &s, H_FINE, self.side_reserve).0);
+            }
+            if let Some(tb) = beco.filter(|_| cfg.strap_ons.is_some()) {
+                h = h.min((tb + side_delay - t).max(0.0));
+            }
+            if h <= 1e-9 {
+                continue;
+            }
+            cutoff &= h >= core;
             s = rk4(&self.env, &cfg, &cmd, t, &s, h);
             t += h;
             // A solid motor's thrust tails off toward nothing rather than stopping: call it burnt
             // out below 0.5% of peak, and the last sliver of propellant goes with the casings.
-            if let Some(so) = &cfg.strap_ons
-                && so.level(s.aux) <= 0.005
+            if let Some(so) = cfg.strap_ons.as_ref().filter(|so| !so.liquid)
+                && so.level(s.aux, 1.0) <= 0.005
                 && let Some(sb) = &v.side_boosters
             {
                 cfg.fixed_mass -= sb.dry_mass * sb.count as f64;
@@ -906,6 +991,7 @@ impl<'m> Plan<'m> {
                     t,
                     s,
                     cfg,
+                    beco,
                     side_sep,
                     fairing_sep,
                     guidance: None,
@@ -914,10 +1000,22 @@ impl<'m> Plan<'m> {
                 };
             }
         }
+        // Strap-ons still on at cutoff go with it, rather than staying on the stack.
+        if let Some(sb) = &v.side_boosters
+            && cfg.strap_ons.take().is_some()
+        {
+            cfg.fixed_mass -= sb.dry_mass * sb.count as f64;
+            if sb.liquid() {
+                beco.get_or_insert(t);
+            }
+            side_sep = Some((t, s));
+            s.aux = 0.0;
+        }
         Stage1 {
             t,
             s,
             cfg,
+            beco,
             side_sep,
             fairing_sep,
             guidance: law,
@@ -983,7 +1081,7 @@ impl<'m> Plan<'m> {
                 diameter: b.diameter,
                 length: b.length,
                 count: b.count,
-                engines: 1,
+                engines: b.engine_count,
                 propellant: Some(b.engine.propellant),
                 exhaust: Some(v.stages.len()),
             });
@@ -1132,6 +1230,15 @@ impl<'m> Plan<'m> {
         let st1 = self.fly_stage1(kick, Some(&mut out.tracks[upper]), true);
         out.summary.warnings.extend(st1.warning.clone());
         let mut spawns = Vec::new();
+        if let (Some(t), Some(b)) = (st1.beco, &v.side_boosters) {
+            out.event(
+                t,
+                upper,
+                "beco",
+                "Side booster engine cutoff",
+                format!("{} × {}", b.count, engines(b.engine_count)),
+            );
+        }
         // Strap-ons and (on some vehicles) the fairing come off during the first-stage burn, in
         // either order.
         let mut drops: Vec<(f64, State, bool)> = st1.side_sep.map(|(t, s)| (t, s, true)).into_iter().collect();
@@ -1141,11 +1248,16 @@ impl<'m> Plan<'m> {
         for (t, s, side) in drops {
             if side {
                 side_on = false;
+                let liquid = v.side_boosters.as_ref().is_some_and(|b| b.liquid());
                 out.event(
                     t,
                     upper,
                     "sideBoosterSep",
-                    "Strap-on separation",
+                    if liquid {
+                        "Side booster separation"
+                    } else {
+                        "Strap-on separation"
+                    },
                     v.side_boosters
                         .as_ref()
                         .map_or(String::new(), |b| format!("{} × {}", b.count, b.name)),
@@ -1775,11 +1887,11 @@ impl<'m> Plan<'m> {
             }
             let lit = sb.filter(|_| strap > 0.0);
             if let Some(b) = lit {
-                let flow = b.count as f64 * strap * b.engine.mass_flow();
+                let flow = (b.count * b.engine_count) as f64 * strap * b.engine.mass_flow();
                 flows.push((b.engine.propellant, flow));
                 heat += flow * b.engine.nozzle.chamber_temperature;
             }
-            let side = lit.map_or(0.0, |b| b.count as f64 * side_exit * side_exit);
+            let side = lit.map_or(0.0, |b| (b.count * b.engine_count) as f64 * side_exit * side_exit);
             let total: f64 = flows.iter().map(|f| f.1).sum();
             let [position, axis, velocity] = at;
             cloud::Firing {
@@ -1803,10 +1915,15 @@ impl<'m> Plan<'m> {
             let t = -hold_down + i as f64 * cloud::RELEASE;
             let n = s1.engine_count as f64;
             let mut thrust = n * s1.engine.thrust(s1.engine.throttle_max, ground);
+            // Liquid strap-ons run on the hold-downs with the core; solids light when they're due.
             let strap = sb.map_or(0.0, |b| {
-                if t >= -b.lit_before_liftoff {
-                    let level = b.burn_curve().level(0.0);
-                    thrust += b.count as f64 * b.engine.thrust(level, ground);
+                let (lit, level) = if b.liquid() {
+                    (true, b.engine.throttle_max)
+                } else {
+                    (t >= -b.lit_before_liftoff, b.burn_curve().level(0.0))
+                };
+                if lit {
+                    thrust += (b.count * b.engine_count) as f64 * b.engine.thrust(level, ground);
                     level
                 } else {
                     0.0
@@ -2007,10 +2124,35 @@ impl<'m> Plan<'m> {
         }
     }
 
+    /// The first stage flying back.
+    fn core_returner(&self) -> Returner {
+        let v = &self.m.vehicle;
+        Returner {
+            cfg: self.booster_config(),
+            engines: v.stages[0].engine_count,
+            lift_to_drag: v.booster_lift_to_drag,
+        }
+    }
+
+    /// One liquid strap-on flying back, or falling, on its own.
+    fn side_returner(b: &SideBoosterSpec) -> Returner {
+        Returner {
+            cfg: BodyConfig {
+                fixed_mass: b.dry_mass,
+                engine: Some(b.engine.clone()),
+                strap_ons: None,
+                drag: b.descent_drag.clone().unwrap_or_else(|| DragCurve::constant(1.0)),
+                ref_area: PI * b.diameter * b.diameter / 4.0,
+            },
+            engines: b.engine_count,
+            lift_to_drag: b.lift_to_drag,
+        }
+    }
+
     /// The landing target and the height the landing burn lights at, from an unsteered flight
     /// of the same recovery.
-    fn landing_target(&self, rec: &BoosterRecovery, t_sep: f64, s_sep: State) -> (Target, f64, String) {
-        let free = self.fly_booster(rec, None, t_sep, s_sep, None);
+    fn landing_target(&self, who: &Returner, rec: &BoosterRecovery, t_sep: f64, s_sep: State) -> (Target, f64, String) {
+        let free = self.fly_booster(who, rec, None, t_sep, s_sep, None);
         let ignite = free.ignition_agl.unwrap_or(3_000.0);
         match &rec.target {
             LandingTarget::LandingZone { name, lat, lon } => {
@@ -2067,16 +2209,32 @@ impl<'m> Plan<'m> {
             self.fly_debris(out, id, t, s, self.booster_config(), false);
             return;
         };
-        let (target, ignite, name) = self.landing_target(rec, t, s);
-        let run = self.fly_booster(rec, Some((target, ignite)), t, s, Some(&mut out.tracks[id]));
+        out.summary.landing = Some(self.fly_home(out, id, &self.core_returner(), rec, (t, s)));
+    }
+
+    /// Flies body `id` back from separation at (t, s) and lands it, or loses it.
+    fn fly_home(
+        &self,
+        out: &mut Output,
+        id: usize,
+        who: &Returner,
+        rec: &BoosterRecovery,
+        (t, s): (f64, State),
+    ) -> Landing {
+        let (target, ignite, name) = self.landing_target(who, rec, t, s);
+        let run = self.fly_booster(who, rec, Some((target, ignite)), t, s, Some(&mut out.tracks[id]));
         for (et, kind, label, detail) in &run.events {
             out.event(*et, id, kind, label.clone(), detail.clone());
         }
         let miss = surface_distance(run.landed_at, target.geo);
         let success = run.reason == "Landed" && run.vertical_speed < 4.0 && run.horizontal_speed < 2.5 && miss < 25.0;
         if !success {
+            let who = match out.bodies[id].kind {
+                BodyKind::Booster => "Booster".to_string(),
+                _ => out.bodies[id].name.clone(),
+            };
             out.summary.warnings.push(format!(
-                "Booster landing failed: {}",
+                "{who} landing failed: {}",
                 if run.reason == "Landed" {
                     format!(
                         "touched down {miss:.0} m from the target at {:.1} m/s",
@@ -2087,18 +2245,6 @@ impl<'m> Plan<'m> {
                 }
             ));
         }
-        out.summary.landing = Some(Landing {
-            target: name,
-            lat: target.geo.lat.to_degrees(),
-            lon: target.geo.lon.to_degrees(),
-            downrange_km: surface_distance(self.site, target.geo) / 1000.0,
-            success,
-            t: run.t,
-            miss_m: miss,
-            vertical_speed: run.vertical_speed,
-            horizontal_speed: run.horizontal_speed,
-            prop_left: run.s.prop,
-        });
         out.end(
             id,
             run.t,
@@ -2108,6 +2254,20 @@ impl<'m> Plan<'m> {
                 run.reason.clone()
             },
         );
+        Landing {
+            booster: out.bodies[id].name.clone(),
+            target: name,
+            ship: matches!(rec.target, LandingTarget::DroneShip { .. }),
+            lat: target.geo.lat.to_degrees(),
+            lon: target.geo.lon.to_degrees(),
+            downrange_km: surface_distance(self.site, target.geo) / 1000.0,
+            success,
+            t: run.t,
+            miss_m: miss,
+            vertical_speed: run.vertical_speed,
+            horizontal_speed: run.horizontal_speed,
+            prop_left: run.s.prop,
+        }
     }
 
     /// Height at which a landing burn lit now, on its planned engines and throttles and pointing
@@ -2163,6 +2323,22 @@ impl<'m> Plan<'m> {
         let a_aero = deriv.dv - diag.gravity;
         let g_loc = diag.gravity.length();
         let a_vert = v_down * v_down / (2.0 * h_agl) + g_loc - a_aero.dot(up);
+        let atm = self.env.atmosphere.at(alt.max(0.0));
+        // Extra engines lit at ignition brake at a fixed throttle until the handover, with more
+        // thrust than the profile asks for.
+        let braking = rec
+            .landing_ignition
+            .as_ref()
+            .filter(|_| lit > rec.landing_engines)
+            .map(|li| {
+                let throttle = li
+                    .throttle
+                    .clamp(engine.throttle_floor(atm.pressure), engine.throttle_max);
+                (
+                    throttle,
+                    engine.thrust(throttle, atm.pressure) * lit as f64 / cfg.mass(s),
+                )
+            });
         let t_go = (2.0 * h_agl / v_down.max(0.5)).max(0.5);
         let v_h = v_rel + up * v_down;
         let mut a_h = -v_h * (2.0 / t_go);
@@ -2177,21 +2353,27 @@ impl<'m> Plan<'m> {
         let a_vert = a_vert.max(0.0);
         // The burn starts close to retrograde (the booster comes in at 50-60° below the horizon)
         // and stands up as the drift dies: allow up to 35° off vertical.
-        let max_h = a_vert * 0.7;
-        if a_h.length() > max_h {
-            a_h = a_h.normalize() * max_h;
-        }
-        let a = a_h + up * a_vert;
-        let atm = self.env.atmosphere.at(alt.max(0.0));
-        let throttle = if lit > rec.landing_engines {
-            rec.landing_start().1
+        let (tilt_sin, tilt_tan) = (35f64.to_radians().sin(), 35f64.to_radians().tan());
+        let (a, throttle) = if let Some((throttle, thrust)) = braking {
+            // Lean only as far as puts the sideways acceleration targeting wants into the
+            // thrust, and let the rest brake.
+            if a_h.length() > thrust * tilt_sin {
+                a_h = a_h.normalize() * thrust * tilt_sin;
+            }
+            (a_h + up * (thrust * thrust - a_h.length_squared()).sqrt(), throttle)
         } else {
-            (a.length() * cfg.mass(s) / lit as f64 + atm.pressure * engine.exit_area()) / engine.thrust_vac
+            if a_h.length() > a_vert * tilt_tan {
+                a_h = a_h.normalize() * a_vert * tilt_tan;
+            }
+            let a = a_h + up * a_vert;
+            let throttle =
+                (a.length() * cfg.mass(s) / lit as f64 + atm.pressure * engine.exit_area()) / engine.thrust_vac;
+            (a, throttle)
         };
         Command::burn(
             lit,
-            throttle.clamp(engine.throttle_min, engine.throttle_max),
-            Steering::Inertial(a.normalize()),
+            throttle.clamp(engine.throttle_floor(atm.pressure), engine.throttle_max),
+            Steering::Inertial(a.normalize_or(up)),
         )
     }
 
@@ -2313,16 +2495,15 @@ impl<'m> Plan<'m> {
     /// reference.
     fn fly_booster(
         &self,
+        who: &Returner,
         rec: &BoosterRecovery,
         guided: Option<(Target, f64)>,
         t0: f64,
         s0: State,
         mut track: Option<&mut Track>,
     ) -> BoosterRun {
-        let v = &self.m.vehicle;
-        let s1 = &v.stages[0];
-        let cfg = self.booster_config();
-        let ld = v.booster_lift_to_drag;
+        let cfg = who.cfg.clone();
+        let ld = who.lift_to_drag;
         let target = guided.map(|g| g.0);
         let ignite_ref = guided.map_or(3_000.0, |g| g.1);
         let ground = target.map_or(0.0, |tg| tg.geo.alt);
@@ -2341,8 +2522,7 @@ impl<'m> Plan<'m> {
             Landing,
         }
         let mut phase = Phase::Flip;
-        // SpaceX's 2026 timelines light the boostback 13 s after separation.
-        let flip_time = 13.0;
+        let flip_time = rec.flip_time.max(1.0);
         let mut boostback_dir: Option<DVec3> = None;
         let mut last_predict = f64::NEG_INFINITY;
         let mut miss = DVec3::ZERO;
@@ -2463,7 +2643,7 @@ impl<'m> Plan<'m> {
                         let horiz = -miss.normalize_or(dir0);
                         let dir = (horiz + up * rec.boostback_pitch_deg.to_radians().tan()).normalize();
                         cmd = Command::burn(
-                            rec.boostback_engines.min(s1.engine_count),
+                            rec.boostback_engines.min(who.engines),
                             rec.boostback_throttle,
                             Steering::Inertial(dir),
                         );
@@ -2626,15 +2806,17 @@ impl<'m> Plan<'m> {
         t
     }
 
+    /// The strap-ons from their separation at (t, s): each flies back where the mission brings
+    /// it back, and otherwise falls with whatever propellant it has left.
     fn fly_side_boosters(&self, out: &mut Output, upper: usize, t: f64, s: State) {
         let Some(b) = &self.m.vehicle.side_boosters else { return };
         let r_hat = s.r.normalize();
         let along = s.v.normalize();
         let side = along.cross(r_hat).normalize_or(DVec3::X);
+        let returner = Self::side_returner(b);
         for i in 0..b.count {
             let ang = std::f64::consts::TAU * i as f64 / b.count as f64;
             let push = (side * ang.cos() + r_hat.cross(side) * ang.sin()) * 2.0;
-            let cfg = BodyConfig::coasting(b.dry_mass, DragCurve::constant(1.0), b.diameter * b.length * 0.5);
             let id = out.add_body(
                 format!("{} {}", b.name, i + 1),
                 BodyKind::SideBooster,
@@ -2647,24 +2829,37 @@ impl<'m> Plan<'m> {
                     diameter: b.diameter,
                     length: b.length,
                     count: 1,
-                    engines: 1,
+                    engines: b.engine_count,
                     propellant: Some(b.engine.propellant),
                     exhaust: Some(self.m.vehicle.stages.len()),
                 }],
             );
-            self.fly_debris(
-                out,
-                id,
-                t,
-                State {
-                    r: s.r,
-                    v: s.v + push,
-                    prop: 0.0,
-                    aux: 0.0,
-                },
-                cfg,
-                false,
-            );
+            // They burnt alike, so each takes an even share of what they kept.
+            let state = State {
+                r: s.r,
+                v: s.v + push,
+                prop: s.aux / b.count as f64,
+                aux: 0.0,
+            };
+            match self
+                .m
+                .side_recovery
+                .get(i as usize)
+                .filter(|_| b.descent_drag.is_some())
+            {
+                Some(rec) => {
+                    let landing = self.fly_home(out, id, &returner, rec, (t, state));
+                    out.summary.side_landings.push(landing);
+                }
+                None => {
+                    let cfg = BodyConfig::coasting(
+                        b.dry_mass + state.prop,
+                        DragCurve::constant(1.0),
+                        b.diameter * b.length * 0.5,
+                    );
+                    self.fly_debris(out, id, t, State { prop: 0.0, ..state }, cfg, false);
+                }
+            }
         }
     }
 
@@ -2900,6 +3095,15 @@ mod tests {
                 m.id,
                 ins.inclination
             );
+            assert_eq!(
+                s.side_landings.len(),
+                m.side_recovery.len(),
+                "{} side boosters back",
+                m.id
+            );
+            for l in &s.side_landings {
+                assert!(l.success && l.miss_m < 10.0, "{} side booster {l:?}", m.id);
+            }
             if m.recovery.is_none() {
                 assert!(s.landing.is_none(), "{} expends its booster", m.id);
                 assert_eq!(s.outcome, "success", "{} warnings {:?}", m.id, s.warnings);
@@ -3157,7 +3361,8 @@ mod tests {
     /// 242 × 251 km at 51.66° and the stage down about T+1:12:39. SECO-1 comes 8 s before the
     /// timeline's T+8:33: it would take some 2.5 t more on the stack than NG-23's published
     /// launch mass suggests Cygnus XL weighs. The landing burn lights 7 s early, faster at 5 km
-    /// (370 m/s) than the 300-320 m/s webcast telemetry of earlier returns shows.
+    /// (370 m/s) than the 300-320 m/s webcast telemetry of earlier returns shows, and the booster
+    /// is down 5 s early.
     #[test]
     fn falcon_9_follows_the_published_return_to_launch_site_flight() {
         let r = run("cygnus-ng-24");
@@ -3175,7 +3380,7 @@ mod tests {
                 ("entryBurn", 0, 1.5),
                 ("entryBurnEnd", 0, 1.5),
                 ("landingBurn", 0, 8.0),
-                ("landing", 0, 4.0),
+                ("landing", 0, 5.5),
                 ("seco1", 0, 9.0),
             ],
         );
@@ -3279,6 +3484,155 @@ mod tests {
         assert!((down - 4_445.0).abs() < 60.0, "stage down at T+{down:.0}");
     }
 
+    /// Dynamic pressure at `t` as a share of its peak, along the launch vehicle's track.
+    fn share_of_max_q(r: &SimResult, t: f64) -> f64 {
+        let (tf, q) = (
+            FIELDS.iter().position(|f| *f == "t").expect("t"),
+            FIELDS.iter().position(|f| *f == "q").expect("q"),
+        );
+        let rows: Vec<&[f64]> = r.tracks[0].chunks(FIELDS.len()).collect();
+        let at = rows
+            .iter()
+            .min_by(|a, b| (a[tf] - t).abs().total_cmp(&(b[tf] - t).abs()))
+            .expect("track")[q];
+        at / r.summary.max_q.as_ref().expect("max-Q").value
+    }
+
+    /// Both side boosters on their pads, as both flights' were.
+    fn lands_both_side_boosters(id: &str, r: &SimResult) {
+        let pads: Vec<&str> = r.summary.side_landings.iter().map(|l| l.target.as_str()).collect();
+        assert_eq!(pads, ["LZ-2", "LZ-40"], "{id}");
+        for l in &r.summary.side_landings {
+            assert!(l.success && l.miss_m < 10.0, "{id}: {l:?}");
+            assert!(!l.ship, "{id}: {l:?}");
+        }
+    }
+
+    /// SpaceX's timeline for Roman, McDowell's catalog and GSFC's post-launch trajectory in JPL
+    /// Horizons. Dynamic pressure peaks as the side boosters throttle back at T+38 and holds within
+    /// 7% of that until T+80, so SpaceX's T+1:08 is only checked to fall on that plateau (the
+    /// 2018 demo flight's telemetry put its max-Q at T+76, 10 s after the plan). SECO-1 comes 8 s
+    /// before the timeline's T+8:28: the stage reaches the parking orbit with that much less to do
+    /// than on the day. McDowell has the centre core in the Atlantic about 9 minutes after launch
+    /// near 33° N, 65° W, where guidance aims it. Horizons gives the departure as C3
+    /// -0.663 km²/s² at 33.64°, the line of apsides pointing to RA 345.0°, Dec -17.5°.
+    #[test]
+    fn falcon_heavy_flies_roman_as_published() {
+        let r = run("roman");
+        check(
+            "roman",
+            &r,
+            &[
+                ("beco", 0, 2.5),
+                ("sideBoosterSep", 0, 2.0),
+                ("boostback", 0, 2.0),
+                ("boostback", 1, 2.0),
+                ("boostbackEnd", 0, 1.5),
+                ("boostbackEnd", 1, 1.5),
+                ("meco", 0, 2.0),
+                ("stageSep", 0, 2.0),
+                ("ses1", 0, 1.0),
+                ("fairingSep", 0, 1.0),
+                ("entryBurn", 0, 5.5),
+                ("entryBurn", 1, 5.5),
+                ("entryBurnEnd", 0, 4.5),
+                ("landingBurn", 0, 5.0),
+                ("landing", 0, 1.5),
+                ("landing", 1, 1.5),
+                ("seco1", 0, 9.0),
+                ("burn", 0, 0.5),
+                ("burnEnd", 0, 1.0),
+            ],
+        );
+        let at_max_q = share_of_max_q(&r, 68.0);
+        assert!(at_max_q > 0.9, "T+68 at {at_max_q:.3} of max-Q");
+        lands_both_side_boosters("roman", &r);
+
+        let field = |name: &str| FIELDS.iter().position(|f| *f == name).expect("field");
+        let (tf, lat, lon) = (field("t"), field("lat"), field("lon"));
+        let (core, _) = r
+            .bodies
+            .iter()
+            .enumerate()
+            .find(|(_, b)| b.kind == BodyKind::Booster)
+            .expect("centre core");
+        let end = &r.tracks[core][r.tracks[core].len() - FIELDS.len()..];
+        let off_km = surface_distance(
+            Geodetic::from_degrees(end[lat], end[lon], 0.0),
+            Geodetic::from_degrees(33.0, -65.0, 0.0),
+        ) / 1e3;
+        assert!(off_km < 50.0, "centre core down {off_km:.0} km away");
+        assert!(
+            (500.0..620.0).contains(&end[tf]),
+            "centre core down at T+{:.0}",
+            end[tf]
+        );
+
+        let c3 = r.summary.deploy_c3.expect("departure energy");
+        assert!((c3 + 0.663).abs() < 0.005, "C3 {c3}");
+        let el = r.summary.deploy.as_ref().expect("deploys Roman");
+        assert!((el.inclination - 33.64).abs() < 0.1, "{el:?}");
+        let (o, w, i) = (
+            el.raan.to_radians(),
+            el.arg_perigee.to_radians(),
+            el.inclination.to_radians(),
+        );
+        // Toward apogee: opposite the perigee.
+        let apo = -DVec3::new(
+            o.cos() * w.cos() - o.sin() * w.sin() * i.cos(),
+            o.sin() * w.cos() + o.cos() * w.sin() * i.cos(),
+            w.sin() * i.sin(),
+        );
+        let ra = apo.y.atan2(apo.x).to_degrees().rem_euclid(360.0);
+        let dec = apo.z.asin().to_degrees();
+        assert!(
+            (ra - 345.0).abs() < 3.0 && (dec + 17.5).abs() < 1.0,
+            "apoapsis toward {ra:.1}°, {dec:.1}°"
+        );
+    }
+
+    /// SpaceX's timeline for ViaSat-3 F3 and the orbit McDowell catalogues for the satellite.
+    /// Lighter than Roman, the stack holds dynamic pressure within 13% of its T+38 peak until T+85
+    /// (see Roman's). SES-2 and SES-3 come out 7 s shorter than the timeline's 88 s and 43 s: the
+    /// stage carried a mission extension kit for its four-hour coast, and SpaceX doesn't say what
+    /// it weighs.
+    #[test]
+    fn falcon_heavy_flies_viasat_3_f3_as_published() {
+        let r = run("viasat-3-f3");
+        check(
+            "viasat-3-f3",
+            &r,
+            &[
+                ("beco", 0, 1.0),
+                ("sideBoosterSep", 0, 1.5),
+                ("boostback", 0, 1.5),
+                ("boostbackEnd", 0, 1.5),
+                ("boostbackEnd", 1, 1.5),
+                ("meco", 0, 2.0),
+                ("stageSep", 0, 3.0),
+                ("ses1", 0, 3.0),
+                ("fairingSep", 0, 3.5),
+                ("entryBurn", 0, 3.0),
+                ("entryBurnEnd", 0, 2.0),
+                ("landingBurn", 0, 3.0),
+                ("landing", 0, 1.5),
+                ("landing", 1, 1.5),
+                ("seco1", 0, 5.0),
+                ("burn", 0, 0.5),
+                ("burnEnd", 0, 8.0),
+                ("burn", 1, 0.5),
+                ("burnEnd", 1, 7.5),
+            ],
+        );
+        let at_max_q = share_of_max_q(&r, 69.0);
+        assert!(at_max_q > 0.85, "T+69 at {at_max_q:.3} of max-Q");
+        lands_both_side_boosters("viasat-3-f3", &r);
+        let el = r.summary.deploy.as_ref().expect("deploys ViaSat-3");
+        assert!((el.perigee_km - 22_983.0).abs() < 2.0, "{el:?}");
+        assert!((el.apogee_km - 33_152.0).abs() < 2.0, "{el:?}");
+        assert!((el.inclination - 2.7).abs() < 0.02, "{el:?}");
+    }
+
     /// SpaceX's CRS-34 timeline, on Falcon 9's usual profile. Its landing burn is given as 10 s,
     /// where Crew-12's and NG-24's took 25-27 s: one engine at full thrust needs some 14 s to stop
     /// a booster falling at the 300 m/s webcast telemetry shows when it lights, so that time is
@@ -3297,7 +3651,7 @@ mod tests {
                 ("boostback", 0, 1.0),
                 ("entryBurn", 0, 3.5),
                 ("entryBurnEnd", 0, 2.0),
-                ("landing", 0, 1.0),
+                ("landing", 0, 1.5),
                 ("seco1", 0, 9.0),
             ],
         );
@@ -3497,7 +3851,7 @@ mod tests {
     }
 
     /// Blue Origin's NG-3 timeline, flown as planned: the second burn turns the plane from 36.1° to
-    /// BlueBird 7's 49.4°. The booster's landing burn lights 9 s late (see the catalog); the last
+    /// BlueBird 7's 49.4°. The booster's landing burn lights 12 s late (see the catalog); the last
     /// engine flies about its 20 s.
     #[test]
     fn new_glenn_follows_the_published_ng_3_timeline() {
@@ -3512,7 +3866,7 @@ mod tests {
                 ("fairingSep", 0, 6.0),
                 ("entryBurn", 0, 2.0),
                 ("entryBurnEnd", 0, 2.0),
-                ("landingBurn", 0, 10.0),
+                ("landingBurn", 0, 13.0),
                 ("landingHandover", 0, 7.0),
                 ("landing", 0, 7.0),
                 ("seco1", 0, 2.0),

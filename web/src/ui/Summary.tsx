@@ -2,7 +2,7 @@ import { Alert, AlertDescription } from '@eric-minassian/design/alert';
 import { Badge } from '@eric-minassian/design/badge';
 import type { ReactNode } from 'react';
 import { duration, mass, number, offset, shortTime, utcDateTime } from '../sim/format.ts';
-import type { Comparison, Elements } from '../sim/types.ts';
+import type { Comparison, Elements, Landing } from '../sim/types.ts';
 import { useStore } from '../state/store.ts';
 
 function Section({ title, children }: { title: string; children: ReactNode }) {
@@ -52,6 +52,26 @@ function Timeline({ comparison }: { comparison: Comparison }) {
         </>
       )}
       {missed.length > 0 && <Item label="Not reached">{missed.map((c) => c.label).join(', ')}</Item>}
+    </Section>
+  );
+}
+
+function LandingSection({ title, landing }: { title: string; landing: Landing }) {
+  return (
+    <Section title={title}>
+      <Item label="Result">
+        <Badge variant={landing.success ? 'success' : 'error'} size="sm">
+          {landing.success ? 'Landed' : 'Lost'}
+        </Badge>
+      </Item>
+      <Item label="Target">{landing.target}</Item>
+      <Item label="Time">{shortTime(landing.t)}</Item>
+      <Item label="Downrange">{number(landing.downrangeKm)} km</Item>
+      <Item label="Miss distance">{number(landing.missM, 1)} m</Item>
+      <Item label="Touchdown speed">
+        {number(landing.verticalSpeed, 1)} m/s down, {number(landing.horizontalSpeed, 1)} m/s across
+      </Item>
+      <Item label="Propellant left">{mass(landing.propLeft)}</Item>
     </Section>
   );
 }
@@ -154,23 +174,10 @@ export function Summary() {
           )}
         </Section>
       )}
-      {s.landing && (
-        <Section title="Booster landing">
-          <Item label="Result">
-            <Badge variant={s.landing.success ? 'success' : 'error'} size="sm">
-              {s.landing.success ? 'Landed' : 'Lost'}
-            </Badge>
-          </Item>
-          <Item label="Target">{s.landing.target}</Item>
-          <Item label="Time">{shortTime(s.landing.t)}</Item>
-          <Item label="Downrange">{number(s.landing.downrangeKm)} km</Item>
-          <Item label="Miss distance">{number(s.landing.missM, 1)} m</Item>
-          <Item label="Touchdown speed">
-            {number(s.landing.verticalSpeed, 1)} m/s down, {number(s.landing.horizontalSpeed, 1)} m/s across
-          </Item>
-          <Item label="Propellant left">{mass(s.landing.propLeft)}</Item>
-        </Section>
-      )}
+      {s.sideLandings.map((landing) => (
+        <LandingSection key={landing.booster} title={`${landing.booster} landing`} landing={landing} />
+      ))}
+      {s.landing && <LandingSection title="Booster landing" landing={s.landing} />}
       {s.published && <Timeline comparison={s.published} />}
     </div>
   );

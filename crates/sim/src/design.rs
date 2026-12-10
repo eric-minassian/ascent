@@ -60,6 +60,11 @@ pub fn check_engine(e: &EngineSpec) -> Result<(), String> {
     require(e.throttle_max.is_finite() && e.throttle_max >= e.throttle_min, || {
         format!("{n}: the highest throttle can't be below the lowest")
     })?;
+    if let Some(sl) = e.throttle_min_sl {
+        require(sl.is_finite() && sl >= e.throttle_min && sl <= e.throttle_max, || {
+            format!("{n}: the lowest throttle at sea level must lie between the lowest and highest")
+        })?;
+    }
     let z = &e.nozzle;
     require(z.expansion.is_finite() && z.expansion > 1.0, || {
         format!("{n}: the nozzle's exit must be wider than its throat")
@@ -99,6 +104,7 @@ fn check_stage(s: &StageSpec) -> Result<(), String> {
 fn check_strap_ons(b: &SideBoosterSpec) -> Result<(), String> {
     let n = &b.name;
     count(n, "strap-ons", b.count, MOST_STRAP_ONS)?;
+    count(n, "engines on each", b.engine_count, MOST_ENGINES)?;
     positive(n, "dry mass", b.dry_mass)?;
     positive(n, "propellant", b.propellant)?;
     positive(n, "diameter", b.diameter)?;
@@ -117,6 +123,19 @@ fn check_strap_ons(b: &SideBoosterSpec) -> Result<(), String> {
     require(b.thrust_curve.is_empty() || burn_share(b) > 0.0, || {
         format!("{n}: the thrust curve has no thrust in it")
     })?;
+    if b.liquid() {
+        require(b.thrust_curve.is_empty() && b.lit_before_liftoff == 0.0, || {
+            format!("{n}: liquid boosters follow the throttle schedule and light with the core")
+        })?;
+    } else {
+        require(b.engine_count == 1 && b.descent_drag.is_none(), || {
+            format!("{n}: a solid motor has one nozzle and doesn't fly back")
+        })?;
+    }
+    if let Some(d) = &b.descent_drag {
+        check_drag(n, d)?;
+    }
+    not_negative(n, "lift-to-drag ratio", b.lift_to_drag)?;
     check_engine(&b.engine)
 }
 
@@ -151,10 +170,18 @@ fn check_profile(owner: &str, p: &FlightProfile) -> Result<(), String> {
     not_negative(owner, "ignition delay", p.ignition_delay)?;
     positive(owner, "fairing heating limit", p.fairing_heating_limit)?;
     not_negative(owner, "separation impulse", p.separation_dv)?;
-    curve(owner, "throttle schedule", &p.throttle_schedule)?;
-    require(p.throttle_schedule.iter().all(|&[_, f]| f > 0.0), || {
-        format!("{owner}: throttle settings must be more than zero")
-    })
+    not_negative(owner, "strap-on separation delay", p.strap_on_separation_delay)?;
+    for (what, points) in [
+        ("throttle schedule", &p.throttle_schedule),
+        ("core throttle schedule with strap-ons", &p.core_throttle_with_strap_ons),
+        ("strap-on throttle schedule", &p.strap_on_throttle_schedule),
+    ] {
+        curve(owner, what, points)?;
+        require(points.iter().all(|&[_, f]| f > 0.0), || {
+            format!("{owner}: throttle settings must be more than zero")
+        })?;
+    }
+    Ok(())
 }
 
 pub fn check_vehicle(v: &VehicleSpec) -> Result<(), String> {
@@ -303,15 +330,16 @@ pub fn performance(v: &VehicleSpec, p: &PayloadSpec) -> Performance {
             let burnt = b.burnt_by_liftoff();
             let level = b.burn_curve().level(burnt / b.propellant);
             let axial = b.cant_deg.to_radians().cos();
-            liftoff_thrust += b.engine.thrust(level, P_SL) * b.count as f64 * axial;
-            let solid_prop = (b.propellant - burnt) * b.count as f64;
-            let solid_time = (b.propellant / (b.engine.mass_flow() * burn_share(b)) - b.lit_before_liftoff).max(0.0);
-            // Should the core run dry first, the solids drop with it.
-            let time = solid_time.min(left / flow);
-            let solid_flow = if solid_time > 0.0 { solid_prop / solid_time } else { 0.0 };
-            let (core_burnt, solid_burnt) = (flow * time, solid_flow * time);
-            let c_both = (flow * c + solid_flow * b.engine.isp_vac * G0 * axial) / (flow + solid_flow);
-            let end = mass - core_burnt - solid_burnt;
+            liftoff_thrust += b.engine.thrust(level, P_SL) * (b.count * b.engine_count) as f64 * axial;
+            let strap_prop = (b.propellant - burnt) * b.count as f64;
+            let each = b.engine.mass_flow() * b.engine_count as f64;
+            let strap_time = (b.propellant / (each * burn_share(b)) - b.lit_before_liftoff).max(0.0);
+            // Should the core run dry first, the strap-ons drop with it.
+            let time = strap_time.min(left / flow);
+            let strap_flow = if strap_time > 0.0 { strap_prop / strap_time } else { 0.0 };
+            let (core_burnt, strap_burnt) = (flow * time, strap_flow * time);
+            let c_both = (flow * c + strap_flow * b.engine.isp_vac * G0 * axial) / (flow + strap_flow);
+            let end = mass - core_burnt - strap_burnt;
             burns.push(Burn {
                 name: format!("{} with {} × {}", s.name, b.count, b.name),
                 duration: time,
@@ -320,7 +348,7 @@ pub fn performance(v: &VehicleSpec, p: &PayloadSpec) -> Performance {
                 delta_v: delta_v(c_both, mass, end),
             });
             left -= core_burnt;
-            mass = end - (b.dry_mass * b.count as f64 + (solid_prop - solid_burnt));
+            mass = end - (b.dry_mass * b.count as f64 + (strap_prop - strap_burnt));
         }
         let end = mass - left;
         burns.push(Burn {
@@ -365,7 +393,10 @@ mod tests {
         // Both of New Glenn's BE-4 ratings, as different engines.
         assert_eq!(engines.iter().filter(|e| e.name == "BE-4").count(), 2);
         let motors: Vec<String> = catalog::strap_ons().into_iter().map(|b| b.name).collect();
-        assert_eq!(motors, ["GEM 63", "GEM 63XL", "P120C", "SRB-3"]);
+        assert_eq!(
+            motors,
+            ["Falcon Heavy side booster", "GEM 63", "GEM 63XL", "P120C", "SRB-3"]
+        );
     }
 
     #[test]

@@ -45,6 +45,7 @@ export interface EngineSpec {
   thrustSl?: number | null;
   throttleMin: number;
   throttleMax: number;
+  throttleMinSl?: number | null;
   skirt?: Skirt | null;
 }
 
@@ -64,12 +65,17 @@ export interface SideBoosterSpec {
   dryMass: number;
   propellant: number;
   engine: EngineSpec;
+  /** Engines on each booster. */
+  engineCount?: number;
   diameter: number;
   length: number;
   thrustCurve: [number, number][];
   cantDeg?: number;
-  /** How long they burn on the pad before the vehicle rises, s. */
+  /** How long solids burn on the pad before the vehicle rises, s. */
   litBeforeLiftoff?: number;
+  /** Drag of each falling engines first, for liquid boosters built to fly back. */
+  descentDrag?: DragCurve | null;
+  liftToDrag?: number;
 }
 
 export interface DragCurve {
@@ -82,6 +88,11 @@ export interface FlightProfile {
   pitchKickDeg?: number | null;
   boosterGuidanceAfter?: number | null;
   throttleSchedule: [number, number][];
+  /** The first stage's schedule while liquid strap-ons burn alongside it. */
+  coreThrottleWithStrapOns?: [number, number][];
+  strapOnThrottleSchedule?: [number, number][];
+  /** Liquid strap-on cutoff to their separation, s. */
+  strapOnSeparationDelay?: number;
   maxAccelG: number;
   maxAccelGWithFairing?: number | null;
   maxQKpa?: number | null;
@@ -203,6 +214,8 @@ export type LandingTarget =
 export interface BoosterRecovery {
   target: LandingTarget;
   reserveKg: number;
+  /** Separation to the end of the flip, when the boostback can light, s. */
+  flipTime?: number;
   boostbackEngines: number;
   boostbackPitchDeg: number;
   boostbackThrottle: number;
@@ -250,6 +263,8 @@ export interface MissionSpec {
   launchTime: string;
   orbit: TargetOrbit;
   recovery?: BoosterRecovery | null;
+  /** How each liquid strap-on comes back, in order; any without one is expended. */
+  sideRecovery?: BoosterRecovery[];
   burns: BurnPlan[];
   deployTime?: number | null;
   deployDuration?: number;
@@ -474,7 +489,11 @@ export interface Peak {
 }
 
 export interface Landing {
+  /** The body that landed. */
+  booster: string;
   target: string;
+  /** On a drone ship rather than a landing zone. */
+  ship: boolean;
   lat: number;
   lon: number;
   downrangeKm: number;
@@ -509,6 +528,8 @@ export interface Summary {
   deployC3: number | null;
   deployTime: number | null;
   landing: Landing | null;
+  /** The strap-ons flown back, in order. */
+  sideLandings: Landing[];
   upperPropAtSeco: number | null;
   weather: Weather | null;
   published: Comparison | null;

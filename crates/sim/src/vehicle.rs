@@ -39,6 +39,12 @@ pub struct EngineSpec {
     pub throttle_min: f64,
     #[serde(default = "one")]
     pub throttle_max: f64,
+    /// Lowest throttle at sea level, where it's higher than `throttle_min`. Throttling back lowers
+    /// the chamber pressure and the pressure at the nozzle's exit with it; too far below the air
+    /// outside, the flow tears away from the nozzle wall and shakes it. So the floor is
+    /// proportional to the ambient pressure, this much at sea level, down to `throttle_min`.
+    #[serde(default)]
+    pub throttle_min_sl: Option<f64>,
     /// The radiatively cooled section at the bottom of its nozzle, if it has one.
     #[serde(default)]
     pub skirt: Option<Skirt>,
@@ -58,6 +64,12 @@ impl EngineSpec {
     pub fn exit_area(&self) -> f64 {
         self.thrust_sl
             .map_or(0.0, |sl| ((self.thrust_vac - sl) / P_SL).max(0.0))
+    }
+
+    /// Lowest throttle the engine can run at in air at `ambient` pressure, Pa.
+    pub fn throttle_floor(&self, ambient: f64) -> f64 {
+        self.throttle_min_sl
+            .map_or(self.throttle_min, |sl| self.throttle_min.max(sl * ambient / P_SL))
     }
 
     /// Thrust of one engine at a throttle setting and ambient pressure, N.
@@ -123,7 +135,8 @@ impl StageSpec {
     }
 }
 
-/// Strap-on boosters that burn alongside the first stage and are dropped at burnout.
+/// Strap-on boosters that burn alongside the first stage and are dropped at burnout: solid motors,
+/// or liquid boosters that throttle, cut off and may fly back to land.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SideBoosterSpec {
@@ -133,6 +146,9 @@ pub struct SideBoosterSpec {
     pub dry_mass: f64,
     pub propellant: f64,
     pub engine: EngineSpec,
+    /// Engines on each booster.
+    #[serde(default = "one_engine")]
+    pub engine_count: u32,
     pub diameter: f64,
     pub length: f64,
     /// Thrust over the burn as (fraction of burn time, fraction of rated thrust) pairs. Solid
@@ -142,9 +158,21 @@ pub struct SideBoosterSpec {
     /// Nozzles canted outward from the core's axis, deg (the thrust lost is the cosine).
     #[serde(default)]
     pub cant_deg: f64,
-    /// How long they burn on the pad before the vehicle rises, s.
+    /// How long solids burn on the pad before the vehicle rises, s. Liquid boosters light with the
+    /// core and, as its propellant is, theirs is counted from liftoff.
     #[serde(default)]
     pub lit_before_liftoff: f64,
+    /// Drag of each falling engines first, for liquid boosters built to fly back (grid fins and
+    /// legs, as the first stage's `booster_descent_drag`). Only these can be recovered.
+    #[serde(default)]
+    pub descent_drag: Option<DragCurve>,
+    /// Lift-to-drag ratio each can trim to with its grid fins on the way back.
+    #[serde(default)]
+    pub lift_to_drag: f64,
+}
+
+fn one_engine() -> u32 {
+    1
 }
 
 impl SideBoosterSpec {
@@ -152,10 +180,19 @@ impl SideBoosterSpec {
         BurnCurve::new(&self.thrust_curve)
     }
 
+    /// Liquid boosters throttle and shut down when told to; solid motors burn out.
+    pub fn liquid(&self) -> bool {
+        self.engine.propellant != Propellant::Solid
+    }
+
     /// Propellant each has burnt by liftoff, kg.
     pub fn burnt_by_liftoff(&self) -> f64 {
+        if self.liquid() {
+            return 0.0;
+        }
         let curve = self.burn_curve();
-        let rate = |burnt: f64| self.engine.mass_flow() * curve.level(burnt / self.propellant);
+        let rate =
+            |burnt: f64| self.engine.mass_flow() * self.engine_count as f64 * curve.level(burnt / self.propellant);
         let dt = 0.01;
         let mut burnt = 0.0;
         for _ in 0..(self.lit_before_liftoff / dt).round() as usize {
@@ -350,6 +387,17 @@ pub struct FlightProfile {
     /// First-stage throttle schedule as (time after liftoff, throttle) steps, e.g. a bucket
     /// through max-Q. Empty means full throttle.
     pub throttle_schedule: Vec<[f64; 2]>,
+    /// The first stage's schedule while liquid strap-ons burn alongside it, in its place: Falcon
+    /// Heavy's centre core throttles back to save propellant for after the side boosters go.
+    /// Empty means `throttle_schedule` throughout.
+    #[serde(default)]
+    pub core_throttle_with_strap_ons: Vec<[f64; 2]>,
+    /// Liquid strap-ons' throttle schedule, the same way. Empty means full throttle.
+    #[serde(default)]
+    pub strap_on_throttle_schedule: Vec<[f64; 2]>,
+    /// Liquid strap-on cutoff to their separation, s; solids go as they burn out.
+    #[serde(default)]
+    pub strap_on_separation_delay: f64,
     /// First-stage acceleration limit, g (throttles down near burnout).
     pub max_accel_g: f64,
     /// First-stage acceleration limit while the fairing is still on, g: Atlas V's 500 series
@@ -397,6 +445,9 @@ impl Default for FlightProfile {
             pitch_kick_deg: None,
             booster_guidance_after: None,
             throttle_schedule: Vec::new(),
+            core_throttle_with_strap_ons: Vec::new(),
+            strap_on_throttle_schedule: Vec::new(),
+            strap_on_separation_delay: 0.0,
             max_accel_g: 6.0,
             max_accel_g_with_fairing: None,
             max_q_kpa: None,
@@ -492,6 +543,7 @@ mod tests {
             thrust_sl: Some(845_000.0),
             throttle_min: 0.4,
             throttle_max: 1.0,
+            throttle_min_sl: None,
             skirt: None,
         };
         assert!((e.thrust(1.0, P_SL) - 845_000.0).abs() < 1e-6);
@@ -549,13 +601,17 @@ mod tests {
                 thrust_sl: None,
                 throttle_min: 1.0,
                 throttle_max: 1.0,
+                throttle_min_sl: None,
                 skirt: None,
             },
+            engine_count: 1,
             diameter: 1.6,
             length: 20.0,
             thrust_curve: vec![[0.0, 0.5], [1.0, 0.5]],
             cant_deg: 0.0,
             lit_before_liftoff: 0.0,
+            descent_drag: None,
+            lift_to_drag: 0.0,
         };
         assert_eq!(b.burnt_by_liftoff(), 0.0);
         b.lit_before_liftoff = 1.2;
