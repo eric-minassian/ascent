@@ -1,10 +1,22 @@
 // Camera modes: chase (orbit around the followed body in its local horizon frame), ground (a
 // tracking camera at a viewing site near the pad) and Earth (orbit around the planet).
 import * as THREE from 'three';
-import { R_EQ } from '../sim/geo.ts';
+import { FLATTENING, R_EQ } from '../sim/geo.ts';
 import type { CameraMode } from '../state/store.ts';
 
 const clamp = (x: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, x));
+
+/** The least height the chase camera keeps above the surface, m: a person's eye level. */
+const CLEARANCE = 2;
+const R_POLAR = R_EQ * (1 - FLATTENING);
+
+/** Height of Earth-fixed `p` above the ellipsoid along its radius, m (near the surface the radial and normal heights differ by under a metre). */
+function heightAboveSurface(p: THREE.Vector3): number {
+  const r = p.length();
+  const sin = p.z / r;
+  const cos = Math.sqrt(1 - sin * sin);
+  return r - (R_EQ * R_POLAR) / Math.hypot(R_POLAR * cos, R_EQ * sin);
+}
 
 export interface CameraTarget {
   /** Earth-fixed position, m. */
@@ -141,8 +153,12 @@ export class CameraRig {
       if (east.lengthSq() < 1e-12) east.set(1, 0, 0);
       east.normalize();
       north.crossVectors(up, east);
-      const { azimuth, elevation } = this.chase;
       const d = this.chase.distance * Math.max(target.size, 4);
+      // Near the ground the orbit flattens to skim the surface instead of passing under it: the
+      // angle a drag set below that is given up, so dragging back up moves the view at once.
+      const lowest = Math.asin(clamp((CLEARANCE - heightAboveSurface(focus)) / d, -1, 1));
+      this.chase.elevation = Math.max(this.chase.elevation, lowest);
+      const { azimuth, elevation } = this.chase;
       camera.position
         .copy(focus)
         .addScaledVector(north, d * Math.cos(elevation) * Math.cos(azimuth))
