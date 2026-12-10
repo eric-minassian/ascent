@@ -1959,10 +1959,11 @@ pub fn h3(solids: u32, fairing: H3Fairing) -> VehicleSpec {
             // later on all three.
             separation_delay: 7.0,
             ignition_delay: 13.0,
-            // JAXA drops the fairing at T+2:55 and 127 km on F7, by which point the
-            // free-molecular heating is down to about 85 W/m², far under the 1,135 W/m² most
-            // user's guides allow. The same limit drops F3's at T+3:28 and 119 km, as flown.
-            fairing_heating_limit: 85.0,
+            // JAXA drops the fairing at T+2:56 and 127 km on F7 and at T+3:27 and 119 km on F3. In
+            // each launch's air the free-molecular heating is down to about 90 W/m² by then, far
+            // under the 1,135 W/m² most user's guides allow; that limit drops them 0.3 s early
+            // and 1.3 s late.
+            fairing_heating_limit: 90.0,
             fairing_after_ignition: None,
             separation_dv: 1.0,
             hot_staging_engines: 0,
@@ -2356,6 +2357,7 @@ impl Starlink {
             }),
             duration: 3.0 * 3600.0,
             weather: weather(self.id),
+            landing_weather: None,
             published: published(self.id),
         }
     }
@@ -2413,6 +2415,7 @@ impl AtlasLeo {
             }),
             duration: 2.5 * 3600.0,
             weather: weather(self.id),
+            landing_weather: None,
             published: published(self.id),
         }
     }
@@ -2491,6 +2494,7 @@ impl FalconLeo {
             }),
             duration: self.deorbit_time + 3_600.0,
             weather: weather(self.id),
+            landing_weather: None,
             published: published(self.id),
         }
     }
@@ -2562,6 +2566,7 @@ impl ArianeLeo {
             }),
             duration: 4.0 * 3600.0,
             weather: weather(self.id),
+            landing_weather: None,
             published: published(self.id),
         }
     }
@@ -2639,6 +2644,7 @@ impl FalconGto {
             }),
             duration: 9.0 * 3600.0,
             weather: weather(self.id),
+            landing_weather: None,
             published: published(self.id),
         }
     }
@@ -2998,6 +3004,7 @@ fn viasat3_f3() -> MissionSpec {
         disposal: None,
         duration: 6.0 * 3600.0,
         weather: weather("viasat-3-f3"),
+        landing_weather: None,
         published: published("viasat-3-f3"),
     }
 }
@@ -3060,6 +3067,7 @@ fn roman_mission() -> MissionSpec {
         disposal: None,
         duration: 3.0 * 3600.0,
         weather: weather("roman"),
+        landing_weather: None,
         published: published("roman"),
     }
 }
@@ -3106,6 +3114,7 @@ fn cygnus_ng24() -> MissionSpec {
         }),
         duration: deorbit_time + 3_600.0,
         weather: weather("cygnus-ng-24"),
+        landing_weather: None,
         published: published("cygnus-ng-24"),
     }
 }
@@ -3171,6 +3180,7 @@ fn alos4_mission() -> MissionSpec {
         }),
         duration: deorbit_time + 3_600.0,
         weather: weather("alos-4"),
+        landing_weather: None,
         published: published("alos-4"),
     }
 }
@@ -3224,6 +3234,7 @@ fn htv_x1_mission() -> MissionSpec {
         }),
         duration: deorbit_time + 3_600.0,
         weather: weather("htv-x1"),
+        landing_weather: None,
         published: published("htv-x1"),
     }
 }
@@ -3271,6 +3282,7 @@ fn crew_12() -> MissionSpec {
         }),
         duration: deorbit_time + 3_600.0,
         weather: weather("crew-12"),
+        landing_weather: None,
         published: published("crew-12"),
     }
 }
@@ -3319,6 +3331,7 @@ fn crs_34() -> MissionSpec {
         }),
         duration: deorbit_time + 3_600.0,
         weather: weather("crs-34"),
+        landing_weather: None,
         published: published("crs-34"),
     }
 }
@@ -3598,6 +3611,7 @@ fn vulcan_cert1() -> MissionSpec {
         }),
         duration: 4.5 * 3600.0,
         weather: weather("vulcan-cert-1"),
+        landing_weather: None,
         published: published("vulcan-cert-1"),
     }
 }
@@ -3662,6 +3676,7 @@ fn amazon_leo_lv01() -> MissionSpec {
         }),
         duration: 2.5 * 3600.0,
         weather: weather("amazon-leo-lv-01"),
+        landing_weather: None,
         published: published("amazon-leo-lv-01"),
     }
 }
@@ -3765,6 +3780,7 @@ fn ng2() -> MissionSpec {
         }),
         duration: 6_120.0,
         weather: weather("ng-2"),
+        landing_weather: None,
         published: published("ng-2"),
     }
 }
@@ -3877,6 +3893,7 @@ fn ng3() -> MissionSpec {
         }),
         duration: 11_400.0,
         weather: weather("ng-3"),
+        landing_weather: None,
         published: published("ng-3"),
     }
 }
@@ -3999,6 +4016,8 @@ fn starship_flight_15() -> MissionSpec {
         }),
         duration: 81_300.0,
         weather: weather("starship-flight-15"),
+        // Brownsville's sonde nearest the catch, 1.7 h after it.
+        landing_weather: weather("starship-flight-15-landing"),
         published: published("starship-flight-15"),
     }
 }
@@ -4101,6 +4120,7 @@ fn electron_f60() -> MissionSpec {
         disposal: None,
         duration: 5_400.0,
         weather: weather("electron-f60"),
+        landing_weather: None,
         published: published("electron-f60"),
     }
 }
@@ -4150,6 +4170,7 @@ fn electron_f77() -> MissionSpec {
         disposal: None,
         duration: 5_400.0,
         weather: weather("electron-f77"),
+        landing_weather: None,
         published: published("electron-f77"),
     }
 }
@@ -4170,6 +4191,7 @@ fn weather(id: &str) -> Option<Sounding> {
         "amazon-leo-le-02" => include_str!("../data/weather/amazon-leo-le-02.json"),
         "vulcan-cert-1" => include_str!("../data/weather/vulcan-cert-1.json"),
         "amazon-leo-lv-01" => include_str!("../data/weather/amazon-leo-lv-01.json"),
+        // The Cape's sonde nearest NG-2 burst at 22.8 km, past max-Q.
         "ng-2" => include_str!("../data/weather/ng-2.json"),
         "ng-3" => include_str!("../data/weather/ng-3.json"),
         "echostar-xxv" => include_str!("../data/weather/echostar-xxv.json"),
@@ -4177,11 +4199,14 @@ fn weather(id: &str) -> Option<Sounding> {
         "cygnus-ng-24" => include_str!("../data/weather/cygnus-ng-24.json"),
         "crew-12" => include_str!("../data/weather/crew-12.json"),
         "crs-34" => include_str!("../data/weather/crs-34.json"),
+        // Kagoshima's sonde 2.3 h before ALOS-4 burst at 20.9 km, past max-Q; the next to reach
+        // higher went up 9.6 h after it.
         "alos-4" => include_str!("../data/weather/alos-4.json"),
         "htv-x1" => include_str!("../data/weather/htv-x1.json"),
         "viasat-3-f3" => include_str!("../data/weather/viasat-3-f3.json"),
         "roman" => include_str!("../data/weather/roman.json"),
         "starship-flight-15" => include_str!("../data/weather/starship-flight-15.json"),
+        "starship-flight-15-landing" => include_str!("../data/weather/starship-flight-15-landing.json"),
         "electron-f60" => include_str!("../data/weather/electron-f60.json"),
         "electron-f77" => include_str!("../data/weather/electron-f77.json"),
         _ => return None,

@@ -63,10 +63,10 @@ impl Plan<'_> {
         subsonic + (entry - subsonic) * f
     }
 
-    /// Air-relative velocity, Mach number and drag deceleration (m/s²) at `s`.
-    fn ship_aero(&self, cfg: &BodyConfig, s: &State) -> (DVec3, f64, f64) {
-        let atm = self.env.atmosphere.at(altitude(s.r).max(0.0));
-        let air = self.env.air_velocity(s.r, s.v);
+    /// Air-relative velocity, Mach number and drag deceleration (m/s²) at (t, s).
+    fn ship_aero(&self, cfg: &BodyConfig, t: f64, s: &State) -> (DVec3, f64, f64) {
+        let atm = self.env.air(t).at(altitude(s.r).max(0.0));
+        let air = self.env.air_velocity(t, s.r, s.v);
         let speed = air.length();
         let mach = if atm.speed_of_sound > 0.0 {
             speed / atm.speed_of_sound
@@ -81,8 +81,8 @@ impl Plan<'_> {
     /// trimmed L/D. The nose stands at the angle of attack that makes that L/D for a long body in
     /// hypersonic flow, where the air presses only on the side it faces and lift over drag is the
     /// angle's cotangent: about 60° for 0.6, near broadside falling subsonic.
-    fn ship_glide(&self, cfg: &BodyConfig, s: &State, lift: Option<DVec3>) -> Command {
-        let (air, mach, drag) = self.ship_aero(cfg, s);
+    fn ship_glide(&self, cfg: &BodyConfig, t: f64, s: &State, lift: Option<DVec3>) -> Command {
+        let (air, mach, drag) = self.ship_aero(cfg, t, s);
         let ld = self.upper_lift_to_drag(mach);
         let along = air.normalize_or(-s.r.normalize());
         let lift = lift.unwrap_or_else(|| lift_direction(s.r, air, 0.0));
@@ -100,11 +100,11 @@ impl Plan<'_> {
             if alt <= ignite_at {
                 break;
             }
-            let (air, mach, _) = self.ship_aero(cfg, &s);
+            let (air, mach, _) = self.ship_aero(cfg, t, &s);
             let cmd = if mach > SUBSONIC {
-                self.ship_glide(cfg, &s, Some(lift_direction(s.r, air, bank)))
+                self.ship_glide(cfg, t, &s, Some(lift_direction(s.r, air, bank)))
             } else {
-                let mut cmd = self.ship_glide(cfg, &s, None);
+                let mut cmd = self.ship_glide(cfg, t, &s, None);
                 cmd.aero_accel = DVec3::ZERO;
                 cmd
             };
@@ -277,7 +277,7 @@ impl Plan<'_> {
                 };
             }
 
-            let (air, mach, drag) = self.ship_aero(&cfg, &s);
+            let (air, mach, drag) = self.ship_aero(&cfg, t, &s);
             let h;
             let mut cmd;
             match phase {
@@ -317,7 +317,7 @@ impl Plan<'_> {
                     } else {
                         bank
                     };
-                    cmd = self.ship_glide(&cfg, &s, Some(lift_direction(s.r, air, fly)));
+                    cmd = self.ship_glide(&cfg, t, &s, Some(lift_direction(s.r, air, fly)));
                     h = if alt > 60_000.0 { 0.5 } else { 0.2 };
                     if mach < SUBSONIC {
                         phase = Phase::Fall;
@@ -345,7 +345,7 @@ impl Plan<'_> {
                         want = want.normalize_or_zero() * cap;
                     }
                     let lift = want.normalize_or(lift_direction(s.r, air, 0.0));
-                    cmd = self.ship_glide(&cfg, &s, Some(lift));
+                    cmd = self.ship_glide(&cfg, t, &s, Some(lift));
                     cmd.aero_accel = want;
                     h = 0.1;
                     // Light at the last moment the burn, turning upright as it goes, still stops

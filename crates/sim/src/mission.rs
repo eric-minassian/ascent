@@ -402,6 +402,10 @@ pub struct MissionSpec {
     /// The air on the day: a sounding from near the launch, or the standard atmosphere without.
     #[serde(default)]
     pub weather: Option<Sounding>,
+    /// The air on a later day a stage comes home through: a sounding from near its landing. The
+    /// flight passes from the launch's air to this one halfway between the two releases.
+    #[serde(default)]
+    pub landing_weather: Option<Sounding>,
     /// The flight as its provider published it, to compare the simulation with.
     #[serde(default)]
     pub published: Option<PublishedTimeline>,

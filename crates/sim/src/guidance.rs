@@ -90,12 +90,12 @@ pub struct Fairing {
     pub not_before: f64,
 }
 
-/// Free-molecular heating on a surface facing the flow, ½ρv³ (W/m²): what payload fairings are
-/// kept on for.
-pub fn fairing_heating(env: &Environment, s: &State) -> f64 {
+/// Free-molecular heating on a surface facing the flow at mission time `t`, ½ρv³ (W/m²): what
+/// payload fairings are kept on for.
+pub fn fairing_heating(env: &Environment, t: f64, s: &State) -> f64 {
     let alt = crate::frames::ecef_to_geodetic(s.r).alt;
-    let v = env.air_velocity(s.r, s.v).length();
-    0.5 * env.atmosphere.at(alt).density * v * v * v
+    let v = env.air_velocity(t, s.r, s.v).length();
+    0.5 * env.air(t).at(alt).density * v * v * v
 }
 
 impl UpperStage {
@@ -136,7 +136,7 @@ impl UpperStage {
     pub fn drop_fairing_if_due(&mut self, env: &Environment, t: f64, s: &State) -> bool {
         if let Some(f) = self.fairing
             && t >= f.not_before
-            && fairing_heating(env, s) <= f.heating_limit
+            && fairing_heating(env, t, s) <= f.heating_limit
         {
             self.cfg.fixed_mass -= f.mass;
             self.fairing = None;

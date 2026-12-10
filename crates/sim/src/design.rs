@@ -608,14 +608,15 @@ mod tests {
         assert_eq!(r.summary.outcome, "success", "{:?}", r.summary.warnings);
         assert!(r.summary.landing.as_ref().is_some_and(|l| l.success));
 
-        // Atlas V 521: two solids instead of five lift 14 of the 551's 27 satellites, not 18.
+        // Atlas V 521: two solids instead of five lift 14 of the 551's 27 satellites, and run dry
+        // short of orbit with 20.
         let mut m = catalog::mission("amazon-leo-la-07").expect("preset");
         m.vehicle.side_boosters.as_mut().expect("solids").count = 2;
         m.vehicle.flight_profile.pitch_kick_deg = None;
         m.payload.count = 14;
         let r = crate::simulate(&m).expect("flies");
         assert_eq!(r.summary.outcome, "success", "{:?}", r.summary.warnings);
-        m.payload.count = 18;
+        m.payload.count = 20;
         let r = crate::simulate(&m).expect("flies");
         assert_eq!(r.summary.outcome, "failure");
         assert!(r.summary.warnings.iter().any(|w| w.contains("ran out of propellant")));

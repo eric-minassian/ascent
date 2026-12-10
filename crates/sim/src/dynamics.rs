@@ -16,7 +16,11 @@ pub struct Environment {
     pub epoch: Epoch,
     /// Earth rotation angle at t = 0, rad.
     pub theta0: f64,
+    /// The air at launch.
     pub atmosphere: Atmosphere,
+    /// The air on a later day a stage comes back down through, and the mission time it takes over
+    /// from the launch's.
+    pub later: Option<(f64, Atmosphere)>,
 }
 
 impl Environment {
@@ -26,17 +30,27 @@ impl Environment {
             epoch,
             theta0: epoch.gmst(),
             atmosphere: Atmosphere::default(),
+            later: None,
         }
     }
 
-    /// Velocity relative to the air: the Earth's rotation and the wind taken out.
-    pub fn air_velocity(&self, r: DVec3, v: DVec3) -> DVec3 {
-        let (_, _, alt, east, north, _) = local_frame(r);
-        self.air_velocity_in(r, v, alt, east, north)
+    /// The air at mission time `t`.
+    pub fn air(&self, t: f64) -> &Atmosphere {
+        match &self.later {
+            Some((from, air)) if t >= *from => air,
+            _ => &self.atmosphere,
+        }
     }
 
-    fn air_velocity_in(&self, r: DVec3, v: DVec3, alt: f64, east: DVec3, north: DVec3) -> DVec3 {
-        let (we, wn) = self.atmosphere.wind(alt.max(0.0));
+    /// Velocity relative to the air at mission time `t`: the Earth's rotation and the wind taken
+    /// out.
+    pub fn air_velocity(&self, t: f64, r: DVec3, v: DVec3) -> DVec3 {
+        let (_, _, alt, east, north, _) = local_frame(r);
+        self.air_velocity_in(t, r, v, alt, east, north)
+    }
+
+    fn air_velocity_in(&self, t: f64, r: DVec3, v: DVec3, alt: f64, east: DVec3, north: DVec3) -> DVec3 {
+        let (we, wn) = self.air(t).wind(alt.max(0.0));
         relative_velocity(r, v) - east * we - north * wn
     }
 
@@ -265,9 +279,9 @@ pub fn steering_direction(steering: &Steering, t: f64, r: DVec3, v: DVec3) -> DV
 pub fn evaluate(env: &Environment, cfg: &BodyConfig, cmd: &Command, t: f64, s: &State) -> (Derivative, Diagnostics) {
     let mass = cfg.mass(s);
     let (lat, lon, alt, east, north, _) = local_frame(s.r);
-    let atm = env.atmosphere.at(alt.max(0.0));
+    let atm = env.air(t).at(alt.max(0.0));
     let v_rel = s.v - OMEGA_VEC.cross(s.r);
-    let v_air = env.air_velocity_in(s.r, s.v, alt, east, north);
+    let v_air = env.air_velocity_in(t, s.r, s.v, alt, east, north);
     let speed = v_air.length();
     let mach = if atm.speed_of_sound > 0.0 {
         speed / atm.speed_of_sound

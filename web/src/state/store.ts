@@ -133,7 +133,7 @@ export const useStore = create<Store>((set, get) => ({
     // The provider's timeline describes the preset as flown: a changed vehicle, payload, orbit,
     // site or clock makes it another flight, but the same flight through another atmosphere still
     // compares.
-    const sameFlight = Object.keys(patch).every((k) => k === 'weather');
+    const sameFlight = Object.keys(patch).every((k) => k === 'weather' || k === 'landingWeather');
     const next = { ...draft, ...patch, ...(sameFlight ? {} : { published: null }) };
     const kept = keep(designs, next);
     if (kept !== designs) saveDesigns(kept);

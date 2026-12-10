@@ -297,6 +297,8 @@ pub struct Summary {
     pub upper_prop_at_seco: Option<f64>,
     /// The sounding flown through; none for the standard atmosphere.
     pub weather: Option<Weather>,
+    /// The sounding a stage comes home through on a later day.
+    pub landing_weather: Option<Weather>,
     /// The mission's published timeline against the simulated events.
     pub published: Option<Comparison>,
     pub warnings: Vec<String>,
