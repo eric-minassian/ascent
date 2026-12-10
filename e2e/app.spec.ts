@@ -133,6 +133,29 @@ test('turns NG-3 onto BlueBird 7’s plane and lands on one engine', async ({ pa
   expect(errors).toEqual([]);
 });
 
+test('flies Starship Flight 15: Super Heavy offshore, the ship home to the tower’s arms', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto('/');
+  await expect(page.getByText('Success', { exact: true })).toBeVisible({ timeout: 60_000 });
+  await page.getByRole('tab', { name: 'Mission' }).click();
+  await page.getByLabel('Preset').selectOption('starship-flight-15');
+  await expect(page.getByLabel('Return')).toHaveValue('recover');
+  await expect(page.getByLabel('Return').locator('option:checked')).toHaveText('Catch at OLP-2 tower');
+  await page.getByRole('button', { name: 'Simulate' }).click();
+  await page.getByRole('tab', { name: 'Events' }).click();
+  await expect(page.getByRole('button', { name: /Booster splashdown/ })).toBeVisible({ timeout: 90_000 });
+  await expect(page.getByRole('button', { name: /Landing burn on 1 engine/ }).last()).toBeVisible();
+  await page.getByRole('button', { name: /Starship tower catch/ }).click();
+  await expect(page.getByTestId('clock')).toHaveText(/T\+22:3\d:\d\d/);
+  await page.getByRole('tab', { name: 'Summary' }).click();
+  await expect(page.getByRole('heading', { name: 'Starship catch' })).toBeVisible();
+  await expect(page.getByText('Caught', { exact: true })).toBeVisible();
+  await expect(page.getByText('Splashed down', { exact: true })).toBeVisible();
+  await expect(page.getByText('Against SpaceX’s timeline')).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
 test('flies HTV-X1 on H3 into the station’s plane against JAXA’s timeline', async ({ page }) => {
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(e.message));

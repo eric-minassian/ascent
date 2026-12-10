@@ -57,6 +57,28 @@ export interface StageSpec {
   engineCount: number;
   diameter: number;
   length: number;
+  /** Vacuum engines that burn beside `engine` whenever the stage burns at full strength. */
+  vacuumEngines?: EngineGroup | null;
+  look?: StageLook;
+}
+
+/** Engines of one kind and how many there are. */
+export interface EngineGroup {
+  engine: EngineSpec;
+  count: number;
+}
+
+/** What a stage looks like from outside (crates/sim `StageLook`). */
+export interface StageLook {
+  finish?: 'paint' | 'stainless';
+  /** Ends in its own nose and carries its payload inside: no fairing or payload on top. */
+  nose?: boolean;
+  /** Grid fins round the top of a booster that flies back; the usual four without a count. */
+  gridFins?: number | null;
+  /** Landing legs; the usual four without a count, none on one the tower catches. */
+  legs?: number | null;
+  /** Two forward and two aft flaps, and a heat shield down the side that faces the flow coming home. */
+  flaps?: boolean;
 }
 
 export interface SideBoosterSpec {
@@ -103,6 +125,8 @@ export interface FlightProfile {
   fairingHeatingLimit: number;
   fairingAfterIgnition?: number;
   separationDv: number;
+  /** First-stage engines that burn on at their lowest throttle through hot staging; 0 for cold staging. */
+  hotStagingEngines?: number;
   /** How long the first stage's engines run held down on the pad before release, s. */
   holdDown?: number;
 }
@@ -125,6 +149,10 @@ export interface VehicleSpec {
   ascentDrag: DragCurve;
   boosterDescentDrag?: DragCurve | null;
   boosterLiftToDrag: number;
+  /** Drag of an upper stage that comes back from orbit, belly first, on its planform. */
+  upperDescentDrag?: DragCurve | null;
+  /** The lift-to-drag ratio its flaps trim it to: through entry, and falling subsonic. */
+  upperLiftToDrag?: [number, number];
   flightProfile: FlightProfile;
 }
 
@@ -209,7 +237,20 @@ export interface GroundPoint {
 
 export type LandingTarget =
   | { kind: 'droneShip'; name: string; downrangeKm?: number | null }
-  | { kind: 'landingZone'; name: string; lat: number; lon: number };
+  | { kind: 'landingZone'; name: string; lat: number; lon: number }
+  /** Caught by a launch tower's arms, with its engines `height` m above the pad. */
+  | { kind: 'tower'; name: string; lat: number; lon: number; height: number }
+  | { kind: 'splashdown'; name: string; lat: number; lon: number };
+
+/** A landing burn that lights more engines than it lands on and steps down as it slows. */
+export interface LandingIgnition {
+  engines: number;
+  throttle: number;
+  /** Ground speed at which the extra engines shut down, m/s. */
+  handoverSpeed: number;
+  /** A step on the way down, before `landingEngines` take over. */
+  then?: { engines: number; handoverSpeed: number } | null;
+}
 
 export interface BoosterRecovery {
   target: LandingTarget;
@@ -222,7 +263,17 @@ export interface BoosterRecovery {
   entryBurn?: { engines: number; throttle: number; startKm: number; endSpeed: number } | null;
   landingEngines: number;
   landingThrottle: number;
-  landingIgnition?: { engines: number; throttle: number; handoverSpeed: number } | null;
+  landingIgnition?: LandingIgnition | null;
+}
+
+/** How an upper stage built to come back from orbit lands after its deorbit burn. */
+export interface UpperRecovery {
+  target: LandingTarget;
+  landingEngines: number;
+  landingThrottle: number;
+  landingIgnition?: LandingIgnition | null;
+  /** How fast the landing burn swings it upright, deg/s. */
+  flipRateDeg: number;
 }
 
 export type BurnTrigger = { kind: 'at'; t: number } | { kind: 'apogee' } | { kind: 'perigee' };
@@ -239,6 +290,8 @@ export interface BurnPlan {
   trigger: BurnTrigger;
   goal: BurnGoal;
   throttle: number;
+  /** On this many of the stage's main engines alone, vacuum engines dark. */
+  engines?: number | null;
 }
 
 /**
@@ -265,6 +318,8 @@ export interface MissionSpec {
   recovery?: BoosterRecovery | null;
   /** How each liquid strap-on comes back, in order; any without one is expended. */
   sideRecovery?: BoosterRecovery[];
+  /** The upper stage's way home after its disposal burn, for one built to come back. */
+  upperRecovery?: UpperRecovery | null;
   burns: BurnPlan[];
   deployTime?: number | null;
   deployDuration?: number;
@@ -397,6 +452,10 @@ export interface Part {
   propellant: Propellant | null;
   /** Which of the run's exhausts those engines make. */
   exhaust: number | null;
+  /** Vacuum engines beside them, and their exhaust. */
+  vacuumEngines: number;
+  vacuumExhaust: number | null;
+  look: StageLook;
 }
 
 /** One engine's exhaust, for drawing its plume. */
@@ -494,6 +553,10 @@ export interface Landing {
   target: string;
   /** On a drone ship rather than a landing zone. */
   ship: boolean;
+  /** Caught by the launch tower's arms. */
+  caught: boolean;
+  /** Brought down at sea, where nothing recovers it. */
+  splashdown: boolean;
   lat: number;
   lon: number;
   downrangeKm: number;
@@ -530,6 +593,8 @@ export interface Summary {
   landing: Landing | null;
   /** The strap-ons flown back, in order. */
   sideLandings: Landing[];
+  /** The upper stage's, for one that comes home. */
+  upperLanding: Landing | null;
   upperPropAtSeco: number | null;
   weather: Weather | null;
   published: Comparison | null;

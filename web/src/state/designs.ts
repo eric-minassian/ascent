@@ -127,31 +127,32 @@ export function ownPayload(p: PayloadSpec): PayloadSpec {
  * range's arrangements for the real one no longer hold: its drone ship waits where this booster
  * comes down, and no drop zone is set for its first stage.
  */
-type Recovery = Pick<MissionSpec, 'recovery' | 'sideRecovery'>;
+type Recovery = Pick<MissionSpec, 'recovery' | 'sideRecovery' | 'upperRecovery'>;
 
 /**
- * What of a mission's recovery `vehicle` can fly: its first stage back if that's built to land, and
- * as many side boosters as it has that are.
+ * What of a mission's recovery `vehicle` can fly: its first stage back if that's built to land, as
+ * many side boosters as it has that are, and its upper stage home if that's built to come back.
  */
 export function recoveryFor(vehicle: VehicleSpec, mission: Recovery): Recovery {
   const sides = vehicle.sideBoosters?.descentDrag ? vehicle.sideBoosters.count : 0;
   return {
     recovery: vehicle.boosterDescentDrag ? (mission.recovery ?? null) : null,
     sideRecovery: (mission.sideRecovery ?? []).slice(0, sides),
+    upperRecovery: vehicle.upperDescentDrag ? (mission.upperRecovery ?? null) : null,
   };
 }
 
 export function withVehicle(mission: MissionSpec, change: (v: VehicleSpec) => VehicleSpec): Partial<MissionSpec> {
   const copied = !isDesign(mission.vehicle.id);
   const vehicle = change(ownVehicle(mission.vehicle));
-  let { recovery, sideRecovery } = recoveryFor(vehicle, mission);
+  let { recovery, ...rest } = recoveryFor(vehicle, mission);
   const target = recovery?.target;
   if (copied && recovery && target?.kind === 'droneShip')
     recovery = { ...recovery, target: { ...target, downrangeKm: null } };
   return {
     vehicle,
     recovery,
-    sideRecovery,
+    ...rest,
     ...(copied ? { orbit: { ...mission.orbit, firstStageDrop: null } } : {}),
   };
 }

@@ -22,6 +22,7 @@ import type {
   EngineSpec,
   PayloadSpec,
   SideBoosterSpec,
+  StageLook,
   StageSpec,
   VehicleSpec,
 } from '../sim/types.ts';
@@ -134,16 +135,32 @@ function StageFields({
   title,
   stage,
   engines,
+  upper,
+  flownBack,
   onChange,
 }: {
   title: string;
   stage: StageSpec;
   engines: EngineSpec[];
+  /** The top stage, which can carry vacuum engines and end in its own nose. */
+  upper: boolean;
+  /** Built to fly back: grid fins and legs on a booster, flaps on an upper stage. */
+  flownBack: boolean;
   onChange: (stage: StageSpec) => void;
 }) {
   const id = useId();
+  const vacuumId = useId();
+  const finishId = useId();
+  const noseId = useId();
+  const flapsId = useId();
   const known = engines.findIndex((e) => same(e, stage.engine));
   const set = (patch: Partial<StageSpec>) => onChange({ ...stage, ...patch });
+  const vacuum = stage.vacuumEngines ?? null;
+  // Vacuum engines draw on the stage's own tanks.
+  const vacuumChoices = engines.filter((e) => e.thrustSl == null && e.propellant === stage.engine.propellant);
+  const knownVacuum = vacuum ? vacuumChoices.findIndex((e) => same(e, vacuum.engine)) : -1;
+  const look = stage.look ?? {};
+  const setLook = (patch: Partial<StageLook>) => set({ look: { ...look, ...patch } });
   return (
     <FieldSet>
       <FieldLegend variant="label">{title}</FieldLegend>
@@ -167,6 +184,31 @@ function StageFields({
             {known < 0 && <NativeSelectOption value="own">{engineLabel(stage.engine)}</NativeSelectOption>}
           </NativeSelect>
         </Field>
+        {upper && (
+          <Field>
+            <FieldLabel htmlFor={vacuumId}>Vacuum engines alongside</FieldLabel>
+            <NativeSelect
+              id={vacuumId}
+              size="compact"
+              value={vacuum ? (knownVacuum >= 0 ? String(knownVacuum) : 'own') : 'none'}
+              onChange={(e) => {
+                if (e.target.value === 'none') return set({ vacuumEngines: null });
+                const engine = vacuumChoices[Number(e.target.value)];
+                if (engine) set({ vacuumEngines: { engine: structuredClone(engine), count: vacuum?.count ?? 3 } });
+              }}
+            >
+              <NativeSelectOption value="none">None</NativeSelectOption>
+              {vacuumChoices.map((e, i) => (
+                <NativeSelectOption key={engineLabel(e)} value={String(i)}>
+                  {engineLabel(e)}
+                </NativeSelectOption>
+              ))}
+              {vacuum && knownVacuum < 0 && (
+                <NativeSelectOption value="own">{engineLabel(vacuum.engine)}</NativeSelectOption>
+              )}
+            </NativeSelect>
+          </Field>
+        )}
         <div className="grid grid-cols-2 gap-3">
           <NumberField
             label="Engines"
@@ -175,6 +217,15 @@ function StageFields({
             max={64}
             onChange={(n) => set({ engineCount: Math.round(n) })}
           />
+          {vacuum && (
+            <NumberField
+              label="Vacuum engines"
+              value={vacuum.count}
+              min={1}
+              max={64}
+              onChange={(n) => set({ vacuumEngines: { ...vacuum, count: Math.round(n) } })}
+            />
+          )}
           <NumberField
             label="Propellant"
             unit="t"
@@ -212,6 +263,60 @@ function StageFields({
             onChange={(length) => set({ length })}
           />
         </div>
+        <FieldSet>
+          <FieldLegend variant="label" className="font-normal text-muted-foreground">
+            Outside
+          </FieldLegend>
+          <FieldGroup className="gap-3">
+            <Field>
+              <FieldLabel htmlFor={finishId}>Finish</FieldLabel>
+              <NativeSelect
+                id={finishId}
+                size="compact"
+                value={look.finish ?? 'paint'}
+                onChange={(e) => setLook({ finish: e.target.value === 'stainless' ? 'stainless' : 'paint' })}
+              >
+                <NativeSelectOption value="paint">Painted</NativeSelectOption>
+                <NativeSelectOption value="stainless">Bare stainless steel</NativeSelectOption>
+              </NativeSelect>
+            </Field>
+            {upper && (
+              <Field orientation="horizontal">
+                <Switch id={noseId} checked={look.nose ?? false} onCheckedChange={(nose) => setLook({ nose })} />
+                <FieldLabel htmlFor={noseId} className="font-normal">
+                  Its own nose, with the payload inside
+                </FieldLabel>
+              </Field>
+            )}
+            {upper && flownBack && (
+              <Field orientation="horizontal">
+                <Switch id={flapsId} checked={look.flaps ?? false} onCheckedChange={(flaps) => setLook({ flaps })} />
+                <FieldLabel htmlFor={flapsId} className="font-normal">
+                  Flaps and heat shield
+                </FieldLabel>
+              </Field>
+            )}
+            {!upper && flownBack && (
+              <div className="grid grid-cols-2 gap-3">
+                <NumberField
+                  label="Grid fins"
+                  value={look.gridFins ?? 4}
+                  min={0}
+                  max={8}
+                  onChange={(n) => setLook({ gridFins: Math.round(n) })}
+                />
+                <NumberField
+                  label="Landing legs"
+                  unit="0 to be caught"
+                  value={look.legs ?? 4}
+                  min={0}
+                  max={8}
+                  onChange={(n) => setLook({ legs: Math.round(n) })}
+                />
+              </div>
+            )}
+          </FieldGroup>
+        </FieldSet>
       </FieldGroup>
     </FieldSet>
   );
@@ -384,6 +489,14 @@ function LimitFields({
           </div>
         </FieldSet>
         <NumberField
+          label="Engines lit through staging"
+          unit="0 for cold staging"
+          value={p.hotStagingEngines ?? 0}
+          min={0}
+          max={vehicle.stages[0]?.engineCount ?? 0}
+          onChange={(n) => set({ hotStagingEngines: Math.round(n) })}
+        />
+        <NumberField
           label="Dynamic-pressure limit"
           unit="kPa, 0 for none"
           value={p.maxQKpa ?? 0}
@@ -503,15 +616,27 @@ export function DesignEditor() {
 
       {vehicle.stages
         .map((stage, i) => ({ stage, i, title: STAGE_TITLES[i] ?? `Stage ${i + 1}` }))
-        .map(({ stage, i, title }) => (
-          <StageFields
-            key={title}
-            title={title}
-            stage={stage}
-            engines={catalog.engines}
-            onChange={(next) => editVehicle((v) => ({ ...v, stages: v.stages.map((s, j) => (j === i ? next : s)) }))}
-          />
-        ))}
+        .map(({ stage, i, title }) => {
+          const upper = i === vehicle.stages.length - 1;
+          return (
+            <StageFields
+              key={title}
+              title={title}
+              stage={stage}
+              engines={catalog.engines}
+              upper={upper}
+              flownBack={upper ? vehicle.upperDescentDrag != null : vehicle.boosterDescentDrag != null}
+              onChange={(next) =>
+                editVehicle((v) => ({
+                  ...v,
+                  stages: v.stages.map((s, j) => (j === i ? next : s)),
+                  // A stage with its own nose carries the payload inside, where no fairing goes.
+                  fairing: upper && next.look?.nose ? null : v.fairing,
+                }))
+              }
+            />
+          );
+        })}
 
       <StrapOnFields
         current={vehicle.sideBoosters ?? null}
@@ -519,7 +644,9 @@ export function DesignEditor() {
         onChange={(sideBoosters) => changeVehicle({ sideBoosters })}
       />
 
-      <FairingFields vehicle={vehicle} catalog={catalog} onChange={(fairing) => changeVehicle({ fairing })} />
+      {!vehicle.stages.at(-1)?.look?.nose && (
+        <FairingFields vehicle={vehicle} catalog={catalog} onChange={(fairing) => changeVehicle({ fairing })} />
+      )}
 
       <LimitFields
         vehicle={vehicle}

@@ -20,10 +20,12 @@ use crate::record::{
 };
 use crate::skirt::{self, Wall};
 use crate::time::Epoch;
-use crate::vehicle::{DragCurve, FairingSpec, PayloadShape, PayloadSpec, SideBoosterSpec};
+use crate::vehicle::{DragCurve, FairingSpec, PayloadShape, PayloadSpec, SideBoosterSpec, StageLook};
 use glam::DVec3;
 use std::cell::Cell;
 use std::f64::consts::PI;
+
+mod ship;
 
 /// Integration step through powered and atmospheric flight, s.
 const H_FINE: f64 = 0.05;
@@ -163,6 +165,42 @@ fn c3(g: &GravityModel, r: DVec3, v: DVec3) -> f64 {
     (v.length_squared() - 2.0 * g.potential(r)) / 1e6
 }
 
+/// How a vehicle that came down softly on `target` ends.
+fn end_of_landing(target: &LandingTarget) -> &'static str {
+    match target {
+        LandingTarget::Tower { .. } => "Caught",
+        LandingTarget::Splashdown { .. } => "Splashed down",
+        _ => "Landed",
+    }
+}
+
+/// Fastest a vehicle can come down onto legs or into the tower's arms and survive, m/s.
+const SOFT_LANDING_SPEED: f64 = 4.0;
+
+/// Farthest a landing burn steers for its target, m: tilted its 35° at most for the ten seconds
+/// or so it lasts, it moves the stage a few hundred metres.
+const MAX_DIVERT: f64 = 1_000.0;
+
+/// `from` turned toward `to` by at most `angle` rad.
+fn turn_toward(from: DVec3, to: DVec3, angle: f64) -> DVec3 {
+    let between = from.angle_between(to);
+    if between <= angle || between < 1e-9 {
+        return to;
+    }
+    let axis = from.cross(to).normalize_or(from.any_orthonormal_vector());
+    glam::DQuat::from_axis_angle(axis, angle) * from
+}
+
+/// `s` moved `height` m along the long axis `axis`: where a piece that sat that far up the stack
+/// starts on its own. Each body's track follows its own base, as the stack's follows the first
+/// stage's, so a stage or fairing set free starts where it sat rather than at the bottom.
+fn up_the_stack(s: State, axis: DVec3, height: f64) -> State {
+    State {
+        r: s.r + axis * height,
+        ..s
+    }
+}
+
 /// "1 engine", "3 engines".
 fn engines(n: u32) -> String {
     format!("{n} engine{}", if n == 1 { "" } else { "s" })
@@ -220,6 +258,8 @@ struct Returner {
     engines: u32,
     /// Lift-to-drag ratio its grid fins trim to.
     lift_to_drag: f64,
+    /// Engines still burning from hot staging, at their lowest throttle, until the turn is done.
+    hot_staging_engines: u32,
 }
 
 /// How a booster flight ended.
@@ -483,6 +523,7 @@ impl<'m> Plan<'m> {
             }
         }
         crate::design::check(v, &m.payload)?;
+        crate::design::check_mission(m)?;
         let epoch = Epoch::parse_iso(&m.launch_time)
             .ok_or_else(|| format!("Launch time {:?} isn't an ISO 8601 UTC time", m.launch_time))?;
         let mut env = Environment::new(epoch);
@@ -495,7 +536,9 @@ impl<'m> Plan<'m> {
         if o.apogee_km < o.perigee_km {
             return Err("The target apogee is below the perigee".into());
         }
-        if o.perigee_km < MIN_PERIGEE_KM {
+        // A perigee too low to stay up is a mistake unless a burn raises it later or the stage
+        // is meant to come back down, as Starship's ascents do.
+        if o.perigee_km < MIN_PERIGEE_KM && m.burns.is_empty() && m.upper_recovery.is_none() {
             return Err("The target perigee is too low to stay in orbit (under 120 km)".into());
         }
         if o.apogee_at.is_some() && o.insertion_km.is_some() {
@@ -546,6 +589,7 @@ impl<'m> Plan<'m> {
                 + self.m.payload.total_mass()
                 + sb.map_or(0.0, |b| b.dry_mass * b.count as f64),
             engine: Some(s1.engine.clone()),
+            vacuum_engines: None,
             strap_ons: sb.map(|b| StrapOns {
                 engine: b.engine.clone(),
                 count: b.count * b.engine_count,
@@ -570,6 +614,7 @@ impl<'m> Plan<'m> {
             cfg: BodyConfig {
                 fixed_mass: s2.dry_mass + v.fairing_mass() + self.m.payload.total_mass(),
                 engine: Some(s2.engine.clone()),
+                vacuum_engines: s2.vacuum_engines.clone(),
                 strap_ons: None,
                 drag: v.ascent_drag.clone(),
                 ref_area: PI * d * d / 4.0,
@@ -1084,21 +1129,20 @@ impl<'m> Plan<'m> {
                 engines: b.engine_count,
                 propellant: Some(b.engine.propellant),
                 exhaust: Some(v.stages.len()),
+                vacuum_engines: 0,
+                vacuum_exhaust: None,
+                look: StageLook::default(),
             });
         }
         let enclosed = with_fairing && v.fairing.as_ref().is_some_and(|f| f.encloses_upper_stage);
-        let shown = if enclosed { 1 } else { v.stages.len() };
-        parts.extend((0..shown).map(|i| self.stage_part(i)));
-        parts.push(self.nose_part(with_fairing));
-        parts
-    }
-
-    /// What sits on top of the upper stage: the fairing while it's on, the payload after.
-    fn nose_part(&self, with_fairing: bool) -> Part {
-        match &self.m.vehicle.fairing {
-            Some(f) if with_fairing => Self::fairing_part(f),
-            _ => self.payload_stack_part(self.m.payload.count),
+        if enclosed {
+            parts.push(self.stage_part(0));
+            parts.push(Self::fairing_part(v.fairing.as_ref().expect("enclosed by a fairing")));
+            return parts;
         }
+        parts.extend((0..v.stages.len() - 1).map(|i| self.stage_part(i)));
+        parts.extend(self.upper_parts(with_fairing, self.m.payload.count));
+        parts
     }
 
     fn fairing_part(f: &FairingSpec) -> Part {
@@ -1111,6 +1155,9 @@ impl<'m> Plan<'m> {
             engines: 0,
             propellant: None,
             exhaust: None,
+            vacuum_engines: 0,
+            vacuum_exhaust: None,
+            look: StageLook::default(),
         }
     }
 
@@ -1125,10 +1172,72 @@ impl<'m> Plan<'m> {
             engines: s.engine_count,
             propellant: Some(s.engine.propellant),
             exhaust: Some(i),
+            vacuum_engines: s.vacuum_engines.as_ref().map_or(0, |g| g.count),
+            vacuum_exhaust: s.vacuum_engines.as_ref().map(|_| self.vacuum_exhaust_index(i)),
+            look: s.look.clone(),
         }
     }
 
+    /// Where stage `i`'s vacuum engines' exhaust sits in `RunInfo::exhausts`: after the stages'
+    /// own and the strap-ons'.
+    fn vacuum_exhaust_index(&self, i: usize) -> usize {
+        let v = &self.m.vehicle;
+        v.stages.len()
+            + usize::from(v.side_boosters.is_some())
+            + v.stages[..i].iter().filter(|s| s.vacuum_engines.is_some()).count()
+    }
+
+    /// The upper stage and what rides on it: the fairing while it's on, then whichever
+    /// satellites are still aboard. A stage that carries them inside shows only itself.
+    fn upper_parts(&self, with_fairing: bool, payloads: u32) -> Vec<Part> {
+        let mut parts = vec![self.stage_part(self.m.vehicle.stages.len() - 1)];
+        if self.carries_inside() {
+            return parts;
+        }
+        match &self.m.vehicle.fairing {
+            Some(f) if with_fairing => parts.push(Self::fairing_part(f)),
+            _ if payloads > 0 => parts.push(self.payload_stack_part(payloads)),
+            _ => {}
+        }
+        parts
+    }
+
+    /// The upper stage ends in its own nose with the payload inside, as Starship's does.
+    fn carries_inside(&self) -> bool {
+        self.m.vehicle.stages.last().is_some_and(|s| s.look.nose)
+    }
+
     /// The satellites still on the stage.
+    /// Length of the upper stage, m: where what rides on it starts.
+    fn upper_length(&self) -> f64 {
+        self.m.vehicle.stages.last().map_or(0.0, |s| s.length)
+    }
+
+    /// How far up the whole stack the fairing's base sits, m: on top of the upper stage, or of the
+    /// first stage on one whose fairing encloses the upper stage.
+    fn fairing_base_on_stack(&self) -> f64 {
+        let v = &self.m.vehicle;
+        let enclosed = v.fairing.as_ref().is_some_and(|f| f.encloses_upper_stage);
+        let below = if enclosed { 1 } else { v.stages.len() };
+        v.stages[..below].iter().map(|s| s.length).sum()
+    }
+
+    /// How far up the upper stage the satellite in stack position `slot` (from the bottom) sits,
+    /// m: in its bay, below the nose, on a stage that carries them inside.
+    fn payload_base(&self, slot: u32) -> f64 {
+        let v = &self.m.vehicle;
+        let top = v.stages.last().expect("an upper stage");
+        if self.carries_inside() {
+            return top.length - top.diameter;
+        }
+        let p = &self.m.payload;
+        let spacing = match &v.fairing {
+            Some(_) => self.payload_stack_part(p.count).length / p.count.max(1) as f64,
+            None => 0.0,
+        };
+        top.length + spacing * slot as f64
+    }
+
     fn payload_stack_part(&self, count: u32) -> Part {
         let p = &self.m.payload;
         let Some(f) = &self.m.vehicle.fairing else {
@@ -1145,6 +1254,9 @@ impl<'m> Plan<'m> {
             engines: 0,
             propellant: None,
             exhaust: None,
+            vacuum_engines: 0,
+            vacuum_exhaust: None,
+            look: StageLook::default(),
         }
     }
 
@@ -1163,6 +1275,9 @@ impl<'m> Plan<'m> {
             engines: 0,
             propellant: None,
             exhaust: None,
+            vacuum_engines: 0,
+            vacuum_exhaust: None,
+            look: StageLook::default(),
         }
     }
 
@@ -1272,7 +1387,12 @@ impl<'m> Plan<'m> {
                     "Fairing separation",
                     format!("{:.0} km", altitude(s.r) / 1000.0),
                 );
-                spawns.push(Spawn::Fairings { t, s });
+                // Flying a gravity turn, the stack points along its path through the air.
+                let axis = dynamics::steering_direction(&Steering::Prograde, t, s.r, s.v);
+                spawns.push(Spawn::Fairings {
+                    t,
+                    s: up_the_stack(s, axis, self.fairing_base_on_stack()),
+                });
             }
             out.reshape(upper, t, self.parts_stack(side_on, fairing_on));
         }
@@ -1307,8 +1427,9 @@ impl<'m> Plan<'m> {
         let t_sep = t + profile.separation_delay;
         while t < t_sep - 1e-9 {
             let h = H_FINE.min(t_sep - t);
-            record_if_due(&self.env, Some(&mut out.tracks[upper]), &st1.cfg, &coast, t, &s);
-            s = rk4(&self.env, &st1.cfg, &coast, t, &s, h);
+            let cmd = self.hot_staging_command(&s, Steering::Prograde);
+            record_if_due(&self.env, Some(&mut out.tracks[upper]), &st1.cfg, &cmd, t, &s);
+            s = rk4(&self.env, &st1.cfg, &cmd, t, &s, h);
             t += h;
         }
 
@@ -1327,14 +1448,26 @@ impl<'m> Plan<'m> {
             prop: s.prop,
             aux: 0.0,
         };
+        // The upper stage's base sat on top of the first stage: the track holds the stack up to
+        // this instant and the upper stage alone from it.
+        record(
+            &self.env,
+            &mut out.tracks[upper],
+            &st1.cfg,
+            &self.hot_staging_command(&s, Steering::Prograde),
+            t,
+            &s,
+        );
+        out.tracks[upper].jump();
         s = State {
-            r: s.r,
+            r: s.r + axis * v.stages[0].length,
             v: s.v + axis * profile.separation_dv * booster_mass / total,
             prop: v.stages[1].propellant,
             aux: 0.0,
         };
         out.event(t, upper, "stageSep", "Stage separation", "");
-        out.reshape(upper, t, vec![self.stage_part(1), self.nose_part(fairing_on)]);
+        out.reshape(upper, t, self.upper_parts(fairing_on, self.m.payload.count));
+        record(&self.env, &mut out.tracks[upper], &up.cfg, &coast, t, &s);
         spawns.push(Spawn::Booster { t, s: booster_state });
 
         // Upper-stage ignition after the booster has cleared.
@@ -1404,12 +1537,12 @@ impl<'m> Plan<'m> {
                     "Fairing separation",
                     format!("{:.0} km", altitude(s.r) / 1000.0),
                 );
-                out.reshape(
-                    upper,
+                out.reshape(upper, t, self.upper_parts(false, self.m.payload.count));
+                let axis = dynamics::steering_direction(&frame.steering(sol.x), t, s.r, s.v);
+                spawns.push(Spawn::Fairings {
                     t,
-                    vec![self.stage_part(1), self.payload_stack_part(self.m.payload.count)],
-                );
-                spawns.push(Spawn::Fairings { t, s });
+                    s: up_the_stack(s, axis, self.upper_length()),
+                });
             }
             let cmd = Command::burn(up.engines, up.throttle(&s), frame.steering(sol.x));
             record_if_due(&self.env, Some(&mut out.tracks[upper]), &up.cfg, &cmd, t, &s);
@@ -1454,19 +1587,19 @@ impl<'m> Plan<'m> {
         out.summary.seco = Some(seco);
         out.summary.upper_prop_at_seco = Some(s.prop);
         out.summary.insertion = Some(insertion);
-        if insertion.perigee_km < 100.0 {
+        if insertion.perigee_km < 100.0 && m.orbit.perigee_km >= MIN_PERIGEE_KM {
             out.summary.outcome = "failure".into();
         }
         if let Some(f) = up.fairing.take() {
             // Heating never fell far enough (a very low orbit): drop it at cutoff.
             up.cfg.fixed_mass -= f.mass;
             out.event(t, upper, "fairingSep", "Fairing separation", "");
-            out.reshape(
-                upper,
+            out.reshape(upper, t, self.upper_parts(false, self.m.payload.count));
+            let axis = dynamics::steering_direction(&after.steering, t, s.r, s.v);
+            spawns.push(Spawn::Fairings {
                 t,
-                vec![self.stage_part(1), self.payload_stack_part(self.m.payload.count)],
-            );
-            spawns.push(Spawn::Fairings { t, s });
+                s: up_the_stack(s, axis, self.upper_length()),
+            });
         }
 
         // Coast, restart burns, deployment, disposal.
@@ -1530,15 +1663,15 @@ impl<'m> Plan<'m> {
                 {
                     break;
                 }
-                releases.push((leg.t, leg.s));
+                // Released one at a time, each goes from the top of what's left; together, each
+                // from its own place in the stack.
+                let slot = if gap > 0.0 { n - 1 - i } else { i };
+                let axis = dynamics::steering_direction(&after.steering, leg.t, leg.s.r, leg.s.v);
+                releases.push((leg.t, up_the_stack(leg.s, axis, self.payload_base(slot))));
                 leg.cfg.fixed_mass -= m.payload.mass;
                 if gap > 0.0 || i == n - 1 {
                     let left = n - 1 - i;
-                    let mut parts = vec![self.stage_part(1)];
-                    if left > 0 {
-                        parts.push(self.payload_stack_part(left));
-                    }
-                    out.reshape(upper, leg.t, parts);
+                    out.reshape(upper, leg.t, self.upper_parts(false, left));
                 }
             }
             if gap > 0.0
@@ -1559,7 +1692,10 @@ impl<'m> Plan<'m> {
                 self.burn(&mut out, &mut leg, plan, false);
             }
         }
-        let end = self.coast_to_end(&mut out, &mut leg, m.duration, true);
+        let end = match &m.upper_recovery {
+            Some(rec) => self.fly_upper_home(&mut out, &mut leg, rec),
+            None => self.coast_to_end(&mut out, &mut leg, m.duration, true),
+        };
         out.end(upper, leg.t, end);
 
         if out.summary.outcome.is_empty() {
@@ -1731,13 +1867,30 @@ impl<'m> Plan<'m> {
             out.summary.warnings.push(format!("{}: no propellant left", plan.name));
             return;
         }
-        let engines = self.m.vehicle.stages[1].engine_count;
+        let stage = &self.m.vehicle.stages[1];
+        let engines = plan
+            .engines
+            .map_or(stage.engine_count, |n| n.clamp(1, stage.engine_count));
+        let command = |throttle: f64, steering: Steering| {
+            let cmd = Command::burn(engines, throttle, steering);
+            if plan.engines.is_some() {
+                cmd.without_vacuum()
+            } else {
+                cmd
+            }
+        };
         let limit = if payload_aboard {
             self.m.vehicle.flight_profile.upper_max_accel_g * G0
         } else {
             f64::INFINITY
         };
-        let thrust = engine.thrust_vac * engines as f64;
+        // Vacuum thrust and mass flow of whatever burns, at full throttle.
+        let flow = dynamics::mass_flow(cfg, &command(1.0, Steering::Prograde));
+        let thrust = engine.thrust_vac * engines as f64
+            + match (&cfg.vacuum_engines, plan.engines) {
+                (Some(g), None) => g.engine.thrust_vac * g.count as f64,
+                _ => 0.0,
+            };
         let throttle = |s: &State| {
             plan.throttle
                 .min(limit * cfg.mass(s) / thrust)
@@ -1750,13 +1903,13 @@ impl<'m> Plan<'m> {
             &self.env,
             &mut out.tracks[id],
             cfg,
-            &Command::burn(engines, throttle(s), steer(s)),
+            &command(throttle(s), steer(s)),
             *t,
             s,
         );
         loop {
             let steering = steer(s);
-            let cmd = Command::burn(engines, throttle(s), steering);
+            let cmd = command(throttle(s), steering);
             record_if_due(&self.env, Some(&mut out.tracks[id]), cfg, &cmd, *t, s);
             let (h, depleted) = dynamics::step_to_depletion(cfg, &cmd, s, 0.1, 0.0);
             if h <= 1e-9 {
@@ -1790,7 +1943,7 @@ impl<'m> Plan<'m> {
             }
         }
         let el = orbit::catalogued(s.r, s.v, self.env.epoch.plus(*t));
-        let dv = engine.isp_vac * G0 * ((cfg.fixed_mass + prop0) / (cfg.fixed_mass + s.prop)).ln();
+        let dv = thrust / flow * ((cfg.fixed_mass + prop0) / (cfg.fixed_mass + s.prop)).ln();
         out.event(
             start,
             id,
@@ -2092,6 +2245,13 @@ impl<'m> Plan<'m> {
                     .iter()
                     .map(|s| s.engine.exhaust())
                     .chain(self.m.vehicle.side_boosters.iter().map(|b| b.engine.exhaust()))
+                    .chain(
+                        self.m
+                            .vehicle
+                            .stages
+                            .iter()
+                            .filter_map(|s| s.vacuum_engines.as_ref().map(|g| g.engine.exhaust())),
+                    )
                     .collect(),
                 fields: FIELDS.to_vec(),
                 duration,
@@ -2115,6 +2275,7 @@ impl<'m> Plan<'m> {
         BodyConfig {
             fixed_mass: s1.dry_mass,
             engine: Some(s1.engine.clone()),
+            vacuum_engines: None,
             strap_ons: None,
             drag: v
                 .booster_descent_drag
@@ -2131,7 +2292,20 @@ impl<'m> Plan<'m> {
             cfg: self.booster_config(),
             engines: v.stages[0].engine_count,
             lift_to_drag: v.booster_lift_to_drag,
+            hot_staging_engines: v.flight_profile.hot_staging_engines,
         }
+    }
+
+    /// The first-stage engines still burning while hot staging, at their lowest throttle, or a
+    /// coast after cold staging's cutoff.
+    fn hot_staging_command(&self, s: &State, steering: Steering) -> Command {
+        let v = &self.m.vehicle;
+        let n = v.flight_profile.hot_staging_engines.min(v.stages[0].engine_count);
+        if n == 0 || s.prop <= 0.0 {
+            return Command::coast(steering);
+        }
+        let ambient = self.env.atmosphere.at(altitude(s.r).max(0.0)).pressure;
+        Command::burn(n, v.stages[0].engine.throttle_floor(ambient), steering).without_vacuum()
     }
 
     /// One liquid strap-on flying back, or falling, on its own.
@@ -2140,12 +2314,14 @@ impl<'m> Plan<'m> {
             cfg: BodyConfig {
                 fixed_mass: b.dry_mass,
                 engine: Some(b.engine.clone()),
+                vacuum_engines: None,
                 strap_ons: None,
                 drag: b.descent_drag.clone().unwrap_or_else(|| DragCurve::constant(1.0)),
                 ref_area: PI * b.diameter * b.diameter / 4.0,
             },
             engines: b.engine_count,
             lift_to_drag: b.lift_to_drag,
+            hot_staging_engines: 0,
         }
     }
 
@@ -2155,6 +2331,28 @@ impl<'m> Plan<'m> {
         let free = self.fly_booster(who, rec, None, t_sep, s_sep, None);
         let ignite = free.ignition_agl.unwrap_or(3_000.0);
         match &rec.target {
+            LandingTarget::Tower { name, lat, lon, height } => {
+                let geo = Geodetic::from_degrees(*lat, *lon, self.m.site.alt + height);
+                (
+                    Target {
+                        geo,
+                        ecef: geodetic_to_ecef(geo),
+                    },
+                    ignite,
+                    name.clone(),
+                )
+            }
+            LandingTarget::Splashdown { name, lat, lon } => {
+                let geo = Geodetic::from_degrees(*lat, *lon, 0.0);
+                (
+                    Target {
+                        geo,
+                        ecef: geodetic_to_ecef(geo),
+                    },
+                    ignite,
+                    name.clone(),
+                )
+            }
             LandingTarget::LandingZone { name, lat, lon } => {
                 let geo = Geodetic::from_degrees(*lat, *lon, self.m.site.alt);
                 (
@@ -2227,7 +2425,10 @@ impl<'m> Plan<'m> {
             out.event(*et, id, kind, label.clone(), detail.clone());
         }
         let miss = surface_distance(run.landed_at, target.geo);
-        let success = run.reason == "Landed" && run.vertical_speed < 4.0 && run.horizontal_speed < 2.5 && miss < 25.0;
+        let success = run.reason == "Landed"
+            && run.vertical_speed < SOFT_LANDING_SPEED
+            && run.horizontal_speed < 2.5
+            && miss < 25.0;
         if !success {
             let who = match out.bodies[id].kind {
                 BodyKind::Booster => "Booster".to_string(),
@@ -2249,7 +2450,7 @@ impl<'m> Plan<'m> {
             id,
             run.t,
             if success {
-                "Landed".to_string()
+                end_of_landing(&rec.target).to_string()
             } else {
                 run.reason.clone()
             },
@@ -2258,6 +2459,8 @@ impl<'m> Plan<'m> {
             booster: out.bodies[id].name.clone(),
             target: name,
             ship: matches!(rec.target, LandingTarget::DroneShip { .. }),
+            caught: rec.target.is_catch(),
+            splashdown: matches!(rec.target, LandingTarget::Splashdown { .. }),
             lat: target.geo.lat.to_degrees(),
             lon: target.geo.lon.to_degrees(),
             downrange_km: surface_distance(self.site, target.geo) / 1000.0,
@@ -2271,19 +2474,52 @@ impl<'m> Plan<'m> {
     }
 
     /// Height at which a landing burn lit now, on its planned engines and throttles and pointing
-    /// retrograde, would bring the descent to a stop (below `ground`, by the height it would still need, when
-    /// it can't stop in time).
-    fn predict_stop_altitude(&self, cfg: &BodyConfig, rec: &BoosterRecovery, t0: f64, s0: State, ground: f64) -> f64 {
+    /// retrograde, would bring the descent to a stop (below `ground`, by the height it would still
+    /// need, when it can't stop in time). With `turn`, the thrust starts along that axis and swings round to
+    /// retrograde no faster than that rate (rad/s), as a stage lit lying on its side does.
+    fn predict_stop_altitude(
+        &self,
+        cfg: &BodyConfig,
+        rec: &BoosterRecovery,
+        (t0, s0): (f64, State),
+        ground: f64,
+        turn: Option<(DVec3, f64)>,
+    ) -> f64 {
         let (mut lit, mut throttle) = rec.landing_start();
         let mut t = t0;
         let mut s = s0;
+        let mut axis = turn.map(|(a, _)| a);
         for _ in 0..20_000 {
             let (_, _, alt, _, _, up) = local_frame(s.r);
             let v_rel = relative_velocity(s.r, s.v);
-            if rec.hands_over(lit, v_rel.length()) {
-                (lit, throttle) = (rec.landing_engines, rec.landing_throttle);
+            if let Some(next) = rec.step_down(lit, v_rel.length()) {
+                (lit, throttle) = (next, rec.landing_throttle);
+                // A last step, already down to touchdown speed, onto engines that can't hold the
+                // stage up only settles it onto the target, as Starship's last second on one
+                // engine does: the burn has stopped it. Taken faster, as by a heavy booster the
+                // boostback is still planning for, it can't stop.
+                if lit == rec.landing_engines && v_rel.length() < SOFT_LANDING_SPEED {
+                    let (_, d) = evaluate(
+                        &self.env,
+                        cfg,
+                        &Command::burn(lit, throttle, Steering::Retrograde),
+                        t,
+                        &s,
+                    );
+                    if d.thrust < d.mass * d.gravity.length() {
+                        return alt;
+                    }
+                }
             }
-            let cmd = Command::burn(lit, throttle, Steering::Retrograde);
+            let h = if v_rel.dot(up) < -100.0 { 0.1 } else { 0.05 };
+            let steering = match (axis.as_mut(), turn) {
+                (Some(a), Some((_, rate))) => {
+                    *a = turn_toward(*a, -v_rel.normalize_or(up), rate * h);
+                    Steering::Inertial(*a)
+                }
+                _ => Steering::Retrograde,
+            };
+            let cmd = Command::burn(lit, throttle, steering);
             let v_down = -v_rel.dot(up);
             if v_down <= 0.0 {
                 return alt;
@@ -2293,7 +2529,6 @@ impl<'m> Plan<'m> {
                 let decel = (d.sensed.dot(up) - d.gravity.length()).max(0.1);
                 return alt - v_down * v_down / (2.0 * decel);
             }
-            let h = if v_down > 100.0 { 0.1 } else { 0.05 };
             s = rk4(&self.env, cfg, &cmd, t, &s, h);
             t += h;
         }
@@ -2326,19 +2561,15 @@ impl<'m> Plan<'m> {
         let atm = self.env.atmosphere.at(alt.max(0.0));
         // Extra engines lit at ignition brake at a fixed throttle until the handover, with more
         // thrust than the profile asks for.
-        let braking = rec
-            .landing_ignition
-            .as_ref()
-            .filter(|_| lit > rec.landing_engines)
-            .map(|li| {
-                let throttle = li
-                    .throttle
-                    .clamp(engine.throttle_floor(atm.pressure), engine.throttle_max);
-                (
-                    throttle,
-                    engine.thrust(throttle, atm.pressure) * lit as f64 / cfg.mass(s),
-                )
-            });
+        let braking = rec.braking(lit).map(|li| {
+            let throttle = li
+                .throttle
+                .clamp(engine.throttle_floor(atm.pressure), engine.throttle_max);
+            (
+                throttle,
+                engine.thrust(throttle, atm.pressure) * lit as f64 / cfg.mass(s),
+            )
+        });
         let t_go = (2.0 * h_agl / v_down.max(0.5)).max(0.5);
         let v_h = v_rel + up * v_down;
         let mut a_h = -v_h * (2.0 / t_go);
@@ -2347,7 +2578,10 @@ impl<'m> Plan<'m> {
             let (_, _, up_t) = enu_basis(tg.geo.lat, tg.geo.lon);
             let d = here - tg.ecef;
             let e = ecef_to_eci(d - up_t * d.dot(up_t), self.env.theta(t));
-            a_h = -e * (6.0 / (t_go * t_go)) - v_h * (4.0 / t_go);
+            // Farther off than a landing burn can divert, it comes down where it is.
+            if e.length() < MAX_DIVERT {
+                a_h = -e * (6.0 / (t_go * t_go)) - v_h * (4.0 / t_go);
+            }
         }
         a_h -= a_aero - up * a_aero.dot(up);
         let a_vert = a_vert.max(0.0);
@@ -2426,11 +2660,7 @@ impl<'m> Plan<'m> {
                     if v_down < 0.3 {
                         return (t, s.r);
                     }
-                    let lit = if rec.hands_over(lit, v_rel.length()) {
-                        rec.landing_engines
-                    } else {
-                        lit
-                    };
+                    let lit = rec.step_down(lit, v_rel.length()).unwrap_or(lit);
                     stage = Stage::Landing(lit);
                     self.landing_command(rec, cfg, None, (t, &s), ground, lit)
                 }
@@ -2556,10 +2786,11 @@ impl<'m> Plan<'m> {
                 if let Some(tr) = track.as_deref_mut() {
                     record(&self.env, tr, &cfg, &Command::coast(Steering::Inertial(up)), t, &s);
                 }
-                let label = if reason == "Landed" {
-                    "Booster landing"
-                } else {
-                    "Booster impact"
+                let label = match reason {
+                    "Landed" if rec.target.is_catch() => "Tower catch",
+                    "Landed" if matches!(rec.target, LandingTarget::Splashdown { .. }) => "Booster splashdown",
+                    "Landed" => "Booster landing",
+                    _ => "Booster impact",
                 };
                 events.push((
                     t,
@@ -2616,6 +2847,14 @@ impl<'m> Plan<'m> {
                     let retro = -v_rel.normalize_or(up);
                     let dir = (axis0 * (1.0 - f) + retro * f).normalize_or(retro);
                     cmd = Command::coast(Steering::Inertial(dir));
+                    if who.hot_staging_engines > 0 && s.prop > 0.0 {
+                        let engine = cfg.engine.as_ref().expect("booster has engines");
+                        cmd = Command::burn(
+                            who.hot_staging_engines.min(who.engines),
+                            engine.throttle_floor(atm.pressure),
+                            Steering::Inertial(dir),
+                        );
+                    }
                     h = H_FINE;
                     if f >= 1.0 {
                         // Boost back only to pull an overshooting landing point back uprange.
@@ -2684,7 +2923,7 @@ impl<'m> Plan<'m> {
                     // last moment it still can. That's the hoverslam: the least propellant.
                     let mut ignite = false;
                     if v_down > 0.0 && alt - ground < 40_000.0 && t >= next_stop_check {
-                        let margin = self.predict_stop_altitude(&cfg, rec, t, s, ground) - ground;
+                        let margin = self.predict_stop_altitude(&cfg, rec, (t, s), ground, None) - ground;
                         if margin > 50.0 {
                             landing_armed = true;
                         }
@@ -2723,11 +2962,12 @@ impl<'m> Plan<'m> {
                     }
                     let h_agl = (alt - ground).max(0.1);
                     if !prop_out && !engines_cut && v_down < 0.3 && h_agl < 2.0 {
-                        // Stopped just above the deck: the engine shuts down and the legs take it.
+                        // Stopped just above the deck (or in the tower's arms): the engines shut
+                        // down and the legs or arms take it.
                         engines_cut = true;
                     }
-                    if rec.hands_over(landing_lit, v_rel.length()) {
-                        landing_lit = rec.landing_engines;
+                    if let Some(next) = rec.step_down(landing_lit, v_rel.length()) {
+                        landing_lit = next;
                         events.push((
                             t,
                             "landingHandover",
@@ -2832,6 +3072,9 @@ impl<'m> Plan<'m> {
                     engines: b.engine_count,
                     propellant: Some(b.engine.propellant),
                     exhaust: Some(self.m.vehicle.stages.len()),
+                    vacuum_engines: 0,
+                    vacuum_exhaust: None,
+                    look: StageLook::default(),
                 }],
             );
             // They burnt alike, so each takes an even share of what they kept.
@@ -2885,6 +3128,9 @@ impl<'m> Plan<'m> {
                     engines: 0,
                     propellant: None,
                     exhaust: None,
+                    vacuum_engines: 0,
+                    vacuum_exhaust: None,
+                    look: StageLook::default(),
                 }],
             );
             // Pneumatic pushers open the clamshell sideways at a couple of m/s.
@@ -3012,6 +3258,10 @@ fn missing_label(kind: &str) -> String {
         "entryBurn" => "Entry burn",
         "entryBurnEnd" => "Entry burn shutdown",
         "landingBurn" | "landingHandover" => "Landing burn",
+        "landingFlip" => "Landing flip",
+        "entry" => "Entry",
+        "transonic" => "Transonic",
+        "subsonic" => "Subsonic",
         "landing" => "Landing",
         other => other,
     }
@@ -3589,6 +3839,127 @@ mod tests {
             (ra - 345.0).abs() < 3.0 && (dec + 17.5).abs() < 1.0,
             "apoapsis toward {ra:.1}°, {dec:.1}°"
         );
+    }
+
+    /// A stage set free starts where it sat on the stack: the upper stage's track holds the
+    /// stack's base up to separation and its own base, the first stage's length higher, from that
+    /// instant; the booster's starts at the stack's base.
+    #[test]
+    fn a_separated_stage_starts_where_it_sat_on_the_stack() {
+        let m = catalog::mission("starlink-10-50").expect("preset");
+        let r = simulate(&m).expect("simulates");
+        let t_sep = times(&r, "stageSep")[0];
+        let rows = |track: &[f64]| -> Vec<(f64, DVec3)> {
+            track
+                .chunks(FIELDS.len())
+                .map(|row| (row[0], DVec3::new(row[1], row[2], row[3])))
+                .collect()
+        };
+        let upper = rows(&r.tracks[0]);
+        let at_sep: Vec<DVec3> = upper.iter().filter(|(t, _)| *t == t_sep).map(|&(_, p)| p).collect();
+        assert_eq!(at_sep.len(), 2, "the stack and then the upper stage, both at T+{t_sep}");
+        let rise = at_sep[1].distance(at_sep[0]);
+        assert!((rise - m.vehicle.stages[0].length).abs() < 1e-6, "{rise} m");
+        let booster = r
+            .bodies
+            .iter()
+            .position(|b| b.kind == BodyKind::Booster)
+            .expect("booster");
+        let (t0, base) = rows(&r.tracks[booster])[0];
+        assert_eq!(t0, t_sep);
+        assert!(base.distance(at_sep[0]) < 1e-6);
+    }
+
+    /// SpaceX's timeline for Starship's fifteenth flight. Super Heavy, cut off at T+2:19 with what
+    /// its boostback and landing burn need, comes down at the divert point on time, its boostback
+    /// 11 s shorter than flown at the engines' lowest throttle; the ship's cutoff and burns in
+    /// orbit hold to seconds, and it comes home to the tower's arms. Its entry runs 70-90 s
+    /// behind: nothing about its aerodynamics is published, and SpaceX doesn't say what height
+    /// its entry event marks (here 400,000 ft, which it passes 313 s early).
+    #[test]
+    fn starship_flies_flight_15_as_published() {
+        let id = "starship-flight-15";
+        let r = run(id);
+        check(
+            id,
+            &r,
+            &[
+                ("meco", 0, 1.5),
+                ("stageSep", 0, 1.5),
+                ("ses1", 0, 1.5),
+                ("boostback", 0, 1.5),
+                ("boostbackEnd", 0, 12.5),
+                ("landingBurn", 0, 5.0),
+                ("landing", 0, 3.0),
+                ("seco1", 0, 2.0),
+                ("burn", 0, 3.0),
+                ("burnEnd", 0, 4.0),
+                ("burn", 1, 0.5),
+                ("burnEnd", 1, 1.0),
+                ("transonic", 0, 100.0),
+                ("subsonic", 0, 85.0),
+                ("landing", 1, 80.0),
+            ],
+        );
+        // The landing burn's steps from its start, as SpaceX gives them: upright at 2 s, two
+        // engines at 5 s, one at 11 s, caught at 12 s.
+        let lit = times(&r, "landingBurn")[1];
+        let after = |kind: &str, nth: usize| times(&r, kind)[nth] - lit;
+        for (kind, nth, published, tol) in [
+            ("landingFlip", 0, 2.0, 1.0),
+            ("landingHandover", 2, 5.0, 1.5),
+            ("landingHandover", 3, 11.0, 1.5),
+            ("landing", 1, 12.0, 1.0),
+        ] {
+            let got = after(kind, nth);
+            assert!((got - published).abs() <= tol, "{kind} {nth} {got:.1} s into the burn");
+        }
+
+        let s = &r.summary;
+        let ship = s.upper_landing.as_ref().expect("the ship comes home");
+        assert!(ship.success && ship.caught && ship.miss_m < 5.0, "{ship:?}");
+        assert!(ship.vertical_speed < 3.0 && ship.horizontal_speed < 2.5, "{ship:?}");
+        let booster = s.landing.as_ref().expect("Super Heavy comes down");
+        assert!(
+            booster.success && !booster.caught && booster.target == "Offshore divert",
+            "{booster:?}"
+        );
+        let orbit = s.deploy.as_ref().expect("deploys");
+        assert!(
+            (orbit.perigee_km - 276.0).abs() < 4.0 && (orbit.apogee_km - 278.0).abs() < 4.0,
+            "{orbit:?}"
+        );
+
+        let field = |name: &str| FIELDS.iter().position(|f| *f == name).expect("field");
+        let at = |body: usize, t: f64, name: &str| {
+            let track = &r.tracks[body];
+            let rows = track.len() / FIELDS.len();
+            let row = (0..rows)
+                .min_by(|&a, &b| {
+                    (track[a * FIELDS.len()] - t)
+                        .abs()
+                        .total_cmp(&(track[b * FIELDS.len()] - t).abs())
+                })
+                .expect("samples");
+            track[row * FIELDS.len() + field(name)]
+        };
+        // Hot staging: the booster's inner five burn on through separation.
+        let (booster_id, _) = r
+            .bodies
+            .iter()
+            .enumerate()
+            .find(|(_, b)| b.kind == BodyKind::Booster)
+            .expect("Super Heavy");
+        assert_eq!(at(booster_id, times(&r, "meco")[0] + 1.0, "engines"), 5.0);
+        // The Raptor Vacuums burn to orbit and nowhere else; the burns in orbit and the landing
+        // are on the sea-level engines.
+        assert_eq!(at(0, 300.0, "vacuumEngines"), 3.0);
+        assert_eq!(at(0, 300.0, "engines"), 3.0);
+        let insertion = times(&r, "burn")[0] + 5.0;
+        assert_eq!(at(0, insertion, "vacuumEngines"), 0.0);
+        assert_eq!(at(0, insertion, "engines"), 1.0);
+        assert_eq!(at(0, lit + 1.0, "vacuumEngines"), 0.0);
+        assert_eq!(at(0, lit + 1.0, "engines"), 3.0);
     }
 
     /// SpaceX's timeline for ViaSat-3 F3 and the orbit McDowell catalogues for the satellite.

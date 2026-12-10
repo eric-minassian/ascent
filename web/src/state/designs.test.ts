@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import type { BoosterRecovery, Catalog, FlightProfile, MissionSpec, PayloadSpec, VehicleSpec } from '../sim/types.ts';
+import type {
+  BoosterRecovery,
+  Catalog,
+  FlightProfile,
+  MissionSpec,
+  PayloadSpec,
+  UpperRecovery,
+  VehicleSpec,
+} from '../sim/types.ts';
 import {
   adopt,
   fileName,
@@ -134,6 +142,21 @@ describe('designs', () => {
     expect(second.orbit).toBeUndefined();
     // A booster that can't come back isn't recovered.
     expect(withVehicle(m, (v) => ({ ...v, boosterDescentDrag: null })).recovery).toBeNull();
+  });
+
+  it('brings the upper stage home only while it stays built to come back', () => {
+    const home: UpperRecovery = {
+      target: { kind: 'tower', name: 'OLP-2', lat: 26, lon: -97.16, height: 50 },
+      landingEngines: 1,
+      landingThrottle: 0.7,
+      flipRateDeg: 30,
+    };
+    const m = mission({
+      vehicle: vehicle({ upperDescentDrag: { points: [[0, 1.1]] }, upperLiftToDrag: [0.5, 0.15] }),
+      upperRecovery: home,
+    });
+    expect(withVehicle(m, (v) => v).upperRecovery).toBe(home);
+    expect(withVehicle(m, (v) => ({ ...v, upperDescentDrag: null })).upperRecovery).toBeNull();
   });
 
   it('keeps designs a mission flies, and survives storage that refuses', () => {

@@ -5,7 +5,7 @@ import { NativeSelect, NativeSelectOptGroup, NativeSelectOption } from '@eric-mi
 import { Download, Upload } from 'lucide-react';
 import { useId, useRef, useState } from 'react';
 import { utcDateTime } from '../sim/format.ts';
-import type { MissionSpec } from '../sim/types.ts';
+import type { LandingTarget, MissionSpec } from '../sim/types.ts';
 import { adopt, fileName, parseMission, recoveryFor } from '../state/designs.ts';
 import { useStore } from '../state/store.ts';
 import { DraftForm, NumberField } from './fields.tsx';
@@ -13,6 +13,13 @@ import { DraftForm, NumberField } from './fields.tsx';
 /** ISO 8601 UTC ↔ the `datetime-local` value, read as UTC. */
 const toLocalInput = (iso: string) => iso.replace(/Z$/, '').slice(0, 16);
 const fromLocalInput = (value: string) => `${value}:00Z`;
+
+/** How a stage flown back to `target` ends, as the recovery choice names it. */
+function recoveryLabel(target: LandingTarget): string {
+  if (target.kind === 'landingZone') return `Landing at ${target.name}`;
+  if (target.kind === 'tower') return `Catch at ${target.name}`;
+  return target.kind === 'droneShip' ? 'Drone ship landing' : 'Splashdown offshore';
+}
 
 /** Saves the mission as a file, with any vehicle and payload built here. */
 function exportMission(mission: MissionSpec) {
@@ -75,6 +82,7 @@ export function MissionEditor() {
     direction: useId(),
     recovery: useId(),
     sideRecovery: useId(),
+    upperRecovery: useId(),
   };
   if (!catalog || !draft) return null;
 
@@ -85,8 +93,16 @@ export function MissionEditor() {
   const recovery = draft.recovery;
   const ship = recovery?.target.kind === 'droneShip' ? recovery.target : null;
   const preset = catalog.missions.find((m) => m.id === draft.id);
+  // The way back last chosen for this mission, else its preset's, else one flown by this vehicle.
+  const flownBy = [current, preset, ...catalog.missions.filter((m) => m.vehicle.id === draft.vehicle.id)];
+  const boosterReturn = recovery ?? flownBy.find((m) => m?.recovery)?.recovery ?? null;
+  const upperReturn = draft.upperRecovery ?? flownBy.find((m) => m?.upperRecovery)?.upperRecovery ?? null;
   // Only boosters built to fly back (grid fins, restartable engines, legs) can land.
   const reusable = draft.vehicle.boosterDescentDrag != null;
+  // And only an upper stage built to come back from orbit (heat shield, flaps) comes home.
+  const upperReusable = draft.vehicle.upperDescentDrag != null && upperReturn !== null;
+  // A perigee under the air is the plan for a stage that burns again or comes back down.
+  const minPerigee = draft.burns.length > 0 || draft.upperRecovery ? -500 : 120;
   const sideBoosters = draft.vehicle.sideBoosters ?? null;
   const sidesReusable = sideBoosters?.descentDrag != null;
   const sidesReturn = (draft.sideRecovery?.length ?? 0) > 0;
@@ -232,7 +248,7 @@ export function MissionEditor() {
                 label="Perigee"
                 unit="km"
                 value={draft.orbit.perigeeKm}
-                min={120}
+                min={minPerigee}
                 max={50_000}
                 onChange={(perigeeKm) => update({ orbit: { ...draft.orbit, perigeeKm } })}
               />
@@ -298,14 +314,16 @@ export function MissionEditor() {
               <NativeSelect
                 id={ids.recovery}
                 size="compact"
-                value={recovery ? 'droneShip' : 'expend'}
+                value={recovery ? 'recover' : 'expend'}
                 disabled={!reusable}
                 onChange={(e) => {
-                  const fallback = preset?.recovery ?? catalog.missions.find((m) => m.recovery)?.recovery ?? null;
-                  update({ recovery: e.target.value === 'expend' ? null : (current?.recovery ?? fallback) });
+                  const fallback = boosterReturn ?? catalog.missions.find((m) => m.recovery)?.recovery ?? null;
+                  update({ recovery: e.target.value === 'expend' ? null : fallback });
                 }}
               >
-                <NativeSelectOption value="droneShip">Drone ship landing</NativeSelectOption>
+                <NativeSelectOption value="recover">
+                  {boosterReturn ? recoveryLabel(boosterReturn.target) : 'Drone ship landing'}
+                </NativeSelectOption>
                 <NativeSelectOption value="expend">Expend</NativeSelectOption>
               </NativeSelect>
               {!reusable && <FieldDescription>{draft.vehicle.name} expends its booster.</FieldDescription>}
@@ -348,6 +366,32 @@ export function MissionEditor() {
             )}
           </FieldGroup>
         </FieldSet>
+
+        {draft.vehicle.upperDescentDrag != null && (
+          <FieldSet>
+            <FieldLegend variant="label">Upper stage</FieldLegend>
+            <Field>
+              <FieldLabel htmlFor={ids.upperRecovery}>Return</FieldLabel>
+              <NativeSelect
+                id={ids.upperRecovery}
+                size="compact"
+                value={draft.upperRecovery ? 'recover' : 'expend'}
+                disabled={!upperReusable}
+                onChange={(e) => update({ upperRecovery: e.target.value === 'expend' ? null : upperReturn })}
+              >
+                {upperReturn && (
+                  <NativeSelectOption value="recover">{recoveryLabel(upperReturn.target)}</NativeSelectOption>
+                )}
+                <NativeSelectOption value="expend">Expend</NativeSelectOption>
+              </NativeSelect>
+              <FieldDescription>
+                {upperReturn
+                  ? 'It comes home after its disposal burn, belly first through entry.'
+                  : `No ${draft.vehicle.name} flight here plans a way home.`}
+              </FieldDescription>
+            </Field>
+          </FieldSet>
+        )}
       </DraftForm>
       <div className="flex flex-col gap-2">
         <div className="grid grid-cols-2 gap-2">

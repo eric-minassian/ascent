@@ -114,6 +114,50 @@ pub struct StageSpec {
     pub engine_count: u32,
     pub diameter: f64,
     pub length: f64,
+    /// Vacuum engines that burn alongside `engine` whenever the stage burns at full strength:
+    /// Starship's three Raptor Vacuums, beside the three sea-level Raptors it steers with,
+    /// relights and lands on. Their nozzles are too large to fire in thick air.
+    #[serde(default)]
+    pub vacuum_engines: Option<EngineGroup>,
+    #[serde(default)]
+    pub look: StageLook,
+}
+
+/// Engines of one kind and how many there are.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineGroup {
+    pub engine: EngineSpec,
+    pub count: u32,
+}
+
+/// What a stage looks like from outside, for drawing.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StageLook {
+    pub finish: Finish,
+    /// The stage ends in its own nose and carries its payload inside, behind a door it deploys
+    /// through, as Starship does: no fairing or payload on top.
+    pub nose: bool,
+    /// Grid fins round the top of a booster that flies back; without a count it has the usual
+    /// four.
+    pub grid_fins: Option<u32>,
+    /// Landing legs on a booster that flies back; without a count, the usual four. None on one
+    /// the tower catches.
+    pub legs: Option<u32>,
+    /// Two forward and two aft flaps, with heat-shield tiles down the side that faces the flow
+    /// on the way back from orbit.
+    pub flaps: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Finish {
+    /// Painted white.
+    #[default]
+    Paint,
+    /// Bare stainless steel.
+    Stainless,
 }
 
 impl StageSpec {
@@ -121,17 +165,32 @@ impl StageSpec {
         self.dry_mass + self.propellant
     }
 
+    /// Vacuum thrust of every engine together, N.
     pub fn thrust_vac(&self) -> f64 {
         self.engine.thrust_vac * self.engine_count as f64
+            + self
+                .vacuum_engines
+                .as_ref()
+                .map_or(0.0, |g| g.engine.thrust_vac * g.count as f64)
     }
 
+    /// Sea-level thrust; vacuum engines don't fire there.
     pub fn thrust_sl(&self) -> f64 {
         self.engine.thrust(1.0, P_SL) * self.engine_count as f64
     }
 
+    /// Mass flow of every engine together at full thrust, kg/s.
+    pub fn mass_flow(&self) -> f64 {
+        self.engine.mass_flow() * self.engine_count as f64
+            + self
+                .vacuum_engines
+                .as_ref()
+                .map_or(0.0, |g| g.engine.mass_flow() * g.count as f64)
+    }
+
     /// Burn time at full thrust, s.
     pub fn burn_time(&self) -> f64 {
-        self.propellant / (self.engine.mass_flow() * self.engine_count as f64)
+        self.propellant / self.mass_flow()
     }
 }
 
@@ -332,6 +391,14 @@ pub struct VehicleSpec {
     /// Lift-to-drag ratio the recovered booster can trim to with its grid fins.
     #[serde(default)]
     pub booster_lift_to_drag: f64,
+    /// Drag of an upper stage built to come back from orbit, falling belly first, on its
+    /// planform (length × diameter).
+    #[serde(default)]
+    pub upper_descent_drag: Option<DragCurve>,
+    /// Lift-to-drag ratio its flaps trim it to coming back: through entry, hypersonic, and
+    /// falling belly first once subsonic.
+    #[serde(default)]
+    pub upper_lift_to_drag: [f64; 2],
     /// Upper stage tumbling or flying in the open after fairing separation.
     #[serde(default)]
     pub flight_profile: FlightProfile,
@@ -426,6 +493,11 @@ pub struct FlightProfile {
     pub fairing_after_ignition: Option<f64>,
     /// Separation impulse between stages, m/s (pushers).
     pub separation_dv: f64,
+    /// Hot staging: this many first-stage engines burn on at their lowest throttle from cutoff
+    /// through separation, the upper stage lighting against them as it goes, and on through the
+    /// booster's turn back: Super Heavy keeps its inner five. 0 for cold staging.
+    #[serde(default)]
+    pub hot_staging_engines: u32,
     /// How long the first stage's engines run held down on the pad before it's released, s.
     #[serde(default = "hold_down")]
     pub hold_down: f64,
@@ -458,6 +530,7 @@ impl Default for FlightProfile {
             fairing_heating_limit: 1_135.0,
             fairing_after_ignition: None,
             separation_dv: 1.0,
+            hot_staging_engines: 0,
             hold_down: hold_down(),
         }
     }

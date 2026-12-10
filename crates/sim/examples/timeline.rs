@@ -6,19 +6,26 @@
 //! The optional patch is merged into the mission's JSON first, to try parameters without editing
 //! the catalog: `'{"vehicle": {"flightProfile": {"mecoAltitudeKm": 65}}}'`.
 //!
-//! `TRACE=<seconds>` also prints the launch vehicle's state at that interval through the ascent.
+//! `TRACE=<seconds>` also prints the launch vehicle's state at that interval through the ascent;
+//! `TRACE_BODY=<index>` another body's and `TRACE_FROM=<t>` from a later time.
 
 use ascent_sim::catalog;
 use ascent_sim::record::{BodyKind, field};
 use serde_json::Value;
 use std::f64::consts::PI;
 
-/// Merges `patch` into `base`: objects key by key, anything else replaced.
+/// Merges `patch` into `base`: objects key by key, arrays of the same length element by element
+/// (`{}` leaves one as it is), anything else replaced.
 fn merge(base: &mut Value, patch: Value) {
     match (base, patch) {
         (Value::Object(b), Value::Object(p)) => {
             for (k, v) in p {
                 merge(b.entry(k).or_insert(Value::Null), v);
+            }
+        }
+        (Value::Array(b), Value::Array(p)) if b.len() == p.len() => {
+            for (b, p) in b.iter_mut().zip(p) {
+                merge(b, p);
             }
         }
         (b, p) => *b = p,
@@ -77,11 +84,23 @@ fn main() {
         println!("T+{:7.1}  {:<28} {:<44} {}", e.t, e.label, state, e.detail);
     }
     if let Some(step) = std::env::var("TRACE").ok().and_then(|v| v.parse::<f64>().ok()) {
-        let names = ["alt", "speed", "q", "throttle", "accel", "mass", "prop", "fpa"];
+        let env_num = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<f64>().ok());
+        let names = [
+            "alt",
+            "speed",
+            "q",
+            "throttle",
+            "accel",
+            "mass",
+            "prop",
+            "fpa",
+            "mach",
+            "downrange",
+        ];
         let cols: Vec<usize> = names.iter().map(|n| field(n)).collect();
         println!("\n{:>7} {}", "t", names.map(|n| format!("{n:>10}")).join(""));
-        let track = &result.tracks[0];
-        let mut next = 0.0;
+        let track = &result.tracks[env_num("TRACE_BODY").map_or(0, |b| b as usize)];
+        let mut next = env_num("TRACE_FROM").unwrap_or(0.0);
         for r in 0..track.len() / stride {
             let x = &track[r * stride..(r + 1) * stride];
             if x[0] + 1e-9 >= next {
