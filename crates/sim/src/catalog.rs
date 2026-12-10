@@ -1414,8 +1414,8 @@ pub fn new_glenn(block: NewGlenn) -> VehicleSpec {
                 name: "GS2".into(),
                 dry_mass: 30_000.0,
                 propellant: match block {
-                    NewGlenn::Initial => 236_500.0,
-                    NewGlenn::Uprated => 271_000.0,
+                    NewGlenn::Initial => 237_000.0,
+                    NewGlenn::Uprated => 274_000.0,
                 },
                 engine: be3u(block),
                 engine_count: 2,
@@ -3839,8 +3839,8 @@ fn ng3() -> MissionSpec {
         // T+8:45, shut the outer two at T+9:03, and the last one hovered the booster down to
         // touchdown at T+9:23. Here the three brake at their lowest setting and hand over at
         // 45 m/s, and the last engine flies 19 s of the 20. The entry burn matches the flight's
-        // but the booster falls more slowly after it, lighting the landing burn 12 s late, so its
-        // three engines need only 12 s of the 18.
+        // but the booster falls more slowly after it, lighting the landing burn 13 s late, so its
+        // three engines need only 13 s of the 18.
         side_recovery: Vec::new(),
         recovery: Some(BoosterRecovery {
             target: LandingTarget::DroneShip {
@@ -3972,22 +3972,23 @@ fn starship_flight_15() -> MissionSpec {
             }),
         }),
         // SpaceX: three engines light, two from 5 s in and one for the last second, which only
-        // settles the ship into the arms.
+        // settles the ship into the arms. The three's throttle and the speed one of them shuts
+        // down at aren't published: 55% and 45 m/s put the steps on SpaceX's times.
         upper_recovery: Some(UpperRecovery {
             target: olp2_tower(50.0),
             landing_engines: 1,
             landing_throttle: 0.7,
             landing_ignition: Some(LandingIgnition {
                 engines: 3,
-                throttle: 0.7,
-                handover_speed: 60.0,
+                throttle: 0.55,
+                handover_speed: 45.0,
                 then: Some(LandingStep {
                     engines: 2,
                     handover_speed: 3.0,
                 }),
             }),
-            // SpaceX: upright 2 s after the landing burn lights.
-            flip_rate_deg: 30.0,
+            // SpaceX: upright 2 s after the landing burn lights, from falling 8° nose down.
+            flip_rate_deg: 45.0,
         }),
         side_recovery: Vec::new(),
         // The throttle of both burns in orbit is unpublished: this much takes the 20 s SpaceX
@@ -4105,7 +4106,10 @@ fn electron_f60() -> MissionSpec {
             // The middle of the Curie burn.
             apogee_at: Some(3_181.5),
             raan_deg: None,
-            launch_azimuth_deg: None,
+            // Rocket Lab's launch-safety notice puts the first stage down in its first hazard
+            // area: flown along 149°, it comes down in the middle of it, where along the plane
+            // (140.5°) it would come down some 55 km east of it.
+            launch_azimuth_deg: Some(149.0),
             first_stage_drop: None,
             northbound: false,
         },
@@ -4139,7 +4143,7 @@ fn electron_f77() -> MissionSpec {
         vehicle: {
             let mut v = electron_with_kick(61.0);
             v.flight_profile.max_accel_g = 3.9;
-            v.flight_profile.upper_max_accel_g = 2.07;
+            v.flight_profile.upper_max_accel_g = 2.03;
             v
         },
         payload: raise4(),

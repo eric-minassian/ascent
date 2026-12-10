@@ -9,6 +9,10 @@
 //! energy reaches the target's, so the solve only has to place cutoff at the right radius and
 //! flight-path angle, in the right plane. Re-solving every couple of seconds closes the loop.
 //!
+//! Where the mission leaves the node free, only the plane's inclination is held: the sideways
+//! position at cutoff is free, so its costate, the out-of-plane part of λ̇, is zero, and the yaw
+//! rate stays at zero while pitch, pitch rate and yaw are solved.
+//!
 //! The law spans every stage still to burn: guidance that starts in the first stage (Atlas V, once
 //! its solids are gone) or in a middle stage solves one law across the rest of that burn, each
 //! staging coast and each burn after it, to cutoff in whichever stage reaches the orbit. Where the
@@ -28,14 +32,18 @@ use std::f64::consts::TAU;
 /// stage adds to each of the four when its drop point is set.
 pub type Params = [f64; 8];
 
-/// Cutoff miss (radius, flight-path angle, out-of-plane position and velocity), then the first
-/// stage's miss east and north of its drop point.
+/// Cutoff miss (radius, flight-path angle, then out-of-plane position and velocity, or the
+/// inclination alone where the node is free), then the first stage's miss east and north of its
+/// drop point.
 type Miss = [f64; 6];
 
 /// The parameters solved for the cutoff alone, and with the drop point: the booster's pitch and
-/// yaw offsets join them, its rate offsets are what's left to choose.
+/// yaw offsets join them, its rate offsets are what's left to choose. With the node free, the yaw
+/// rate stays out.
 const INSERTION: [usize; 4] = [0, 1, 2, 3];
 const WITH_DROP: [usize; 6] = [0, 1, 2, 3, 4, 6];
+const INSERTION_FREE_NODE: [usize; 3] = [0, 1, 2];
+const WITH_DROP_FREE_NODE: [usize; 5] = [0, 1, 2, 4, 6];
 
 #[derive(Clone, Copy, Debug)]
 pub struct InsertionTarget {
@@ -47,6 +55,9 @@ pub struct InsertionTarget {
     pub energy: f64,
     /// Unit normal of the target orbit plane (along angular momentum).
     pub normal: DVec3,
+    /// Any node will do: of the plane, only its inclination (the normal's tilt from the pole) is
+    /// held.
+    pub free_node: bool,
     pub mu: f64,
 }
 
@@ -384,6 +395,24 @@ fn has_drop(p: &Problem) -> bool {
     p.drop.is_some()
 }
 
+/// What's solved for the cutoff alone.
+fn insertion_vars(p: &Problem) -> &'static [usize] {
+    if p.target.free_node {
+        &INSERTION_FREE_NODE
+    } else {
+        &INSERTION
+    }
+}
+
+/// What's solved for the cutoff and the drop point.
+fn drop_vars(p: &Problem) -> &'static [usize] {
+    if p.target.free_node {
+        &WITH_DROP_FREE_NODE
+    } else {
+        &WITH_DROP
+    }
+}
+
 /// Miss at cutoff, scaled so one unit is about a kilometre of radius or a milliradian of angle,
 /// then the first stage's miss east and north of its drop point in units of 10 km.
 pub fn residual(p: &Problem, pred: &Prediction) -> Miss {
@@ -401,14 +430,22 @@ pub fn residual(p: &Problem, pred: &Prediction) -> Miss {
         }
         _ => (0.0, 0.0),
     };
-    [
-        (rn - target.radius) / 1000.0,
-        (fpa - target.fpa) / 1e-3,
-        r.dot(target.normal) / rn / 1e-3,
-        v.dot(target.normal) / v.length() / 1e-3,
-        east,
-        north,
-    ]
+    let radius = (rn - target.radius) / 1000.0;
+    let fpa = (fpa - target.fpa) / 1e-3;
+    if target.free_node {
+        let tilt = |n: DVec3| n.z.clamp(-1.0, 1.0).acos();
+        let inclination = (tilt(r.cross(v).normalize()) - tilt(target.normal)) / 1e-3;
+        [radius, fpa, inclination, east, north, 0.0]
+    } else {
+        [
+            radius,
+            fpa,
+            r.dot(target.normal) / rn / 1e-3,
+            v.dot(target.normal) / v.length() / 1e-3,
+            east,
+            north,
+        ]
+    }
 }
 
 fn norm(r: &Miss, n: usize) -> f64 {
@@ -456,9 +493,9 @@ const LIMITS: Params = [0.15, 0.002, 0.1, 0.002, 0.15, 0.002, 0.1, 0.002];
 /// Runs up to `iterations` damped Newton steps from `x`.
 pub fn solve(p: &Problem, x: Params, t0: f64, s0: State, iterations: usize) -> Solution {
     if has_drop(p) {
-        solve_for(p, &WITH_DROP, x, t0, s0, iterations)
+        solve_for(p, drop_vars(p), x, t0, s0, iterations)
     } else {
-        solve_for(p, &INSERTION, x, t0, s0, iterations)
+        solve_for(p, insertion_vars(p), x, t0, s0, iterations)
     }
 }
 
@@ -500,7 +537,7 @@ fn solve_for(p: &Problem, vars: &[usize], mut x: Params, t0: f64, s0: State, ite
             let rn = residual(p, &pn);
             // The drop point's rows can be met by trajectories that never make orbit: don't trade
             // one that does for one of those.
-            let keeps_orbit = pn.reached || !pred.reached || n == INSERTION.len();
+            let keeps_orbit = pn.reached || !pred.reached || n == insertion_vars(p).len();
             if keeps_orbit && norm(&rn, n) < norm(&res, n) {
                 x = xn;
                 pred = pn;
@@ -540,12 +577,19 @@ pub fn initial_solve(p: &Problem, t0: f64, s0: State) -> Solution {
         let pitch: f64 = f64::to_radians(pitch_deg);
         // Pitch that falls to a little below horizontal by the end of the burn.
         let rate = -(pitch.sin() + 0.1) / burn;
-        let sol = solve_for(p, &INSERTION, [pitch, rate, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], t0, s0, 3);
+        let sol = solve_for(
+            p,
+            insertion_vars(p),
+            [pitch, rate, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            t0,
+            s0,
+            3,
+        );
         if best.as_ref().is_none_or(|b| sol.residual < b.residual) {
             best = Some(sol);
         }
     }
-    let b = solve_for(p, &INSERTION, best.expect("at least one guess").x, t0, s0, 25);
+    let b = solve_for(p, insertion_vars(p), best.expect("at least one guess").x, t0, s0, 25);
     if !has_drop(p) {
         return b;
     }
@@ -560,7 +604,7 @@ pub fn initial_solve(p: &Problem, t0: f64, s0: State) -> Solution {
             f64::NEG_INFINITY
         }
     };
-    let first = solve_for(p, &WITH_DROP, b.x, t0, s0, 25);
+    let first = solve_for(p, drop_vars(p), b.x, t0, s0, 25);
     if value(&first).is_infinite() {
         return b;
     }
@@ -571,7 +615,7 @@ pub fn initial_solve(p: &Problem, t0: f64, s0: State) -> Solution {
         for _ in 0..SCAN_STEPS {
             let mut x = from;
             x[5] += dir * SCAN_STEP;
-            let sol = solve_for(p, &WITH_DROP, x, t0, s0, 8);
+            let sol = solve_for(p, drop_vars(p), x, t0, s0, 8);
             if value(&sol).is_infinite() {
                 break;
             }
@@ -590,7 +634,7 @@ pub fn initial_solve(p: &Problem, t0: f64, s0: State) -> Solution {
                 loop {
                     let mut x = best.x;
                     x[var] += dir * step;
-                    let sol = solve_for(p, &WITH_DROP, x, t0, s0, 8);
+                    let sol = solve_for(p, drop_vars(p), x, t0, s0, 8);
                     if value(&sol) <= value(&best) + 1.0 {
                         break;
                     }
@@ -609,7 +653,7 @@ pub fn initial_solve(p: &Problem, t0: f64, s0: State) -> Solution {
 /// Whether a solution lands the first stage on its drop point (as near as the search asks) and
 /// makes orbit; a problem without one always does.
 pub fn meets_drop(p: &Problem, sol: &Solution) -> bool {
-    !has_drop(p) || (sol.prediction.reached && norm(&residual(p, &sol.prediction), WITH_DROP.len()) < DROP_TOLERANCE)
+    !has_drop(p) || (sol.prediction.reached && norm(&residual(p, &sol.prediction), drop_vars(p).len()) < DROP_TOLERANCE)
 }
 
 /// A drop-point solve within this is good enough to search from: half a kilometre or half a

@@ -121,6 +121,50 @@ impl Plan<'_> {
         (t, s)
     }
 
+    /// Lying on its side with the nose toward the target, across the air-relative velocity `air`:
+    /// the way a stage falls belly first, set so the turn upright throws it at the target. Falling
+    /// short and steering long, it never passes over the target.
+    fn belly_nose(&self, tg: &Target, t: f64, r: DVec3, air: DVec3) -> DVec3 {
+        let up = r.normalize();
+        let to = ecef_to_eci(tg.ecef, self.env.theta(t)) - r;
+        let toward = to - up * to.dot(up);
+        let along = air.normalize_or(-up);
+        (toward - along * toward.dot(along)).normalize_or(lift_direction(r, air, 0.0))
+    }
+
+    /// Where a landing burn lit at (t, s), the stage on its side at `nose`, sets it down if it
+    /// steers only to kill its drift (Earth-fixed, m): the turn upright throws the stage along its
+    /// nose, and taking that way off again carries it on.
+    fn predict_burn_end(
+        &self,
+        cfg: &BodyConfig,
+        landing: &BoosterRecovery,
+        (mut t, mut s): (f64, State),
+        ground: f64,
+        (mut nose, rate): (DVec3, f64),
+    ) -> DVec3 {
+        let mut lit = landing.landing_start().0;
+        let h = 0.05;
+        for _ in 0..2_000 {
+            let (_, _, alt, _, _, up) = local_frame(s.r);
+            let v_rel = relative_velocity(s.r, s.v);
+            if alt <= ground || v_rel.dot(up) >= 0.0 || s.prop <= 0.0 {
+                break;
+            }
+            if let Some(next) = landing.step_down(lit, v_rel.length()) {
+                lit = next;
+            }
+            let mut cmd = self.landing_command(landing, cfg, None, (t, &s), ground, lit);
+            if let Steering::Inertial(want) = cmd.steering {
+                nose = turn_toward(nose, want, rate * h);
+            }
+            cmd.steering = Steering::Inertial(nose);
+            s = rk4(&self.env, cfg, &cmd, t, &s, h);
+            t += h;
+        }
+        eci_to_ecef(s.r, self.env.theta(t))
+    }
+
     /// How far a stage coming down at (te, se) lands past the target, and to the right of it, m,
     /// measured along the great circle that runs to the target from `from` (where the stage is
     /// now, Earth-fixed): the turn a steep bank makes on the way leaves the path at the end
@@ -324,14 +368,15 @@ impl Plan<'_> {
                     }
                 }
                 Phase::Fall => {
-                    // Steer what lift there is onto the target, from a fresh prediction of where
-                    // the fall comes down.
+                    // Steer what lift there is so the landing burn sets the stage down on the
+                    // target, from a fresh prediction of where the fall takes it and where the
+                    // burn carries it from there.
                     if t - last_predict >= 1.0 {
                         last_predict = t;
                         let (te, se) = self.predict_glide(&cfg, (t, s), 0.0, ignite_at);
                         fall_t_land = te;
-                        let theta = self.env.theta(te);
-                        let here = eci_to_ecef(se.r, theta);
+                        let at = self.belly_nose(&target, te, se.r, self.env.air_velocity(te, se.r, se.v));
+                        let here = self.predict_burn_end(&cfg, &landing, (te, se), ground, (at, rate));
                         let u = here.normalize();
                         let d = here - target.ecef;
                         fall_miss = ecef_to_eci(d - u * d.dot(u), self.env.theta(t));
@@ -344,8 +389,7 @@ impl Plan<'_> {
                     if want.length() > cap {
                         want = want.normalize_or_zero() * cap;
                     }
-                    let lift = want.normalize_or(lift_direction(s.r, air, 0.0));
-                    cmd = self.ship_glide(&cfg, t, &s, Some(lift));
+                    cmd = self.ship_glide(&cfg, t, &s, Some(self.belly_nose(&target, t, s.r, air)));
                     cmd.aero_accel = want;
                     h = 0.1;
                     // Light at the last moment the burn, turning upright as it goes, still stops
@@ -357,6 +401,9 @@ impl Plan<'_> {
                             armed = true;
                         }
                         next_stop_check = t + if stop > 400.0 { 0.5 } else { 0.0 };
+                        // Falling at its terminal speed, the stage stops as much lower as it lights
+                        // later: where the burn will light, for the predictions.
+                        ignite_at = (alt - stop).max(ground);
                         if armed && stop <= 0.0 {
                             let lit = landing.landing_start().0;
                             phase = Phase::Landing(lit);
