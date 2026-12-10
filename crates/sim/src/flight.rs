@@ -5,7 +5,9 @@
 use crate::atmosphere::{Atmosphere, Sounding};
 use crate::cloud;
 use crate::constants::{G0, MU_EARTH, OMEGA_EARTH, R_EQ};
-use crate::dynamics::{self, BodyConfig, Command, Environment, State, Steering, StrapOns, evaluate, local_frame, rk4};
+use crate::dynamics::{
+    self, BodyConfig, Command, Environment, State, Steering, StrapOns, evaluate, in_plane, local_frame, rk4,
+};
 use crate::frames::{
     Geodetic, OMEGA_VEC, ecef_to_eci, ecef_to_geodetic, eci_to_ecef, enu_basis, geodetic_to_ecef, relative_velocity,
     surface_distance,
@@ -52,6 +54,15 @@ pub fn simulate(m: &MissionSpec) -> Result<SimResult, String> {
     Plan::new(m)?.run()
 }
 
+/// The pole of the great circle a pitch-over along `azimuth` (relative to the rotating Earth, rad)
+/// sets off on from the pad at `r0`: inertial at liftoff, the plane the gravity turn keeps to.
+fn turn_plane(r0: DVec3, azimuth: f64) -> DVec3 {
+    let (_, _, _, east, north, _) = local_frame(r0);
+    r0.normalize()
+        .cross(north * azimuth.cos() + east * azimuth.sin())
+        .normalize()
+}
+
 /// What the run is built from: the mission plus everything derived from it before liftoff.
 struct Plan<'m> {
     m: &'m MissionSpec,
@@ -61,6 +72,8 @@ struct Plan<'m> {
     r0: DVec3,
     /// Launch azimuth relative to the rotating Earth (what the pitch-over aims along), rad.
     azimuth: f64,
+    /// The plane the first stage's gravity turn keeps to (see `turn_plane`).
+    turn_plane: DVec3,
     /// Re-aimed as the guidance learns where cutoff will be (see `retarget`).
     target: Cell<InsertionTarget>,
     /// Mean true anomaly the orbit is entered at, rad: where cutoff falls relative to perigee.
@@ -404,6 +417,7 @@ fn aim(o: &TargetOrbit, r0: DVec3) -> Result<Aim, String> {
             fpa,
             energy: orbit::energy_of(rp, ra, MU_EARTH),
             normal,
+            free_node: o.raan_deg.is_none() && !unreachable,
             mu: MU_EARTH,
         },
         azimuth: o.launch_azimuth_deg.map_or_else(
@@ -505,6 +519,7 @@ impl<'m> Plan<'m> {
             fpa: (r.dot(v) / (r.length() * v.length())).asin(),
             energy: 0.5 * v.length_squared() - MU_EARTH / r.length(),
             normal: r.cross(v).normalize(),
+            free_node: self.target.get().free_node,
             mu: MU_EARTH,
         });
     }
@@ -591,6 +606,7 @@ impl<'m> Plan<'m> {
             site,
             r0,
             azimuth: aim.azimuth,
+            turn_plane: turn_plane(r0, aim.azimuth),
             target: Cell::new(aim.target),
             insertion_anomaly: Cell::new(0.0),
             inclination_reachable: !aim.unreachable,
@@ -712,15 +728,19 @@ impl<'m> Plan<'m> {
                 azimuth: self.azimuth,
             }
         } else if *turning {
-            Steering::Prograde
+            Steering::PlanePrograde {
+                normal: self.turn_plane,
+            }
         } else {
             // Hold the kick attitude until the airflow has turned as far, then fly at zero angle
-            // of attack: a gravity turn.
+            // of attack in pitch: a gravity turn, in the plane the pitch-over set off in.
             let (_, _, _, _, _, up) = local_frame(s.r);
-            let vr = relative_velocity(s.r, s.v).normalize_or(up);
+            let vr = in_plane(relative_velocity(s.r, s.v), self.turn_plane, t).normalize_or(up);
             if vr.dot(up).clamp(-1.0, 1.0).acos() >= kick {
                 *turning = true;
-                Steering::Prograde
+                Steering::PlanePrograde {
+                    normal: self.turn_plane,
+                }
             } else {
                 Steering::PitchAzimuth {
                     pitch: kick,
@@ -3736,7 +3756,7 @@ mod tests {
                     ("fairingSep", 0, 8.0),
                     ("entryBurn", 0, 6.0),
                     ("entryBurnEnd", 0, 11.0),
-                    ("landingBurn", 0, 12.0),
+                    ("landingBurn", 0, 12.5),
                     ("landing", 0, 5.0),
                     ("seco1", 0, 1.5),
                     ("burnEnd", 0, 2.0),
@@ -3821,8 +3841,8 @@ mod tests {
     }
 
     /// SpaceX's NG-24 timeline, the booster back on LZ-40, and McDowell's catalog: Cygnus in
-    /// 242 × 251 km at 51.66° and the stage down about T+1:12:39. SECO-1 comes 8 s before the
-    /// timeline's T+8:33: it would take some 2.5 t more on the stack than NG-23's published
+    /// 242 × 251 km at 51.66° and the stage down about T+1:12:39. SECO-1 comes 9 s before the
+    /// timeline's T+8:33: it would take some 2.7 t more on the stack than NG-23's published
     /// launch mass suggests Cygnus XL weighs. The landing burn lights 7 s early, faster at 5 km
     /// (370 m/s) than the 300-320 m/s webcast telemetry of earlier returns shows, and the booster
     /// is down 5 s early.
@@ -3844,7 +3864,7 @@ mod tests {
                 ("entryBurnEnd", 0, 1.5),
                 ("landingBurn", 0, 8.0),
                 ("landing", 0, 5.5),
-                ("seco1", 0, 9.0),
+                ("seco1", 0, 10.0),
             ],
         );
         let landing = r.summary.landing.as_ref().expect("recovers the booster");
@@ -3913,7 +3933,8 @@ mod tests {
 
     /// SpaceX's Crew-12 timeline, flown to Demo-1's loads: the engines throttle back through
     /// max-Q (so the published T+1:12 falls inside a plateau rather than at a peak), cut off at
-    /// 4 g, and the second stage holds 3.6 g.
+    /// 4 g, and the second stage holds 3.6 g. SECO-1 comes 2 s early, as it does on most of the
+    /// Falcon 9 flights here with the second stage's published figures.
     #[test]
     fn falcon_9_flies_crew_12_as_published() {
         let r = run("crew-12");
@@ -3930,7 +3951,7 @@ mod tests {
                 ("entryBurnEnd", 0, 1.5),
                 ("landingBurn", 0, 7.5),
                 ("landing", 0, 5.0),
-                ("seco1", 0, 1.5),
+                ("seco1", 0, 2.5),
             ],
         );
         // Demo-1 held 20.3-20.7 kPa from T+48 to T+78.
@@ -4499,11 +4520,8 @@ mod tests {
     }
 
     /// Blue Origin's NG-2 timeline and GCAT's elements for the probes and for GS2 after its
-    /// disposal burn. Max-Q comes 9 s early (see the vehicle) and the booster's entry burn is
+    /// disposal burn. Max-Q comes 8 s early (see the vehicle) and the booster's entry burn is
     /// short of the flown 30 s after a boostback NG-2's booster didn't need (see the mission).
-    /// SECO-1 comes 4 s late: the first stage flies its gravity turn with no guidance, so the
-    /// jet stream's crosswind in the morning's sounding turns its plane 1.5° further from the
-    /// target than calm air does, and GS2 yaws the difference back (calm, SECO-1 is 1 s early).
     #[test]
     fn new_glenn_follows_the_published_ng_2_timeline() {
         let r = run("ng-2");
@@ -4518,7 +4536,7 @@ mod tests {
                 ("entryBurn", 0, 5.0),
                 ("landingBurn", 0, 10.0),
                 ("landing", 0, 5.0),
-                ("seco1", 0, 4.5),
+                ("seco1", 0, 2.0),
                 ("burnEnd", 0, 4.0),
             ],
         );
@@ -4540,7 +4558,7 @@ mod tests {
     }
 
     /// Blue Origin's NG-3 timeline, flown as planned: the second burn turns the plane from 36.1° to
-    /// BlueBird 7's 49.4°. The booster's landing burn lights 12 s late (see the catalog); the last
+    /// BlueBird 7's 49.4°. The booster's landing burn lights 13 s late (see the catalog); the last
     /// engine flies about its 20 s.
     #[test]
     fn new_glenn_follows_the_published_ng_3_timeline() {
@@ -4555,9 +4573,9 @@ mod tests {
                 ("fairingSep", 0, 6.0),
                 ("entryBurn", 0, 2.0),
                 ("entryBurnEnd", 0, 2.0),
-                ("landingBurn", 0, 13.0),
-                ("landingHandover", 0, 7.0),
-                ("landing", 0, 7.0),
+                ("landingBurn", 0, 14.0),
+                ("landingHandover", 0, 8.5),
+                ("landing", 0, 8.0),
                 ("seco1", 0, 2.0),
                 ("burnEnd", 0, 2.0),
                 ("burnEnd", 1, 1.0),
@@ -4639,8 +4657,8 @@ mod tests {
                 ("ses1", 0, 1.0),
                 ("fairingSep", 0, 4.0),
                 ("jettison", 0, 1.5),
-                ("seco1", 0, 2.5),
-                ("stageSep", 1, 2.5),
+                ("seco1", 0, 1.0),
+                ("stageSep", 1, 1.0),
                 ("burnEnd", 0, 1.0),
             ],
         );

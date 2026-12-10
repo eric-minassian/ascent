@@ -2,11 +2,12 @@
 //! and lift, and propellant flow, integrated with classical RK4.
 
 use crate::atmosphere::{Atmosphere, AtmosphereState};
+use crate::constants::OMEGA_EARTH;
 use crate::frames::{OMEGA_VEC, ecef_to_geodetic, enu_basis, relative_velocity};
 use crate::gravity::GravityModel;
 use crate::time::Epoch;
 use crate::vehicle::{BurnCurve, DragCurve, EngineGroup, EngineSpec};
-use glam::DVec3;
+use glam::{DQuat, DVec3};
 
 /// The physical world bodies move in.
 #[derive(Clone, Debug)]
@@ -56,7 +57,7 @@ impl Environment {
 
     /// Earth rotation angle at mission time `t`.
     pub fn theta(&self, t: f64) -> f64 {
-        self.theta0 + crate::constants::OMEGA_EARTH * t
+        self.theta0 + OMEGA_EARTH * t
     }
 }
 
@@ -78,9 +79,13 @@ pub enum Steering {
     Inertial(DVec3),
     /// Pitch from local vertical and azimuth from north, both rad, in the local horizon frame.
     PitchAzimuth { pitch: f64, azimuth: f64 },
-    /// Along the velocity relative to the air (zero angle of attack).
+    /// Along the velocity relative to the ground.
     Prograde,
-    /// Against the velocity relative to the air.
+    /// Along the velocity relative to the ground, held in the plane of a great circle that turns
+    /// with the Earth (`normal` its pole at t = 0, inertial): a gravity turn kept on its launch
+    /// azimuth, as a first stage's pitch program flies in the plane its roll program set.
+    PlanePrograde { normal: DVec3 },
+    /// Against the velocity relative to the ground.
     Retrograde,
     /// Along inertial velocity.
     InertialPrograde,
@@ -252,6 +257,13 @@ pub fn local_frame(r: DVec3) -> (f64, f64, f64, DVec3, DVec3, DVec3) {
     (g.lat, g.lon, g.alt, e, n, u)
 }
 
+/// `x` without its component along the pole `normal` (inertial at t = 0) of a great circle fixed
+/// to the Earth, at mission time `t`.
+pub fn in_plane(x: DVec3, normal: DVec3, t: f64) -> DVec3 {
+    let n = DQuat::from_rotation_z(OMEGA_EARTH * t) * normal;
+    x - n * x.dot(n)
+}
+
 pub fn steering_direction(steering: &Steering, t: f64, r: DVec3, v: DVec3) -> DVec3 {
     match *steering {
         Steering::Inertial(d) => d.normalize_or(DVec3::Z),
@@ -262,6 +274,7 @@ pub fn steering_direction(steering: &Steering, t: f64, r: DVec3, v: DVec3) -> DV
             (u * cp + (n * ca + e * sa) * sp).normalize()
         }
         Steering::Prograde => relative_velocity(r, v).normalize_or(r.normalize()),
+        Steering::PlanePrograde { normal } => in_plane(relative_velocity(r, v), normal, t).normalize_or(r.normalize()),
         Steering::Retrograde => -relative_velocity(r, v).normalize_or(r.normalize()),
         Steering::InertialPrograde => v.normalize_or(r.normalize()),
         Steering::InertialRetrograde => -v.normalize_or(r.normalize()),
