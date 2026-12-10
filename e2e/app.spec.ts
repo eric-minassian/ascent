@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import { expect, test } from '@playwright/test';
 
 test('simulates the default mission and plays it back', async ({ page }) => {
@@ -273,4 +274,100 @@ test('flies in the launch-day sounding or the standard atmosphere', async ({ pag
   await page.getByLabel('Site').selectOption('slc-4e');
   await expect(page.getByLabel('Atmosphere')).toBeDisabled();
   await expect(page.getByLabel('Atmosphere')).toHaveValue('standard');
+});
+
+test('builds a vehicle in the Design tab, keeps it and flies it', async ({ page }) => {
+  // Two flights of the default mission and one of the design.
+  test.setTimeout(150_000);
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto('/');
+  await expect(page.getByText('Success', { exact: true })).toBeVisible({ timeout: 60_000 });
+  await page.getByRole('tab', { name: 'Design' }).click();
+  const design = page.getByRole('tabpanel', { name: 'Design' });
+  const paper = design.getByLabel('On paper');
+  await expect(paper).toContainText('Falcon 9 second stage');
+
+  await design.getByLabel('Vehicle').fill('Falcon 9 with solids');
+  await design.getByLabel('Motor').selectOption({ label: 'GEM 63XL' });
+  await design.getByLabel('Count').fill('4');
+  await expect(paper).toContainText('Falcon 9 first stage with 4 × GEM 63XL');
+  await design.getByRole('button', { name: 'Simulate' }).click();
+  await page.getByRole('tab', { name: 'Events' }).click();
+  await expect(page.getByRole('button', { name: /Strap-on separation/ })).toContainText('4 × GEM 63XL', {
+    timeout: 60_000,
+  });
+
+  // The design outlasts the visit, among the vehicles to fly.
+  await page.reload();
+  await page.getByRole('tab', { name: 'Mission' }).click();
+  const mission = page.getByRole('tabpanel', { name: 'Mission' });
+  await mission.getByLabel('Vehicle').selectOption({ label: 'Falcon 9 with solids' });
+  await page.getByRole('tab', { name: 'Design' }).click();
+  await expect(design.getByLabel('Motor')).toHaveValue('1');
+  await design.getByRole('button', { name: 'Delete vehicle' }).click();
+  await page.getByRole('button', { name: 'Delete', exact: true }).click();
+  await expect(design.getByLabel('Vehicle')).toHaveValue('Falcon 9');
+  await page.getByRole('tab', { name: 'Mission' }).click();
+  await expect(mission.getByRole('option', { name: 'Falcon 9 with solids' })).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test('keeps a stack too heavy to rise on the pad', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto('/');
+  await expect(page.getByText('Success', { exact: true })).toBeVisible({ timeout: 60_000 });
+  await page.getByRole('tab', { name: 'Design' }).click();
+  const design = page.getByRole('tabpanel', { name: 'Design' });
+  await design.getByLabel('Propellant').first().fill('900');
+  await expect(design.getByLabel('On paper')).toContainText('Too heavy to leave the pad.');
+  await design.getByRole('button', { name: 'Simulate' }).click();
+  await page.getByRole('tab', { name: 'Summary' }).click();
+  await expect(page.getByText(/^Liftoff thrust \(7604 kN\) is less than the vehicle's weight/)).toBeVisible({
+    timeout: 60_000,
+  });
+  await page.getByRole('tab', { name: 'Events' }).click();
+  await page.getByRole('button', { name: /Pad abort/ }).click();
+  await expect(page.getByLabel('Telemetry').getByText('On the pad')).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test('exports a mission to a file and flies it back in', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto('/');
+  await expect(page.getByText('Success', { exact: true })).toBeVisible({ timeout: 60_000 });
+  await page.getByRole('tab', { name: 'Mission' }).click();
+  const mission = page.getByRole('tabpanel', { name: 'Mission' });
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    mission.getByRole('button', { name: 'Export' }).click(),
+  ]);
+  expect(download.suggestedFilename()).toBe('starlink-10-50.json');
+  const exported: unknown = JSON.parse(await readFile(await download.path(), 'utf8'));
+  if (typeof exported !== 'object' || exported === null) throw new Error('Not a mission');
+  const file = {
+    ...exported,
+    name: 'Starlink 10-50, heavier upper stage',
+  };
+  const text = JSON.stringify(file).replace('"propellant":107500', '"propellant":110000');
+  expect(text).toContain('"propellant":110000');
+
+  await mission.getByLabel('Mission file').setInputFiles({
+    name: 'heavier.json',
+    mimeType: 'application/json',
+    buffer: Buffer.from(text),
+  });
+  await expect(page.getByText('Starlink 10-50, heavier upper stage')).toBeVisible({ timeout: 60_000 });
+  await expect(mission.getByLabel('Vehicle')).toHaveValue(/^custom-/);
+  await expect(mission.getByRole('option', { name: 'Falcon 9 (modified)' })).toHaveCount(1);
+
+  await mission.getByLabel('Mission file').setInputFiles({
+    name: 'notes.json',
+    mimeType: 'application/json',
+    buffer: Buffer.from('not a mission'),
+  });
+  await expect(mission.getByText('The file isn’t JSON')).toBeVisible();
+  expect(errors).toEqual([]);
 });

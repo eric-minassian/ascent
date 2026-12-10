@@ -14,6 +14,7 @@ const STEPS = 2000;
 /** Event kinds worth a tick on the scrubber. */
 const MARKED = new Set([
   'liftoff',
+  'padAbort',
   'maxq',
   'meco',
   'stageSep',

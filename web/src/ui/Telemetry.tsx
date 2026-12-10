@@ -1,6 +1,7 @@
 import { number } from '../sim/format.ts';
 import { elements } from '../sim/geo.ts';
 import type { Vec3 } from '../sim/track.ts';
+import { PAD_ABORT } from '../sim/types.ts';
 import { activeBody, useStore } from '../state/store.ts';
 import { useClock } from './useClock.ts';
 
@@ -36,10 +37,12 @@ export function Telemetry() {
   const alt = v('alt');
   const flying = time >= body.start && time <= body.end;
   const thrust = flying ? v('thrust') : 0;
-  // On the pad the stack senses only the ground holding it up.
-  const accel = time < 0 ? 9.80665 : flying ? v('accel') : 0;
   const ended = time > body.end;
-  const status = time < 0 ? 'On the pad' : ended ? body.endReason : thrust > 0 ? 'Powered flight' : 'Coasting';
+  // A stack too heavy to rise sits on the pad until it stands down.
+  const grounded = time < 0 || (body.endReason === PAD_ABORT && !ended);
+  // On the pad the stack senses only the ground holding it up.
+  const accel = grounded ? 9.80665 : flying ? v('accel') : 0;
+  const status = grounded ? 'On the pad' : ended ? body.endReason : thrust > 0 ? 'Powered flight' : 'Coasting';
 
   return (
     <section aria-label="Telemetry" className="flex flex-col gap-2">

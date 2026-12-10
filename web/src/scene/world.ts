@@ -4,7 +4,7 @@
 import * as THREE from 'three';
 import { eciToEcef, R_EQ } from '../sim/geo.ts';
 import { Track, type Vec3 } from '../sim/track.ts';
-import type { BodyInfo, BodyKind, SimRun, SkyData } from '../sim/types.ts';
+import { type BodyInfo, type BodyKind, PAD_ABORT, type SimRun, type SkyData } from '../sim/types.ts';
 import { WallRecord } from '../sim/wall.ts';
 import { activeBody, type CameraMode } from '../state/store.ts';
 import { CameraRig } from './camera.ts';
@@ -29,7 +29,7 @@ const KIND_COLORS: Record<BodyKind, number> = {
 };
 
 /** Bodies that stay where they ended rather than vanishing. */
-const RESTS = new Set(['Landed', 'Splashdown']);
+const RESTS = new Set(['Landed', 'Splashdown', PAD_ABORT]);
 
 const J2000 = Date.UTC(2000, 0, 1, 12);
 const JULIAN_YEAR = 365.25 * 86_400_000;

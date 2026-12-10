@@ -28,6 +28,11 @@ use std::f64::consts::PI;
 const H_FINE: f64 = 0.05;
 /// Sample spacing for playback: Hermite interpolation of position and velocity fills the gaps.
 const SAMPLE_FINE: f64 = 0.5;
+/// How long the engines of a stack too heavy to rise run before shutting down, s: about as long as
+/// Falcon 9's run on the hold-downs from ignition at T-3 s.
+const PAD_HOLD: f64 = 3.0;
+/// How long a pad abort is shown for, s.
+const PAD_ABORT_END: f64 = 15.0;
 const SAMPLE_COAST: f64 = 5.0;
 const SAMPLE_PAYLOAD: f64 = 20.0;
 /// Guidance re-solve interval for the upper stage, s.
@@ -443,22 +448,7 @@ impl<'m> Plan<'m> {
         if m.recovery.is_some() && v.booster_descent_drag.is_none() {
             return Err(format!("{}'s first stage isn't built to land", v.name));
         }
-        let p = &m.payload;
-        match (&v.fairing, p.shape) {
-            (Some(_), PayloadShape::Capsule) => {
-                return Err(format!(
-                    "{} flies uncovered on top of the upper stage, and {} carries a payload fairing",
-                    p.name, v.name
-                ));
-            }
-            (None, PayloadShape::Satellite) => {
-                return Err(format!("{} has no payload fairing to carry {} in", v.name, p.name));
-            }
-            (None, PayloadShape::Capsule) if p.count > 1 => {
-                return Err(format!("Only one {} fits on top of the upper stage", p.name));
-            }
-            _ => {}
-        }
+        crate::design::check(v, &m.payload)?;
         let epoch = Epoch::parse_iso(&m.launch_time)
             .ok_or_else(|| format!("Launch time {:?} isn't an ISO 8601 UTC time", m.launch_time))?;
         let mut env = Environment::new(epoch);
@@ -729,21 +719,110 @@ impl<'m> Plan<'m> {
         (frame, sol.x, guidance::meets_drop(&problem, &sol))
     }
 
+    /// The stack on the pad at liftoff, fuelled, its solids already burning if they light early.
+    fn on_the_pad(&self) -> State {
+        let v = &self.m.vehicle;
+        State {
+            r: self.r0,
+            v: OMEGA_VEC.cross(self.r0),
+            prop: v.stages[0].propellant,
+            aux: v
+                .side_boosters
+                .as_ref()
+                .map_or(0.0, |b| (b.propellant - b.burnt_by_liftoff()) * b.count as f64),
+        }
+    }
+
+    /// Why the stack can't rise off the pad at full thrust, if it can't.
+    fn too_heavy(&self) -> Option<String> {
+        let s1 = &self.m.vehicle.stages[0];
+        let up = Steering::PitchAzimuth {
+            pitch: 0.0,
+            azimuth: self.azimuth,
+        };
+        let cmd = Command::burn(s1.engine_count, s1.engine.throttle_max, up);
+        let (_, d) = evaluate(&self.env, &self.stack_config(), &cmd, 0.0, &self.on_the_pad());
+        (d.thrust <= d.mass * G0).then(|| {
+            format!(
+                "Liftoff thrust ({:.0} kN) is less than the vehicle's weight ({:.0} kN)",
+                d.thrust / 1e3,
+                d.mass * G0 / 1e3
+            )
+        })
+    }
+
+    /// A stack too heavy to rise: its engines run on the hold-downs, come up short and shut down
+    /// before any strap-ons light, and it stays on the pad.
+    fn pad_abort(self, why: String) -> SimResult {
+        let v = &self.m.vehicle;
+        let s1 = &v.stages[0];
+        let mut out = Output {
+            bodies: Vec::new(),
+            tracks: Vec::new(),
+            events: Vec::new(),
+            summary: Summary::default(),
+        };
+        out.summary.outcome = "failure".into();
+        out.summary.warnings = self.warnings.clone();
+        out.summary.warnings.push(why.clone());
+        out.summary.liftoff_mass = v.liftoff_mass(self.m.payload.total_mass());
+        out.summary.payload_mass = self.m.payload.total_mass();
+        out.summary.launch_azimuth_deg = self.azimuth.to_degrees().rem_euclid(360.0);
+        let upper = out.add_body(
+            v.name.clone(),
+            BodyKind::Upper,
+            None,
+            0.0,
+            Track::new(self.site, SAMPLE_FINE),
+            self.parts_stack(true, true),
+        );
+        out.event(0.0, upper, "padAbort", "Pad abort", why);
+        // Unlit solids are only weight.
+        let mut cfg = self.stack_config();
+        let fuelled = self.on_the_pad();
+        if cfg.strap_ons.take().is_some() {
+            cfg.fixed_mass += fuelled.aux;
+        }
+        let flow = s1.engine.mass_flow() * s1.engine.throttle_max * s1.engine_count as f64;
+        let pad = geodetic_to_ecef(self.site);
+        // Standing on the pad: inertial prograde would be Earth's spin, laying the stack flat.
+        let up = Steering::PitchAzimuth {
+            pitch: 0.0,
+            azimuth: self.azimuth,
+        };
+        let steps = (PAD_ABORT_END / SAMPLE_FINE).round() as usize;
+        for i in 0..=steps {
+            let t = i as f64 * SAMPLE_FINE;
+            let r = ecef_to_eci(pad, self.env.theta(t));
+            let lit = t < PAD_HOLD;
+            let state = State {
+                r,
+                v: OMEGA_VEC.cross(r),
+                prop: fuelled.prop - flow * t.min(PAD_HOLD),
+                aux: 0.0,
+            };
+            let cmd = if lit {
+                Command::burn(s1.engine_count, s1.engine.throttle_max, up)
+            } else {
+                Command::coast(up)
+            };
+            record(&self.env, &mut out.tracks[upper], &cfg, &cmd, t, &state);
+        }
+        out.end(upper, PAD_ABORT_END, "Pad abort");
+        let mut result = self.finish(out);
+        // Nothing flew: no dynamic pressure but the wind's, and the pad, not the engines, holds it up.
+        result.summary.max_q = None;
+        result.summary.max_accel_g = None;
+        result
+    }
+
     /// Flies the stack from liftoff to main engine cutoff; `guided` lets closed-loop guidance
     /// take over the first stage where the vehicle's profile says it does.
     fn fly_stage1(&self, kick: f64, mut track: Option<&mut Track>, guided: bool) -> Stage1 {
         let v = &self.m.vehicle;
         let s1 = &v.stages[0];
         let mut cfg = self.stack_config();
-        let mut s = State {
-            r: self.r0,
-            v: OMEGA_VEC.cross(self.r0),
-            prop: s1.propellant,
-            aux: v
-                .side_boosters
-                .as_ref()
-                .map_or(0.0, |b| (b.propellant - b.burnt_by_liftoff()) * b.count as f64),
-        };
+        let mut s = self.on_the_pad();
         let mut t = 0.0;
         let mut turning = false;
         let mut side_sep = None;
@@ -756,34 +835,6 @@ impl<'m> Plan<'m> {
         let mut warning = None;
         let mut next_guidance = f64::NEG_INFINITY;
         let guidance_after = v.flight_profile.booster_guidance_after.filter(|_| guided);
-        let up = Steering::PitchAzimuth {
-            pitch: 0.0,
-            azimuth: self.azimuth,
-        };
-        let (_, d0) = evaluate(
-            &self.env,
-            &cfg,
-            &Command::burn(s1.engine_count, s1.engine.throttle_max, up),
-            0.0,
-            &s,
-        );
-        if d0.thrust <= d0.mass * G0 {
-            let failure = format!(
-                "Liftoff thrust ({:.0} kN) is less than the vehicle's weight ({:.0} kN)",
-                d0.thrust / 1e3,
-                d0.mass * G0 / 1e3
-            );
-            return Stage1 {
-                t,
-                s,
-                cfg,
-                side_sep,
-                fairing_sep,
-                guidance: None,
-                failure: Some(failure),
-                warning: None,
-            };
-        }
         let limit = v.flight_profile.fairing_heating_limit;
         let fairing_on = |sep: Option<(f64, State)>| v.fairing.is_some() && sep.is_none();
         loop {
@@ -896,7 +947,14 @@ impl<'m> Plan<'m> {
             );
         }
         if alt_at(hi) > target {
-            return (hi, None);
+            return (
+                hi,
+                Some(format!(
+                    "The first stage climbs past the {:.0} km cutoff altitude even pitching over {:.0}°",
+                    target / 1000.0,
+                    hi.to_degrees()
+                )),
+            );
         }
         for _ in 0..36 {
             let mid = 0.5 * (lo + hi);
@@ -1030,6 +1088,9 @@ impl<'m> Plan<'m> {
     }
 
     fn run(self) -> Result<SimResult, String> {
+        if let Some(why) = self.too_heavy() {
+            return Ok(self.pad_abort(why));
+        }
         let m = self.m;
         let v = &m.vehicle;
         let profile = &v.flight_profile;
@@ -1045,7 +1106,7 @@ impl<'m> Plan<'m> {
         out.summary.liftoff_mass = v.liftoff_mass(m.payload.total_mass());
         out.summary.payload_mass = m.payload.total_mass();
         out.summary.launch_azimuth_deg = self.azimuth.to_degrees().rem_euclid(360.0);
-        out.summary.pitch_kick_deg = kick.to_degrees();
+        out.summary.pitch_kick_deg = Some(kick.to_degrees());
 
         let upper = out.add_body(
             v.name.clone(),

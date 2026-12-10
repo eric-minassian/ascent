@@ -1,12 +1,13 @@
 // Runs the Rust simulator (compiled to WebAssembly) off the main thread.
-import init, { blackbodyTable, catalogJson, simulate, skyLayout, skyTables } from '../wasm/ascent.js';
+import init, { blackbodyTable, catalogJson, designJson, simulate, skyLayout, skyTables } from '../wasm/ascent.js';
 import wasmUrl from '../wasm/ascent_bg.wasm?url';
-import type { MissionSpec, Sounding } from './types.ts';
+import type { MissionSpec, PayloadSpec, Sounding, VehicleSpec } from './types.ts';
 
 export type WorkerRequest =
   | { id: number; type: 'catalog' }
   | { id: number; type: 'simulate'; mission: MissionSpec }
-  | { id: number; type: 'sky'; weather: Sounding | null };
+  | { id: number; type: 'sky'; weather: Sounding | null }
+  | { id: number; type: 'design'; vehicle: VehicleSpec; payload: PayloadSpec };
 
 export interface SkyTablesMessage {
   layout: string;
@@ -23,6 +24,7 @@ export type WorkerResponse =
   | { id: number; type: 'catalog'; catalog: string }
   | { id: number; type: 'simulate'; result: string; tracks: Float64Array[]; walls: Float32Array[]; elapsedMs: number }
   | { id: number; type: 'sky'; sky: SkyTablesMessage }
+  | { id: number; type: 'design'; design: string }
   | { id: number; type: 'error'; message: string };
 
 const ready = init({ module_or_path: wasmUrl });
@@ -63,6 +65,12 @@ function transfers(response: WorkerResponse): Transferable[] {
 function run(request: WorkerRequest): WorkerResponse {
   if (request.type === 'catalog') return { id: request.id, type: 'catalog', catalog: catalogJson() };
   if (request.type === 'sky') return { id: request.id, type: 'sky', sky: sky(request.weather) };
+  if (request.type === 'design')
+    return {
+      id: request.id,
+      type: 'design',
+      design: designJson(JSON.stringify(request.vehicle), JSON.stringify(request.payload)),
+    };
   const started = performance.now();
   const result = simulate(JSON.stringify(request.mission));
   try {

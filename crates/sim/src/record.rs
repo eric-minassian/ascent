@@ -246,7 +246,8 @@ pub struct Summary {
     pub liftoff_mass: f64,
     pub payload_mass: f64,
     pub launch_azimuth_deg: f64,
-    pub pitch_kick_deg: f64,
+    /// None when nothing left the pad.
+    pub pitch_kick_deg: Option<f64>,
     pub max_q: Option<Peak>,
     pub max_accel_g: Option<Peak>,
     pub meco: Option<Snapshot>,
