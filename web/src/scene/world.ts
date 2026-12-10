@@ -41,6 +41,9 @@ const KIND_COLORS: Record<BodyKind, number> = {
   payload: 0x7ad99a,
 };
 
+/** Rec. 709 luminance weights. */
+const LUMINANCE = new THREE.Vector3(0.2126, 0.7152, 0.0722);
+
 /** Bodies that stay where they ended rather than vanishing. */
 const RESTS = new Set(['Landed', 'Caught', 'Splashed down', 'Splashdown', PAD_ABORT]);
 /** Starbase's second pad, where the stack stands at the foot of the tower that catches it. */
@@ -203,6 +206,7 @@ export class World {
     v: [0, 0, 0] as Vec3,
     a: [0, 0, 0] as Vec3,
     belly: [0, 0, 1] as Vec3,
+    daylight: new THREE.Vector3(),
     sun: new THREE.Vector3(1, 0, 0),
     moon: new THREE.Vector3(),
     moonDir: new THREE.Vector3(),
@@ -615,6 +619,10 @@ export class World {
       this.rig.update(dt, target);
       this.updateRing(followed, time, theta);
       this.aimLights(followed, exposure);
+      // Full sun is about 100,000 lux; a vehicle in the Earth's shadow, or the pad at night, gets
+      // none, and twilight blends between.
+      const lux = air.sunlightAt(followed.centre, s.daylight).dot(LUMINANCE);
+      this.pipeline.sunlit = THREE.MathUtils.smoothstep(Math.log10(Math.max(lux, 1e-6)), 2, 4);
       this.scene.environment = this.environment.update(dt, followed.centre, s.sun, exposure);
       this.scene.environmentIntensity = exposure / this.environment.exposure;
     }
