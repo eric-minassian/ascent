@@ -43,6 +43,7 @@ function input(nozzles: number, altitude: number): PlumeInput {
     altitude,
     jet: null,
     padFrame: new THREE.Quaternion(),
+    ground: 0,
     seen: new THREE.Vector3(1e-4, 1e-4, 1e-4),
     sunlight: new THREE.Vector3(1e5, 1e5, 1e5),
     skylight: new THREE.Vector3(1e4, 1e4, 1e4),
@@ -215,6 +216,49 @@ describe('plume', () => {
     expect(uniform(uniforms, 'mixing', THREE.Vector4).y).toBe(1);
     plume.update(input(1, 60_000), air, camera);
     expect(uniform(uniforms, 'mixing', THREE.Vector4).y).toBe(0);
+  });
+
+  it('stops at the ground, and glows no farther than it', () => {
+    // On the equator at 0° longitude, standing up (+x), 20 m over a deck 3 m up.
+    const plume = new Plume(exhaust(), 'kerolox', depth);
+    const nozzle = new THREE.Object3D();
+    nozzle.position.set(6_378_137 + 23, 0, 0);
+    nozzle.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), new THREE.Vector3(1, 0, 0));
+    nozzle.add(plume.mesh);
+    if (!(plume.mesh.material instanceof THREE.ShaderMaterial)) throw new Error('plume material');
+    const uniforms = plume.mesh.material.uniforms;
+    plume.update({ ...input(9, 23), ground: 3 }, air, new THREE.PerspectiveCamera());
+    const exitRadius = 0.46 * 3;
+    const ground = uniform(uniforms, 'groundPlane', THREE.Vector4);
+    // Up is upstream, against the plume's x, and the exits stand 20 m over the deck.
+    expect(ground.x).toBeCloseTo(-1, 6);
+    expect(ground.w).toBeCloseTo(20 / exitRadius, 6);
+    expect(plume.glowLength).toBeCloseTo(20, 6);
+    plume.update({ ...input(9, 2_023), ground: 3 }, air, new THREE.PerspectiveCamera());
+    expect(plume.glowLength).toBeGreaterThan(20);
+    expect(plume.glowLength).toBeLessThan(2_000);
+  });
+
+  it('is measured for its light alone from another camera, then drawn as it was', () => {
+    const { plume, uniforms } = mounted(exhaust());
+    const camera = new THREE.PerspectiveCamera();
+    camera.position.set(0, -10 * 0.46, 0);
+    camera.updateMatrixWorld();
+    plume.update(input(1, 0), air, camera);
+    const vectors = ['seen', 'sunlight', 'skylight', 'cameraPlume'].map((name) =>
+      uniform(uniforms, name, THREE.Vector3),
+    );
+    const drawn = vectors.map((v) => v.clone());
+    const side = new THREE.PerspectiveCamera();
+    side.position.set(100, -20, 0);
+    side.updateMatrixWorld();
+    plume.beginMeasure(side, 0.01);
+    expect(vectors[0]?.toArray()).toEqual([0.01, 0.01, 0.01]);
+    expect(vectors[1]?.length()).toBe(0);
+    expect(vectors[2]?.length()).toBe(0);
+    expect(vectors[3]?.distanceTo(drawn[3] ?? vectors[3])).toBeGreaterThan(1);
+    plume.endMeasure();
+    vectors.forEach((v, i) => expect(v.distanceTo(drawn[i] ?? v)).toBeCloseTo(0, 9));
   });
 
   it('puts the camera in the plume’s frame, x downstream in exit radii', () => {

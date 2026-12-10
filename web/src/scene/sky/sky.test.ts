@@ -73,7 +73,7 @@ describe('the exposure meter', () => {
     expect(meterReading(even, 1, 1)).toBeCloseTo(evFor(3), 2);
   });
 
-  it('in sunlight keeps a bright vehicle against faint sky from burning out', () => {
+  it('keeps a lit vehicle against faint sky from burning out', () => {
     // Faint high-altitude sky, with a sunlit vehicle twelve stops brighter across the middle.
     const middle = (i: number, j: number) => Math.abs(i - 23.5) < 6 && Math.abs(j - 23.5) < 6;
     const frame = meterFrame((i, j) => (middle(i, j) ? 6 : -6));

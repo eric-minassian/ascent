@@ -1,10 +1,12 @@
 // The Earth's surface (the WGS84 ellipsoid in the Earth-fixed frame, z through the North Pole) as
 // light leaves it: sunlight and moonlight through the air plus the sky's light, reflected by the
 // land's albedo; the sea's Fresnel reflection of the sky and its sunglint off wind-driven waves; and
-// the cities' lights on the night side. Radiance in cd/m², pre-multiplied by the camera's exposure.
+// the cities' lights on the night side, and the light of lamps and exhaust close by. Radiance in
+// cd/m², pre-multiplied by the camera's exposure.
 import * as THREE from 'three';
 import { FLATTENING, geodeticToEcef, R_EQ } from '../sim/geo.ts';
 import type { Vec3 } from '../sim/track.ts';
+import { LOCAL_LIGHTS_GLSL, type LocalLights, localUniforms } from './local-lights.ts';
 import { AIR_GLSL, type Air, stretch } from './sky/air.ts';
 
 /**
@@ -29,6 +31,16 @@ const CITY_LUMINANCE = 0.75;
 const CITY_KELVIN = 2_700;
 /** The night imagery's floor (dark land), below which there are no lights. */
 const NIGHT_FLOOR = 0.015;
+/**
+ * The Sun's sine of elevation over which lights come on at dusk: from 2° up, when street lights
+ * start to, to −6°, the end of civil twilight, when all are on.
+ */
+export const DUSK = [0.035, -0.105] as const;
+
+/** How far lights are on, from 0 by day to 1 by night, for the Sun at this sine of elevation. */
+export function lightsOn(sunSine: number): number {
+  return 1 - THREE.MathUtils.smoothstep(sunSine, DUSK[1], DUSK[0]);
+}
 /** Wind over the sea when the flight's sounding has none, m/s (the global mean over the oceans). */
 export const DEFAULT_SEA_WIND = 7;
 
@@ -38,10 +50,13 @@ const VERTEX = /* glsl */ `
 varying vec2 vUv;
 varying vec3 vNormal;
 varying vec3 vWorld;
+varying vec3 vLocal;
 void main() {
   vUv = uv;
   vNormal = normalize(mat3(modelMatrix) * normal);
   vWorld = (modelMatrix * vec4(position, 1.0)).xyz;
+  // From the mesh's own origin, in float precision only where it's near, for the lights nearby.
+  vLocal = mat3(modelMatrix) * position;
   gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
   #include <logdepthbuf_vertex>
 }`;
@@ -51,6 +66,7 @@ const FRAGMENT = /* glsl */ `
 #include <logdepthbuf_pars_fragment>
 ${AIR_GLSL}
 ${EARTH_REFLECTANCE_GLSL}
+${LOCAL_LIGHTS_GLSL}
 uniform sampler2D dayMap;
 uniform sampler2D nightMap;
 uniform sampler2D waterMap;
@@ -61,9 +77,11 @@ uniform vec3 moonIlluminance;
 uniform float slopeVariance;
 uniform vec3 cityLight;
 uniform float exposure;
+uniform vec3 cameraLocal;
 varying vec2 vUv;
 varying vec3 vNormal;
 varying vec3 vWorld;
+varying vec3 vLocal;
 
 // Water's reflectance at incidence cosine c (Schlick, n = 1.33).
 float fresnelWater(float c) {
@@ -88,26 +106,38 @@ float glint(vec3 n, vec3 v, vec3 l) {
 void main() {
   #include <logdepthbuf_fragment>
   vec3 n = normalize(vNormal);
-  vec3 v = normalize(cameraPosition - vWorld);
+  // From the mesh's own origin, as the lights are: across the water to a low camera, the view's
+  // grazing angle is too fine for Earth-fixed float positions.
+  vec3 v = normalize(cameraLocal - vLocal);
   vec3 up = normalize(stretched(vWorld));
   float muS = dot(up, sunDirection);
   vec3 sun = sunIlluminance * sunTransmittance(RB, muS);
   vec3 sky = sunIlluminance * skyIrradiance(RB, muS);
   vec3 moon = moonIlluminance * sunTransmittance(RB, dot(up, moonDirection));
   vec3 albedo = earthReflectance(texture2D(dayMap, vUv).rgb);
-  vec3 diffuse = albedo / PI * (sun * max(dot(n, sunWorld), 0.0) + moon * max(dot(n, moonWorld), 0.0) + sky);
+  // Lamps and exhaust close by, and their glints off the sea.
+  vec3 local = vec3(0.0);
+  vec3 localGlint = vec3(0.0);
+  for (int i = 0; i < LOCAL_LIGHTS; i++) {
+    if (i >= localCount) break;
+    vec3 l;
+    float distance;
+    vec3 e = localLight(i, vLocal, l, distance);
+    local += e * max(dot(n, l), 0.0);
+    localGlint += e * glint(n, v, l);
+  }
+  vec3 diffuse = albedo / PI * (sun * max(dot(n, sunWorld), 0.0) + moon * max(dot(n, moonWorld), 0.0) + sky + local);
   vec3 c = diffuse;
   float water = texture2D(waterMap, vUv).r;
   if (water > 0.0) {
     // What leaves the water from below, the sky's light reflected (as its mean radiance) and the
     // glints of the Sun and the Moon.
     float f = fresnelWater(dot(n, v));
-    vec3 sea = diffuse * (1.0 - f) + f * sky / PI + sun * glint(n, v, sunWorld) + moon * glint(n, v, moonWorld);
+    vec3 sea = diffuse * (1.0 - f) + f * sky / PI + sun * glint(n, v, sunWorld) + moon * glint(n, v, moonWorld) + localGlint;
     c = mix(diffuse, sea, water);
   }
   float lights = max(dot(texture2D(nightMap, vUv).rgb, vec3(0.2126, 0.7152, 0.0722)) - ${NIGHT_FLOOR}, 0.0) / ${(1 - NIGHT_FLOOR).toFixed(3)};
-  // Street lights come on as the Sun sets (2° up) and are all on by the end of civil twilight.
-  c += cityLight * lights * (1.0 - smoothstep(-0.105, 0.035, dot(up, sunDirection)));
+  c += cityLight * lights * (1.0 - smoothstep(${DUSK[1]}, ${DUSK[0]}, dot(up, sunDirection)));
   gl_FragColor = vec4(min(c * exposure, vec3(6e4)), 1.0);
 }`;
 
@@ -134,6 +164,9 @@ export class Earth {
     moonIlluminance: { value: new THREE.Vector3() },
     slopeVariance: { value: slopeVariance(DEFAULT_SEA_WIND) },
   };
+  private readonly local = { ...localUniforms(), cameraLocal: { value: new THREE.Vector3() } };
+  private localLights: LocalLights | null = null;
+  private readonly frame = { origin: new THREE.Vector3(), toMesh: new THREE.Matrix4() };
   private readonly hidden = new THREE.MeshBasicMaterial({ colorWrite: false });
 
   constructor(renderer: THREE.WebGLRenderer, exposure: THREE.IUniform<number>) {
@@ -156,7 +189,29 @@ export class Earth {
     this.geometry = new THREE.SphereGeometry(R_EQ, 512, 256).rotateX(Math.PI / 2).scale(1, 1, 1 - FLATTENING);
     this.globe = new THREE.Mesh(this.geometry, this.hidden);
     this.globe.visible = false;
+    this.takeLights(this.globe);
     this.group.add(this.globe);
+  }
+
+  /** The lamps and exhaust to light the surface by. */
+  setLocalLights(lights: LocalLights | null): void {
+    this.localLights = lights;
+  }
+
+  /**
+   * Has a mesh load the camera and the local lights as it draws, relative to its own origin: its
+   * vertices are relative to that, so near the pad they keep float precision against them.
+   */
+  private takeLights(mesh: THREE.Mesh): void {
+    mesh.onBeforeRender = (_renderer, _scene, camera, _geometry, material) => {
+      if (!(material instanceof THREE.ShaderMaterial)) return;
+      const { origin, toMesh } = this.frame;
+      mesh.getWorldPosition(origin);
+      this.local.cameraLocal.value.setFromMatrixPosition(camera.matrixWorld).sub(origin);
+      if (this.localLights) this.localLights.load(this.local, toMesh.makeTranslation(-origin.x, -origin.y, -origin.z));
+      else this.local.localCount.value = 0;
+      material.uniformsNeedUpdate = true;
+    };
   }
 
   /** Shades the surface with this air's light; hidden until there is one. */
@@ -176,6 +231,7 @@ export class Earth {
           nightMap: { value: this.nightMap },
           waterMap: { value: this.waterMap },
           ...this.lights,
+          ...this.local,
           cityLight: { value: city },
           exposure: this.exposure,
         },
@@ -204,6 +260,7 @@ export class Earth {
   addPatch(latDeg: number, lonDeg: number, radiusM: number): THREE.Mesh {
     const patch = new THREE.Mesh(surfacePatch(latDeg, lonDeg, radiusM), this.material ?? this.hidden);
     patch.visible = this.material !== null;
+    this.takeLights(patch);
     const centre = geodeticToEcef(latDeg, lonDeg, 0);
     patch.position.set(centre[0], centre[1], centre[2]);
     this.group.add(patch);

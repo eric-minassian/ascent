@@ -56,11 +56,12 @@ const METER_FLOOR = (METER_K * 2 ** -3) / ISO;
 const METER_MIN_LIT = 0.002;
 const METER_STEP = 6;
 /**
- * In sunlight, a camera filming a launch exposes for the vehicle: the brightest share of the
- * metered frame sits no more than this many stops over the grey the average puts at middle grey,
- * where the tone curve still shows the colour of sunlit steel or paint. Without it a frame of dim
- * high-altitude sky, lit but faint, opens the exposure until the vehicle in it burns out. At night
- * the plume is the brightest thing in view and burns out on real cameras too.
+ * In sunlight or under the pad's floods, a camera filming a launch exposes for the vehicle: the
+ * brightest share of the metered frame sits no more than this many stops over the grey the average
+ * puts at middle grey, where the tone curve still shows the colour of lit steel or paint. Without
+ * it a frame of dim high-altitude sky, or of night round a floodlit pad, opens the exposure until
+ * the vehicle in it burns out. Lit by nothing but its own exhaust, the plume is the brightest
+ * thing in view and burns out on real cameras too.
  */
 export const HIGHLIGHT_STOPS = 4.5;
 const HIGHLIGHT_SHARE = 0.02;
@@ -407,13 +408,13 @@ void main() {
 /**
  * The exposure value a centre-weighted meter reads off the lit part of a frame drawn at `exposure`,
  * from the meter's pixels (`METER_SIZE`² cells, each the log₂ luminance of its lit samples in two
- * bytes and the share of them lit in a third). In sunlight (`sunlit` 1) the brightest share of the
- * frame is held within `HIGHLIGHT_STOPS` of middle grey. `histogram` is scratch space.
+ * bytes and the share of them lit in a third). With the subject lit (`lit` 1) the brightest share of
+ * the frame is held within `HIGHLIGHT_STOPS` of middle grey. `histogram` is scratch space.
  */
 export function meterReading(
   p: Uint8Array,
   exposure: number,
-  sunlit: number,
+  lit: number,
   histogram = new Float64Array(HISTOGRAM_BINS),
 ): number {
   let sum = 0;
@@ -424,15 +425,15 @@ export function meterReading(
     for (let i = 0; i < METER_SIZE; i++) {
       const k = (j * METER_SIZE + i) * 4;
       const v = ((p[k] ?? 0) + (p[k + 1] ?? 0) / 255) / 255;
-      const lit = Math.round(((p[k + 2] ?? 0) / 255) * 16) / 16;
+      const share = Math.round(((p[k + 2] ?? 0) / 255) * 16) / 16;
       const x = (i + 0.5) / METER_SIZE - 0.5;
       const y = (j + 0.5) / METER_SIZE - 0.5;
       const w = Math.exp(-(x * x + y * y) / (2 * 0.3 * 0.3));
-      sum += (v * 48 - 24) * w * lit;
-      weights += w * lit;
+      sum += (v * 48 - 24) * w * share;
+      weights += w * share;
       total += w;
       const bin = Math.min(Math.floor(v * HISTOGRAM_BINS), HISTOGRAM_BINS - 1);
-      histogram[bin] = (histogram[bin] ?? 0) + w * lit;
+      histogram[bin] = (histogram[bin] ?? 0) + w * share;
     }
   }
   // Too dark at this exposure to read: open up and look again, as a camera hunts in the dark.
@@ -450,7 +451,7 @@ export function meterReading(
     }
   }
   const ev = evFor(sum / weights);
-  const held = ev + sunlit * Math.max(evFor(brightest) - HIGHLIGHT_STOPS - ev, 0);
+  const held = ev + lit * Math.max(evFor(brightest) - HIGHLIGHT_STOPS - ev, 0);
   return Math.min(Math.max(held, EV_RANGE[0]), EV_RANGE[1]);
 }
 
@@ -571,10 +572,10 @@ export class Pipeline {
   /** The exposure the frame being metered was drawn at. */
   private meteredExposure = 1;
   /**
-   * How much sunlight falls on what the camera follows, 0 to 1: how far the meter holds the
-   * frame's highlights back.
+   * How brightly what the camera follows is lit, 0 to 1: how far the meter holds the frame's
+   * highlights back.
    */
-  sunlit = 0;
+  lit = 0;
   private readonly histogram = new Float64Array(HISTOGRAM_BINS);
   private snap = true;
   /** Frames drawn, the first one drawn after the last cut, and the one the meter last read. */
@@ -870,7 +871,7 @@ export class Pipeline {
 
   /** The exposure value a centre-weighted meter reads off the lit part of the last frame. */
   private readMeter(): number {
-    return meterReading(this.meterPixels, this.meteredExposure, this.sunlit, this.histogram);
+    return meterReading(this.meterPixels, this.meteredExposure, this.lit, this.histogram);
   }
 
   /** Meter the next frame afresh instead of easing toward it (a cut to a new view). */
