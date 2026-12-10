@@ -42,6 +42,7 @@ function input(nozzles: number, altitude: number): PlumeInput {
     level: 1,
     altitude,
     jet: null,
+    padFrame: new THREE.Quaternion(),
     seen: new THREE.Vector3(1e-4, 1e-4, 1e-4),
     sunlight: new THREE.Vector3(1e5, 1e5, 1e5),
     skylight: new THREE.Vector3(1e4, 1e4, 1e4),
@@ -114,8 +115,12 @@ describe('plume', () => {
     expect(plume.mesh.layers.isEnabled(LAYER_GLOW)).toBe(true);
   });
 
-  /** The stack's jet out to `reach` m: 4 stations, b = 0.2·x + `b0` m wide, slowing from 3 km/s. */
-  function simulated(reach: number, column: boolean, b0 = 1): JetProfile {
+  /**
+   * The stack's jet out to `reach` m: 4 stations, b = 0.2·x + `b0` m wide, slowing from 3 km/s,
+   * trailing `drift` m east per metre behind the exits. The plume's parent and the pad are both
+   * unturned, so the exits point down and the jet runs down from them.
+   */
+  function simulated(reach: number, column: boolean, b0 = 1, drift = 0): JetProfile {
     const jet = emptyProfile(4);
     jet.reach = reach;
     jet.column = column;
@@ -123,7 +128,8 @@ describe('plume', () => {
     jet.count = 4;
     for (let i = 0; i < 4; i++) {
       const x = reach ** (i / 3);
-      jet.stations.set([x, b0 + 0.2 * x, 3_000 / (1 + x / 10), 1 / (1 + x / 10), 300, 2], i * JET_STRIDE);
+      const row = [x, b0 + 0.2 * x, 3_000 / (1 + x / 10), 1 / (1 + x / 10), 300, 2, drift * x, 0, -x];
+      jet.stations.set(row, i * JET_STRIDE);
     }
     return jet;
   }
@@ -175,6 +181,25 @@ describe('plume', () => {
     const k = (5 / 15) * 3;
     const x = 1_000 ** (k / 3);
     expect(middle?.x).toBeCloseTo((1 + 0.2 * x) / exitRadius, 6);
+  });
+
+  it('trails the simulated jet off the axis as it runs, and bounds it there', () => {
+    const { plume, uniforms } = mounted(exhaust());
+    plume.update({ ...input(9, 0), jet: simulated(1_000, true, 1, 0.1) }, air, new THREE.PerspectiveCamera());
+    const exitRadius = 0.46 * 3;
+    const value: unknown = uniforms.farCentre?.value;
+    const centres = Array.isArray(value) ? value.filter((v) => v instanceof THREE.Vector2) : [];
+    expect(centres).toHaveLength(16);
+    // East is the plume's y while it runs down.
+    const x = 1_000 ** (5 / 15);
+    expect(centres[5]?.x).toBeCloseTo((0.1 * x) / exitRadius, 4);
+    expect(centres[5]?.y).toBeCloseTo(0, 6);
+    expect(centres.at(-1)?.x).toBeCloseTo(100 / exitRadius, 3);
+    // The cone holds 2.5 half-density radii about the centre at the end.
+    const cone = uniform(uniforms, 'envelope', THREE.Vector2);
+    const length = Number(uniforms.boxLength?.value);
+    const half = (Math.sqrt(Math.LN2 / 2) * (1 + 0.2 * 1_000)) / exitRadius;
+    expect(cone.x + cone.y * length).toBeGreaterThanOrEqual((2.5 * half + 100 / exitRadius) * 0.99);
   });
 
   it('draws a cluster as one jet of the nozzles’ combined exit', () => {

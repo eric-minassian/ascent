@@ -514,6 +514,7 @@ export class World {
       level: 0,
       altitude: 0,
       jet: null,
+      padFrame: this.cloud.group.quaternion,
       seen,
       sunlight: plumeSun,
       skylight: plumeSky,

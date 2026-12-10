@@ -21,11 +21,7 @@ function stations(reach: number, k: number): number[] {
   if (reach <= 0) return Array.from({ length: STATIONS * JET_STRIDE }, () => 0);
   return Array.from({ length: STATIONS }, (_, i) => [
     reach ** (i / (STATIONS - 1)),
-    k * i,
-    k * i,
-    k * i,
-    k * i,
-    k * i,
+    ...Array.from({ length: JET_STRIDE - 1 }, () => k * i),
   ]).flat();
 }
 

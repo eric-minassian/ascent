@@ -743,7 +743,7 @@ pub struct CloudInfo {
 pub struct JetSample {
     /// s from liftoff.
     pub t: f64,
-    /// m behind the exits; 0 when nothing fires or it isn't followed.
+    /// m behind the exits down their axis; 0 when nothing fires or it isn't followed.
     pub reach: f64,
     /// Where it ends, east, north and up from the pad, m.
     pub end: [f64; 3],
@@ -757,10 +757,21 @@ pub struct JetSample {
     pub coflow: f64,
 }
 
-/// Fields of each station along a firing's jet (see `CloudRecord::jet`): m behind the exits,
-/// top-hat radius (m), speed past the vehicle (m/s), the exhaust's share of the mass, temperature
-/// (K), and the extinction cross-section of what has condensed per kilogram of exhaust (m²/kg).
-pub const JET_FIELDS: [&str; 6] = ["x", "radius", "speed", "share", "temperature", "condensate"];
+/// Fields of each station along a firing's jet (see `CloudRecord::jet`): m behind the exits down
+/// their axis, top-hat radius (m), speed past the vehicle (m/s), the exhaust's share of the mass,
+/// temperature (K), the extinction cross-section of what has condensed per kilogram of exhaust
+/// (m²/kg), and where the jet is, east, north and up of the exits (m).
+pub const JET_FIELDS: [&str; 9] = [
+    "x",
+    "radius",
+    "speed",
+    "share",
+    "temperature",
+    "condensate",
+    "east",
+    "north",
+    "up",
+];
 
 #[derive(Clone, Debug, Default)]
 pub struct CloudRecord {
@@ -872,7 +883,7 @@ fn radiated(flows: &[(Propellant, f64)]) -> f64 {
 /// What becomes of one firing's exhaust: the jet the plume draws, and where it goes.
 struct Fate {
     sample: JetSample,
-    profile: Vec<[f32; 6]>,
+    profile: Vec<[f32; 9]>,
     /// Share of it that reaches the ground, and the jet where it does (or where it gives out, if
     /// that's a little short of it).
     grounded: f64,
@@ -891,8 +902,9 @@ struct Source<'a> {
 }
 
 impl Source<'_> {
-    /// Follows the jet of `f` to the ground or to where it gives out.
-    fn fate(&self, f: &Firing) -> Fate {
+    /// Follows the jet of `f`, the last of `path`, to the ground or to where it gives out.
+    fn fate(&self, path: &[Firing]) -> Fate {
+        let f = path.last().expect("fires");
         let (flow, q) = mixed_products(&f.flows);
         let mut fate = Fate {
             sample: JetSample {
@@ -909,35 +921,36 @@ impl Source<'_> {
             end: None,
         };
         let height = f.position.z.max(0.0);
-        let ground = if f.axis.z > 1e-3 {
-            height / f.axis.z
-        } else {
-            f64::INFINITY
-        };
         if height >= JET_TOP {
             return fate;
         }
-        let Some(jet) = Jet::follow(self.air, f, ground) else {
+        let Some(jet) = Jet::follow(self.air, f, height) else {
             return fate;
         };
-        // What leaves now reaches the ground if it drops that far before it gives out; the jet drawn
+        // What leaves now reaches the ground if it sinks that far before it gives out; the jet drawn
         // now runs to the ground while what left a little earlier is landing.
-        let (length, descent) = (jet.length(), jet.descent());
-        let grounded = if ground.is_finite() {
-            1.0 - smoothstep(1.0, NEAR_GROUND, ground / descent.max(1e-9))
-        } else {
-            0.0
+        let (length, drop) = (jet.length(), jet.drop());
+        let grounded = 1.0 - smoothstep(1.0, NEAR_GROUND, height / drop.max(1e-9));
+        // What's along the jet now left the exits a while ago, from where they were then, and has
+        // since moved over the air and with the wind: where the parcels it leaves are put. (The jet
+        // is followed as though the vehicle flew on steadily; it speeds up and turns meanwhile.)
+        let place = |s: f64| {
+            let (descent, age) = jet.trail(s);
+            let then = exits_at(path, f.t - age) + descent;
+            then + self.air.at(then.z.max(0.0)).wind * age - f.position
         };
-        let reach = length.min(ground);
+        let hit = jet.first_where(|s| f.position.z + place(s).z);
+        let reach = hit.unwrap_or(length).min(length);
         fate.grounded = grounded;
-        fate.at_ground = (grounded > 0.0).then(|| jet.burnt(self.air, jet.where_dropped(ground.min(descent))));
+        fate.at_ground = (grounded > 0.0).then(|| jet.burnt(self.air, jet.where_dropped(height.min(drop))));
         fate.end = (grounded < 1.0).then(|| jet.burnt(self.air, length));
+        let end = place(reach);
         let s = &mut fate.sample;
-        s.reach = reach;
-        s.end = (f.position - f.axis * reach).to_array();
-        s.column = length < ground && height < COLUMN_TOP;
+        s.reach = end.dot(jet.along()).max(0.0);
+        s.end = (f.position + end).to_array();
+        s.column = hit.is_none() && height < COLUMN_TOP;
         s.coflow = jet.coflow;
-        fate.profile = jet.stations(self.air, reach, f.exit_diameter);
+        fate.profile = jet.stations(self.air, reach, f.exit_diameter, place);
         fate
     }
 
@@ -948,14 +961,14 @@ impl Source<'_> {
         let when = |age: f64| ((t + age) / ARRIVAL).ceil() * ARRIVAL;
         if let Some(g) = &fate.at_ground {
             let at = when(g.age);
-            let under = f.position - f.axis * g.descent + self.air.at(0.0).wind * (at - t);
+            let under = f.position + g.descent + self.air.at(0.0).wind * (at - t);
             self.ground(f, g, under, fate.grounded * dt, at, &mut out);
         }
         if let Some(e) = fate.end.as_ref().filter(|_| f.position.z < COLUMN_TOP) {
             // What passed where the jet gives out, with all it took in on the way; it's left with
             // the wind's speed. Its slice of the column is as long as the vehicle climbed.
             let at = when(e.age);
-            let mut place = f.position - f.axis * e.descent;
+            let mut place = f.position + e.descent;
             place += self.air.at(place.z).wind * (at - t);
             let parcel = e.parcel.scaled((1.0 - fate.grounded) * dt);
             let path = f.velocity * dt;
@@ -1049,6 +1062,17 @@ pub fn simulate(atmosphere: &Atmosphere, pad: &Pad, pad_alt: f64, firings: &[Fir
 /// Sees the parcels and the lumps drawn of them at every sample.
 type Watch<'a> = &'a mut dyn FnMut(f64, &[Option<Body>], &[Lump]);
 
+/// Where the engines' exits were at `t`, along `path` (before it, where it starts).
+fn exits_at(path: &[Firing], t: f64) -> DVec3 {
+    let i = path.partition_point(|f| f.t <= t);
+    match (i.checked_sub(1).and_then(|k| path.get(k)), path.get(i)) {
+        (Some(a), Some(b)) if b.t > a.t => a.position.lerp(b.position, (t - a.t) / (b.t - a.t)),
+        (Some(a), _) => a.position,
+        (None, Some(b)) => b.position,
+        (None, None) => DVec3::ZERO,
+    }
+}
+
 /// The cloud's record; `watch` sees the parcels and their lumps at every sample.
 fn run(atmosphere: &Atmosphere, pad: &Pad, pad_alt: f64, firings: &[Firing], watch: Watch) -> CloudRecord {
     let (Some(first), Some(last)) = (firings.first(), firings.last()) else {
@@ -1056,7 +1080,7 @@ fn run(atmosphere: &Atmosphere, pad: &Pad, pad_alt: f64, firings: &[Firing], wat
     };
     let air = Air::new(atmosphere, pad_alt);
     let source = Source { air: &air, pad };
-    let fates: Vec<Fate> = firings.iter().map(|f| source.fate(f)).collect();
+    let fates: Vec<Fate> = (1..=firings.len()).map(|n| source.fate(&firings[..n])).collect();
     // Every parcel the exhaust makes, in the order they land or give out.
     let mut released = Vec::new();
     let (mut at, mut fi) = (first.t, 0);
@@ -1707,7 +1731,9 @@ mod tests {
             "{} m with the ground {ground} m off",
             j.reach
         );
-        assert!((f.position.z - j.end[2] - j.reach * f.axis.z).abs() < 1e-6);
+        // It ends as far behind the exits, down their axis, as it reaches.
+        let end = DVec3::from_array(j.end);
+        assert!(((f.position - end).dot(f.axis) - j.reach).abs() < 1e-6);
         assert!(j.column);
         // Its profile runs from the exits out to where it ends.
         let fields = JET_FIELDS.len();
@@ -1717,6 +1743,10 @@ mod tests {
         assert!(xs.windows(2).all(|w| w[0] < w[1]), "{xs:?}");
         assert!(((xs[jet::STATIONS - 1] as f64) / j.reach - 1.0).abs() < 1e-5);
         assert!((xs[0] as f64) < 0.25 * f.exit_diameter + 1e-6);
+        // Its last station is where it ends.
+        let at = &last[(jet::STATIONS - 1) * fields..][6..9];
+        let at = DVec3::new(at[0] as f64, at[1] as f64, at[2] as f64);
+        assert!((f.position + at).distance(end) < 1e-2, "{at} from {:?}", j.end);
     }
 
     #[test]
