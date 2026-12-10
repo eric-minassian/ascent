@@ -272,17 +272,50 @@ uniform sampler2D source;
 varying vec2 vUv;
 void main() { gl_FragColor = vec4(texture2D(source, vUv).rgb, 1.0); }`;
 
-// Premultiplied light and coverage, laid over what's there.
-const OVER = /* glsl */ `
-uniform sampler2D source;
-varying vec2 vUv;
-void main() { gl_FragColor = texture2D(source, vUv); }`;
-
 // Exhaust layers added over a bright sky can pass the largest half float, which the target stores
 // as infinity, and filtering an infinity can return NaN: both stand for more light than it holds.
 const FINITE_GLSL = /* glsl */ `
 vec3 finite(vec3 c) {
   return mix(min(c, vec3(${HALF_MAX.toFixed(1)})), vec3(${HALF_MAX.toFixed(1)}), vec3(isnan(c)));
+}`;
+
+// Premultiplied light and coverage from the half-resolution glow, laid over what's there. A cubic
+// B-spline (four bilinear taps, Sigg & Hadwiger 2005) brings it up: bilinear leaves the edge of an
+// optically thick cloud stepped at the half-resolution pixels. Mixing taps would turn a flame's
+// infinity into NaN, so each is made finite first.
+const OVER = /* glsl */ `
+${FINITE_GLSL}
+uniform sampler2D source;
+uniform vec2 size;
+varying vec2 vUv;
+vec4 bspline(float v) {
+  vec4 n = vec4(1.0, 2.0, 3.0, 4.0) - v;
+  vec4 s = n * n * n;
+  float x = s.x;
+  float y = s.y - 4.0 * s.x;
+  float z = s.z - 4.0 * s.y + 6.0 * s.x;
+  return vec4(x, y, z, 6.0 - x - y - z) / 6.0;
+}
+vec4 tap(vec2 at) {
+  vec4 c = texture2D(source, at);
+  return vec4(finite(c.rgb), c.a);
+}
+void main() {
+  vec2 p = vUv * size - 0.5;
+  vec2 f = fract(p);
+  p -= f;
+  vec4 wx = bspline(f.x);
+  vec4 wy = bspline(f.y);
+  vec4 c = p.xxyy + vec2(-0.5, 1.5).xyxy;
+  vec4 s = vec4(wx.xz + wx.yw, wy.xz + wy.yw);
+  vec4 at = (c + vec4(wx.yw, wy.yw) / s) / size.xxyy;
+  vec4 a = tap(at.xz);
+  vec4 b = tap(at.yz);
+  vec4 d = tap(at.xw);
+  vec4 e = tap(at.yw);
+  float sx = s.x / (s.x + s.y);
+  float sy = s.z / (s.z + s.w);
+  gl_FragColor = mix(mix(e, d, sx), mix(b, a, sx), sy);
 }`;
 
 // Halves the frame with thirteen bilinear taps over a 6×6 footprint (Jimenez 2014): a box would
@@ -406,7 +439,10 @@ export class Pipeline {
     fragmentShader: COPY,
     uniforms: this.copyUniforms,
   });
-  private readonly overUniforms = { source: { value: null as THREE.Texture | null } };
+  private readonly overUniforms = {
+    source: { value: null as THREE.Texture | null },
+    size: { value: new THREE.Vector2(1, 1) },
+  };
   private readonly over = new THREE.ShaderMaterial({
     vertexShader: VERTEX,
     fragmentShader: OVER,
@@ -642,6 +678,7 @@ export class Pipeline {
       r.setRenderTarget(this.litTarget);
       r.autoClear = false;
       this.overUniforms.source.value = g.texture;
+      this.overUniforms.size.value.set(g.width, g.height);
       this.quad.material = this.over;
       this.quad.render(r);
       r.autoClear = true;

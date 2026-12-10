@@ -75,6 +75,7 @@ export class SimClient {
       ...decodeRun(response.result),
       tracks: response.tracks,
       walls: response.walls,
+      cloud: response.cloud,
       elapsedMs: response.elapsedMs,
     };
   }

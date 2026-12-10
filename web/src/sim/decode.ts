@@ -4,6 +4,8 @@ import type {
   BodyInfo,
   Burn,
   Catalog,
+  CloudInfo,
+  JetSample,
   DesignCheck,
   Exhaust,
   Performance,
@@ -48,6 +50,16 @@ const isExhaust = (v: unknown): v is Exhaust =>
   arrayOf(arrayOf(isNumber))(v.jet) &&
   (v.skirt === null || isSkirtView(v.skirt));
 
+const isJetSample = (v: unknown): v is JetSample =>
+  isRecord(v) && isNumber(v.t) && isNumber(v.reach) && arrayOf(isNumber)(v.end) && v.end.length === 3;
+
+const isCloudInfo = (v: unknown): v is CloudInfo =>
+  isRecord(v) &&
+  isNumber(v.lumps) &&
+  arrayOf(isString)(v.fields) &&
+  arrayOf(isNumber)(v.times) &&
+  arrayOf(isJetSample)(v.jet);
+
 const isRunInfo = (v: unknown): v is RunInfo =>
   isRecord(v) &&
   isString(v.missionId) &&
@@ -60,7 +72,8 @@ const isRunInfo = (v: unknown): v is RunInfo =>
   isNumber(v.sunDistance) &&
   arrayOf(arrayOf(isNumber))(v.ephemeris) &&
   arrayOf(isNumber)(v.site) &&
-  arrayOf(isExhaust)(v.exhausts);
+  arrayOf(isExhaust)(v.exhausts) &&
+  isCloudInfo(v.cloud);
 
 const BODY_KINDS = new Set(['upper', 'booster', 'sideBooster', 'fairing', 'payload']);
 

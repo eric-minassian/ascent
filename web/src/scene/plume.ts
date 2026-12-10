@@ -29,8 +29,26 @@ interface Mixture {
   afterburning: [number, number];
 }
 
-// Soot: E(m) ≈ 0.26 and 1.8 g/cm³ (Dalzell & Sarofim) make κ = 6πE(m)·Y/(ρλ) ≈ 4,950 Y m²/kg at
-// 550 nm; Y is 0.2% for kerosene engines and some thirty times less for methane. Alumina: 18%
+/**
+ * Soot's absorption at 550 nm per kg of soot, m²/kg: E(m) ≈ 0.26 and 1.8 g/cm³ (Dalzell &
+ * Sarofim) make κ = 6πE(m)/(ρλ). It goes as 1/λ: these are the red, green and blue primaries'
+ * dominant wavelengths against 550 nm.
+ */
+export const SOOT_ABSORPTION = 4_950;
+export const SOOT_SPECTRUM = [0.9, 1.0, 1.18] as const;
+/**
+ * Soot's scattering per unit of its absorption, and its asymmetry: fresh soot's single-scattering
+ * albedo is near 0.17 in the visible, scattering forward as aggregates do (Bond & Bergstrom 2006).
+ */
+export const SOOT_SCATTERING = 0.2;
+export const SOOT_ASYMMETRY = 0.4;
+/** Alumina droplets' single-scattering albedo in the visible. */
+export const ALUMINA_ALBEDO = 0.97;
+
+/** A GLSL vec3's arguments. */
+export const glslVec = (v: readonly number[]) => v.map((x) => x.toFixed(4)).join(', ');
+
+// Soot: its yield Y is 0.2% for kerosene engines and some thirty times less for methane. Alumina: 18%
 // aluminium burns to 34% of the exhaust as droplets of about 3 µm (Sauter mean), Q_ext ≈ 2, with an
 // albedo near 0.97 in the visible. Ice: a few per cent of the water freezes out, nucleating fast
 // in the expansion into grains under 0.1 µm that scatter as λ⁻², some 600 m²/kg of ice at 550 nm.
@@ -40,7 +58,7 @@ const MIXTURES: Record<Propellant, Mixture> = {
   kerolox: {
     molarMass: 0.0225,
     condensed: 0,
-    soot: 9.9,
+    soot: SOOT_ABSORPTION * 0.002,
     alumina: 0,
     albedo: 0,
     ice: 9,
@@ -50,7 +68,7 @@ const MIXTURES: Record<Propellant, Mixture> = {
   methalox: {
     molarMass: 0.0205,
     condensed: 0,
-    soot: 0.3,
+    soot: (SOOT_ABSORPTION * 0.002) / 33,
     alumina: 0,
     albedo: 0,
     ice: 13.5,
@@ -72,7 +90,7 @@ const MIXTURES: Record<Propellant, Mixture> = {
     condensed: 0.34,
     soot: 0,
     alumina: 113,
-    albedo: 0.97,
+    albedo: ALUMINA_ALBEDO,
     ice: 3,
     radicals: 0,
     afterburning: [2_340, 1_950],
@@ -174,6 +192,29 @@ export function expandedJet(e: Exhaust, chamber: number, ambient: number): Jet {
   };
 }
 
+/** Blackbody luminance by temperature from the air's table (`Air.blackbodyTable`), cd/m². */
+export const BLACKBODY_GLSL = /* glsl */ `
+uniform sampler2D blackbodyTable;
+uniform vec3 blackbodyLayout;
+
+vec3 blackbody(float kelvin) {
+  if (kelvin < blackbodyLayout.x) return vec3(0.0);
+  float n = blackbodyLayout.z;
+  float x = clamp(log(kelvin / blackbodyLayout.x) / log(blackbodyLayout.y / blackbodyLayout.x), 0.0, 1.0) * (n - 1.0);
+  int i = int(min(floor(x), n - 2.0));
+  float t = x - float(i);
+  return mix(texelFetch(blackbodyTable, ivec2(i, 0), 0).rgb, texelFetch(blackbodyTable, ivec2(i + 1, 0), 0).rgb, t);
+}
+`;
+
+/** The Henyey–Greenstein phase function, per steradian. */
+export const HENYEY_GREENSTEIN_GLSL = /* glsl */ `
+float henyeyGreenstein(float cosTheta, float g) {
+  float k = 1.0 + g * g - 2.0 * g * cosTheta;
+  return (1.0 - g * g) / (4.0 * PI * k * sqrt(k));
+}
+`;
+
 const VERTEX = /* glsl */ `
 uniform float exitRadius;
 uniform float boxLength;
@@ -194,8 +235,6 @@ precision highp float;
 uniform sampler2D sceneDepth;
 uniform float logDepthFar;
 uniform vec2 resolution;
-uniform sampler2D blackbodyTable;
-uniform vec3 blackbodyLayout;
 uniform mat3 viewToPlume;
 uniform vec3 cameraPlume;
 uniform float exitRadius;
@@ -217,22 +256,14 @@ varying vec3 vView;
 
 #define PI 3.141592653589793
 #define STEPS 64
-// Soot's 1/λ absorption at the red, green and blue primaries' dominant wavelengths, against 550 nm.
-const vec3 SOOT_SPECTRUM = vec3(0.90, 1.0, 1.18);
+const vec3 SOOT_SPECTRUM = vec3(${glslVec(SOOT_SPECTRUM)});
 // Ice grains about as small as the wavelength scatter as λ⁻².
 const vec3 ICE_SPECTRUM = vec3(0.81, 1.0, 1.40);
 // CH at 431 nm and C₂'s Swan head at 516 nm, 2:1 in power, clipped into sRGB, unit luminance.
 const vec3 RADICAL_COLOR = vec3(0.0, 1.0, 3.94);
 const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
 
-vec3 blackbody(float kelvin) {
-  if (kelvin < blackbodyLayout.x) return vec3(0.0);
-  float n = blackbodyLayout.z;
-  float x = clamp(log(kelvin / blackbodyLayout.x) / log(blackbodyLayout.y / blackbodyLayout.x), 0.0, 1.0) * (n - 1.0);
-  int i = int(min(floor(x), n - 2.0));
-  float t = x - float(i);
-  return mix(texelFetch(blackbodyTable, ivec2(i, 0), 0).rgb, texelFetch(blackbodyTable, ivec2(i + 1, 0), 0).rgb, t);
-}
+${BLACKBODY_GLSL}
 
 // Axis density of the profile exp(−ln2·sⁿ) that carries a top hat's mass through the exit disc.
 float profileNorm(float n) { return 1.03 - 0.337 * pow(2.0 / n, 1.7); }
@@ -289,10 +320,7 @@ vec2 coneSpan(vec3 o, vec3 d) {
   return after;
 }
 
-float henyeyGreenstein(float cosTheta, float g) {
-  float k = 1.0 + g * g - 2.0 * g * cosTheta;
-  return (1.0 - g * g) / (4.0 * PI * k * sqrt(k));
-}
+${HENYEY_GREENSTEIN_GLSL}
 
 void main() {
   vec3 viewDir = normalize(vView);
@@ -318,7 +346,7 @@ void main() {
   float g1 = (gamma + 1.0) / (gamma - 1.0);
   float cosSun = dot(d, sunPlume);
   float phase = mix(henyeyGreenstein(cosSun, 0.75), henyeyGreenstein(cosSun, 0.6), particles.y);
-  float sootPhase = henyeyGreenstein(cosSun, 0.4);
+  float sootPhase = henyeyGreenstein(cosSun, ${SOOT_ASYMMETRY.toFixed(2)});
   vec3 sunPerp = vec3(0.0, sunPlume.yz);
   float sunPerp2 = max(dot(sunPerp, sunPerp), 1e-4);
 
@@ -394,7 +422,7 @@ void main() {
     float frozen = 1.0 - smoothstep(190.0, 240.0, T);
     vec3 ice = matter.w * rho * frozen * ICE_SPECTRUM;
     float water = ${WATER_GLOW.toFixed(3)} * rho * pow(T / 3000.0, 8.0);
-    vec3 extinction = soot * 1.2 + vec3(alumina + water) + ice;
+    vec3 extinction = soot * ${(1 + SOOT_SCATTERING).toFixed(2)} + vec3(alumina + water) + ice;
     vec3 scattering = vec3(alumina * matter.z) + ice;
 
     // A thick cloud of droplets glows brighter than single scattering shows, as light emitted deep
@@ -410,9 +438,15 @@ void main() {
     float edgeRadius = 1.5 * rb;
     float toward = dot(pp, sunPerp);
     float toEdge = (-toward + sqrt(max(toward * toward - sunPerp2 * (dot(pp, pp) - edgeRadius * edgeRadius), 0.0))) / sunPerp2;
-    vec3 sunPath = exp(-extinction * 0.5 * min(toEdge, 4.0 * rb) * exitRadius);
-    vec3 scattered = scattering * (sunlight * phase * sunPath + skylight * exp(-0.5 * column));
-    scattered += soot * 0.2 * (sunlight * sootPhase * sunPath + skylight);
+    vec3 tauSun = extinction * 0.5 * min(toEdge, 4.0 * rb) * exitRadius;
+    vec3 sunPath = exp(-tauSun);
+    // In thick smoke, light scattered many times diffuses in far deeper than the direct beam
+    // reaches: a slab's two-stream transmission 1/(1 + ¾(1−g)τ) (Bohren 1987), g ≈ 0.6, spread
+    // evenly over the sphere, as the ground cloud lights its own.
+    float many = 1.0 - exp(-column);
+    vec3 sunIn = phase * sunPath + many / (1.0 + 0.3 * tauSun) / PI;
+    vec3 scattered = scattering * (sunlight * sunIn + skylight / (1.0 + 0.15 * column));
+    scattered += soot * ${SOOT_SCATTERING.toFixed(2)} * (sunlight * sootPhase * sunPath + skylight);
     vec3 source = emission * seen + scattered;
 
     float metres = len * exitRadius;
@@ -462,6 +496,8 @@ export interface PlumeInput {
   /** Chamber pressure as a share of rated. */
   level: number;
   altitude: number;
+  /** How far behind the exits the exhaust is still a jet, m, where the simulator knows; else 0. */
+  reach: number;
   /** Exposure times the air's transmittance between the camera and the plume, per channel. */
   seen: THREE.Vector3;
   /** Sunlight and skylight at the plume, lux. */
@@ -565,7 +601,10 @@ export class Plume {
     const jetT = e.chamberTemperature * Math.min(ambient / chamber, 1) ** ((g - 1) / g);
     const machDisk = 1 + ((2 * g) / (g + 1)) * (Math.max(jet.mach, 1) ** 2 - 1);
 
-    const length = this.extent(jet, exitRadius, exitDensity, jetT, afterburn, input.sunlight);
+    // Low down, the jet's smoke runs on until it gives out and the column begins, or into the
+    // ground; the fade at its end straddles that.
+    const reach = Math.min(input.reach / exitRadius / 0.85, LONGEST);
+    const length = Math.max(this.extent(jet, exitRadius, exitDensity, jetT, afterburn, input.sunlight), reach);
     u.exitRadius.value = exitRadius;
     u.boxLength.value = length;
     envelope(jet, length, u.envelope.value);

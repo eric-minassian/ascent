@@ -14,6 +14,76 @@ pub struct LaunchSite {
     pub lon: f64,
     #[serde(default)]
     pub alt: f64,
+    /// How the pad handles the exhaust; a flat deck without deluge when not given.
+    #[serde(default)]
+    pub pad: Pad,
+}
+
+/// How a pad takes the exhaust: down through an opening under the engines into a flame trench
+/// or a launch platform's duct, turned by a deflector out to the exits, with sound-suppression
+/// water.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Pad {
+    /// Width of the opening under the engines, m; none on a flat deck.
+    #[serde(default)]
+    pub opening: Option<f64>,
+    /// From the engines' exits down to the deflector, m.
+    #[serde(default)]
+    pub depth: f64,
+    #[serde(default)]
+    pub exits: Vec<TrenchExit>,
+    /// Sound-suppression water.
+    #[serde(default)]
+    pub water: Vec<Water>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrenchExit {
+    /// Direction the exhaust leaves along, deg from true north.
+    pub azimuth_deg: f64,
+    /// From the vehicle's axis to the exit, m.
+    pub distance: f64,
+    /// The exit's width and height, m.
+    pub width: f64,
+    pub height: f64,
+    /// Share of the trench's exhaust that leaves this way.
+    pub share: f64,
+}
+
+/// Where sound-suppression water goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WaterInto {
+    /// Onto the deflector and into the exhaust's path through the trench.
+    Trench,
+    /// Over the deck or the launch table, into the jet where it spreads.
+    Deck,
+}
+
+/// A flow of sound-suppression water, kg/s, from `start` to `end` (s from liftoff, negative before).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Water {
+    pub into: WaterInto,
+    pub rate: f64,
+    pub start: f64,
+    pub end: f64,
+}
+
+impl Pad {
+    /// Water flowing into the trench and over the deck at `t`, kg/s.
+    pub fn water_at(&self, t: f64) -> (f64, f64) {
+        let mut out = (0.0, 0.0);
+        for w in self.water.iter().filter(|w| (w.start..w.end).contains(&t)) {
+            match w.into {
+                WaterInto::Trench => out.0 += w.rate,
+                WaterInto::Deck => out.1 += w.rate,
+            }
+        }
+        out
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -5,6 +5,7 @@
 
 pub mod atmosphere;
 pub mod catalog;
+pub mod cloud;
 pub mod constants;
 pub mod design;
 pub mod dynamics;

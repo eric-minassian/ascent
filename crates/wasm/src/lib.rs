@@ -60,6 +60,11 @@ impl Run {
     pub fn wall(&self, body: usize) -> js_sys::Float32Array {
         js_sys::Float32Array::from(self.inner.walls[body].as_slice())
     }
+
+    /// The exhaust cloud, sample by sample and lump by lump (see `ascent_sim::cloud::CLOUD_FIELDS`).
+    pub fn cloud(&self) -> js_sys::Float32Array {
+        js_sys::Float32Array::from(self.inner.cloud.as_slice())
+    }
 }
 
 /// Runs a mission given as JSON (`MissionSpec`).

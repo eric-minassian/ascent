@@ -11,6 +11,7 @@
 use ascent_sim::catalog;
 use ascent_sim::record::{BodyKind, field};
 use serde_json::Value;
+use std::f64::consts::PI;
 
 /// Merges `patch` into `base`: objects key by key, anything else replaced.
 fn merge(base: &mut Value, patch: Value) {
@@ -87,6 +88,55 @@ fn main() {
                 next = x[0] + step;
                 let row: String = cols.iter().map(|&c| format!("{:>10.2}", x[c])).collect();
                 println!("{:>7.1} {row}", x[0]);
+            }
+        }
+    }
+    // `CLOUD=<seconds>`: the ground cloud's visible part at that interval, for comparing with
+    // measured stabilised clouds (centre, top and base heights, and its drift from the pad).
+    if let Some(step) = std::env::var("CLOUD").ok().and_then(|v| v.parse::<f64>().ok()) {
+        let c = &result.info.cloud;
+        let n = c.fields.len();
+        println!(
+            "\n{:>7} {:>6} {:>8} {:>8} {:>8} {:>8} {:>8}",
+            "t", "lumps", "white", "centre", "top", "base", "drift"
+        );
+        let mut next = 0.0;
+        for (k, &t) in c.times.iter().enumerate() {
+            if t + 1e-9 < next {
+                continue;
+            }
+            next = t + step;
+            let rows = result.cloud[k * c.lumps * n..(k + 1) * c.lumps * n].chunks(n);
+            let live: Vec<&[f32]> = rows.filter(|l| l[6] > 0.0).collect();
+            // The ground cloud's white part: lumps below 5 km with an optical depth through them
+            // (extinction cross-section over silhouette) over 0.05.
+            let white: Vec<&[f32]> = live
+                .iter()
+                .copied()
+                .filter(|l| l[2] < 5000.0 && f64::from(l[7] + l[8]) / (PI * f64::from(l[6]).powi(2)) > 0.05)
+                .collect();
+            let (mut weight, mut centre, mut drift) = (0.0, 0.0, 0.0);
+            let (mut top, mut base) = (f64::NEG_INFINITY, f64::INFINITY);
+            for l in &white {
+                let (z, r) = (f64::from(l[2] + l[5]) * 0.5, f64::from(l[6]));
+                let w = f64::from(l[7] + l[8]);
+                weight += w;
+                centre += w * z;
+                drift += w * f64::from(l[0] + l[3]).hypot(f64::from(l[1] + l[4])) * 0.5;
+                top = top.max(z + r);
+                base = base.min(z - r);
+            }
+            if weight > 0.0 {
+                println!(
+                    "{t:>7.1} {:>6} {:>8} {:>8.0} {top:>8.0} {:>8.0} {:>8.0}",
+                    live.len(),
+                    white.len(),
+                    centre / weight,
+                    base.max(0.0),
+                    drift / weight
+                );
+            } else {
+                println!("{t:>7.1} {:>6} {:>8}", live.len(), 0);
             }
         }
     }

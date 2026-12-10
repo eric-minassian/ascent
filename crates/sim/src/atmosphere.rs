@@ -129,6 +129,9 @@ pub struct Sounding {
     pub levels: Vec<[f64; 3]>,
     /// Geometric altitude (m) and the wind's speed toward east and toward north (m/s), rising.
     pub winds: Vec<[f64; 3]>,
+    /// Geometric altitude (m) and dew point (K), rising, wherever the sonde measured humidity.
+    #[serde(default)]
+    pub dewpoints: Vec<[f64; 2]>,
 }
 
 /// Height over which a sounding's departure from the standard fades out above its top, m.
@@ -207,9 +210,82 @@ impl Atmosphere {
         (ea + (eb - ea) * f, na + (nb - na) * f)
     }
 
+    /// Partial pressure of water vapour (Pa) at a geometric altitude: from the sounding's dew
+    /// points where it has them, the standard profile's mixing ratio elsewhere, the sounding's
+    /// departure from it fading out above its top as the temperature's does.
+    pub fn vapour_pressure(&self, altitude: f64) -> f64 {
+        let p = self.at(altitude).pressure;
+        let standard = |z: f64| standard_water(z) * self.at(z).pressure;
+        let Some(d) = self.sounding.as_ref().map(|s| &s.dewpoints).filter(|d| !d.is_empty()) else {
+            return standard(altitude);
+        };
+        let [zt, tdt] = d[d.len() - 1];
+        if altitude >= zt {
+            let top = saturation_pressure(tdt) / self.at(zt).pressure;
+            let f = (-(altitude - zt) / BLEND).exp();
+            return p * (standard_water(altitude) + (top - standard_water(zt)) * f).max(0.0);
+        }
+        let td = if altitude <= d[0][0] {
+            d[0][1]
+        } else {
+            let i = d.partition_point(|l| l[0] <= altitude).clamp(1, d.len() - 1);
+            let ([za, ta], [zb, tb]) = (d[i - 1], d[i]);
+            ta + (tb - ta) * (altitude - za) / (zb - za)
+        };
+        saturation_pressure(td).min(p)
+    }
+
     pub fn sounding(&self) -> Option<&Sounding> {
         self.sounding.as_ref()
     }
+}
+
+/// Water vapour's volume mixing ratio in the U.S. Standard model of the AFGL constituent profiles
+/// (Anderson et al. 1986, AFGL-TR-86-0110), every km from the ground to 15 km; 5 ppmv above.
+const STANDARD_WATER: [f64; 16] = [
+    7.75e-3, 6.07e-3, 4.63e-3, 3.18e-3, 2.16e-3, 1.40e-3, 9.25e-4, 5.72e-4, 3.67e-4, 1.58e-4, 7.00e-5, 3.61e-5,
+    1.91e-5, 1.09e-5, 5.93e-6, 5.00e-6,
+];
+
+/// The standard profile's water vapour mixing ratio by volume, log-linear between its levels.
+fn standard_water(altitude: f64) -> f64 {
+    let km = (altitude / 1_000.0).clamp(0.0, (STANDARD_WATER.len() - 1) as f64);
+    let i = (km.floor() as usize).min(STANDARD_WATER.len() - 2);
+    let f = km - i as f64;
+    (STANDARD_WATER[i].ln() * (1.0 - f) + STANDARD_WATER[i + 1].ln() * f).exp()
+}
+
+/// Water's critical point, K and Pa (IAPWS).
+const T_CRITICAL: f64 = 647.096;
+const P_CRITICAL: f64 = 22.064e6;
+const T_TRIPLE: f64 = 273.16;
+
+/// Saturation vapour pressure over liquid water, Pa: IAPWS's saturation line (Wagner & Pruss 1993)
+/// from the triple point to the critical point, and Murphy & Koop's (2005) for supercooled water
+/// below it. Infinite past the critical point, where no liquid stands.
+pub fn saturation_pressure(t: f64) -> f64 {
+    if t >= T_CRITICAL {
+        return f64::INFINITY;
+    }
+    if t >= T_TRIPLE {
+        let tau = 1.0 - t / T_CRITICAL;
+        let sum = -7.859_517_83 * tau + 1.844_082_59 * tau.powf(1.5) - 11.786_649_7 * tau.powi(3)
+            + 22.680_741_1 * tau.powf(3.5)
+            - 15.961_871_9 * tau.powi(4)
+            + 1.801_225_02 * tau.powf(7.5);
+        return P_CRITICAL * (T_CRITICAL / t * sum).exp();
+    }
+    let t = t.max(123.0);
+    (54.842_763 - 6_763.22 / t - 4.210 * t.ln()
+        + 0.000_367 * t
+        + (0.0415 * (t - 218.8)).tanh() * (53.878 - 1_331.22 / t - 9.445_23 * t.ln() + 0.014_025 * t))
+        .exp()
+}
+
+/// Saturation vapour pressure over ice, Pa (Murphy & Koop 2005, from 110 K to the triple point).
+pub fn ice_saturation_pressure(t: f64) -> f64 {
+    let t = t.clamp(110.0, T_TRIPLE);
+    (9.550_426 - 5_723.265 / t + 3.530_68 * t.ln() - 0.007_283_32 * t).exp()
 }
 
 #[cfg(test)]
@@ -263,6 +339,7 @@ mod tests {
                 [30_000.0, 225.0, 1_200.0],
             ],
             winds: vec![[0.0, 2.0, 0.0], [12_000.0, 40.0, -10.0], [30_000.0, 10.0, 0.0]],
+            dewpoints: vec![[0.0, 290.0], [5_000.0, 260.0]],
         }
     }
 
@@ -289,6 +366,54 @@ mod tests {
         let (e, n) = a.wind(30_000.0 + BLEND);
         assert!(close(e, 10.0 / std::f64::consts::E, 1e-12) && n == 0.0);
         assert_eq!(Atmosphere::new(None).wind(10_000.0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn saturation_follows_the_steam_tables() {
+        // IAPWS-95 saturation pressures, and Murphy & Koop's table for supercooled water.
+        for (t, p) in [
+            (273.16, 611.657),
+            (293.15, 2_339.2),
+            (323.15, 12_352.0),
+            (373.124, 101_325.0),
+            (453.15, 1_002_800.0),
+            (253.15, 125.6),
+        ] {
+            assert!(
+                close(saturation_pressure(t), p, 2e-3),
+                "{t} K: {}",
+                saturation_pressure(t)
+            );
+        }
+        // Continuous through the triple point.
+        assert!(close(
+            saturation_pressure(T_TRIPLE - 1e-6),
+            saturation_pressure(T_TRIPLE),
+            1e-3
+        ));
+        assert_eq!(saturation_pressure(700.0), f64::INFINITY);
+        // Over ice: 611.657 Pa at the triple point, 103.26 Pa at −20 °C, 1.403 mPa at −100 °C.
+        assert!(close(ice_saturation_pressure(T_TRIPLE), 611.657, 1e-3));
+        assert!(close(ice_saturation_pressure(253.15), 103.26, 2e-3));
+        assert!(close(ice_saturation_pressure(173.15), 1.403e-3, 0.01));
+    }
+
+    #[test]
+    fn humidity_comes_from_the_dew_point_and_the_standard_above() {
+        let a = Atmosphere::new(Some(sounding()));
+        assert!(close(a.vapour_pressure(2_500.0), saturation_pressure(275.0), 1e-9));
+        // Above the sonde's humidity the standard's mixing ratio takes over.
+        let high = a.vapour_pressure(5_000.0 + 20.0 * BLEND);
+        let p = a.at(5_000.0 + 20.0 * BLEND).pressure;
+        assert!(close(high / p, standard_water(5_000.0 + 20.0 * BLEND), 1e-5));
+        // The standard alone: 7,750 ppmv at the ground is 46% humidity at 15 °C.
+        let std = Atmosphere::new(None);
+        assert!(close(std.vapour_pressure(0.0), 7.75e-3 * 101_325.0, 1e-9));
+        assert!(close(
+            std.vapour_pressure(0.0) / saturation_pressure(288.15),
+            0.46,
+            0.02
+        ));
     }
 
     #[test]
