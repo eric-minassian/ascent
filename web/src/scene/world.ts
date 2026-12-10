@@ -435,8 +435,8 @@ export class World {
       this.rig.update(dt, target);
       this.updateRing(followed, time, theta);
       this.aimLights(followed, exposure);
-      this.scene.environment = this.environment.update(dt, followed.centre, s.sun);
-      this.scene.environmentIntensity = exposure;
+      this.scene.environment = this.environment.update(dt, followed.centre, s.sun, exposure);
+      this.scene.environmentIntensity = exposure / this.environment.exposure;
     }
     const glow = this.updatePlumes(camera, exposure);
     this.stars.update(theta, camera, this.pipeline.renderHeight);

@@ -5,12 +5,15 @@
 import * as THREE from 'three';
 import { EARTH_REFLECTANCE_GLSL } from '../earth.ts';
 import { AIR_GLSL, type Air } from './air.ts';
+import { CEILING } from './pipeline.ts';
 
 const SIZE = 64;
 /** Re-render when the vehicle has moved this far, or this long has passed, m and s. */
 const MOVE = 2_000;
 const INTERVAL = 0.5;
 const MIN_INTERVAL = 0.1;
+/** Re-render once the camera's exposure has moved this many stops from the one the cube holds. */
+const RESCALE = 2;
 
 const VERTEX = /* glsl */ `
 varying vec3 vDir;
@@ -25,6 +28,7 @@ ${EARTH_REFLECTANCE_GLSL}
 uniform sampler2D dayMap;
 uniform vec3 origin;
 uniform vec3 sunWorld;
+uniform float exposure;
 varying vec3 vDir;
 
 void main() {
@@ -63,7 +67,7 @@ void main() {
     vec3 light = sunTransmittance(RB, muG) * max(dot(normal, sunWorld), 0.0) + skyIrradiance(RB, muG);
     color += albedo / PI * light * sunIlluminance * transmittanceAlong(r, mu, d, true);
   }
-  gl_FragColor = vec4(color, 1.0);
+  gl_FragColor = vec4(min(color * exposure, vec3(${CEILING.toFixed(1)})), 1.0);
 }`;
 
 export class Environment {
@@ -75,7 +79,14 @@ export class Environment {
   private material: THREE.ShaderMaterial | null = null;
   private readonly mesh: THREE.Mesh;
   private target: THREE.WebGLCubeRenderTarget | null = null;
-  private readonly view = { origin: { value: new THREE.Vector3() }, sunWorld: { value: new THREE.Vector3(1, 0, 0) } };
+  // The cube holds its light pre-exposed, as every other target does: the sky around a low Sun
+  // passes 10⁵ cd/m², beyond a half float, and the prefiltering spread that infinity over every
+  // surface turned toward it.
+  private readonly view = {
+    origin: { value: new THREE.Vector3() },
+    sunWorld: { value: new THREE.Vector3(1, 0, 0) },
+    exposure: { value: 1 },
+  };
   private readonly last = new THREE.Vector3(Number.POSITIVE_INFINITY, 0, 0);
   private age = Number.POSITIVE_INFINITY;
   private readonly dayMap: THREE.Texture;
@@ -113,22 +124,30 @@ export class Environment {
   }
 
   /**
-   * The prefiltered light at Earth-fixed `position`, redrawn once the vehicle has moved or time has
-   * passed; null until the air is known.
+   * The prefiltered light at Earth-fixed `position`, redrawn once the vehicle has moved, time has
+   * passed or the camera's exposure has moved far; null until the air is known.
    */
-  update(dt: number, position: THREE.Vector3, sunWorld: THREE.Vector3): THREE.Texture | null {
+  update(dt: number, position: THREE.Vector3, sunWorld: THREE.Vector3, exposure: number): THREE.Texture | null {
     const material = this.material;
     if (!material) return null;
     this.age += dt;
     const moved = this.last.distanceTo(position);
-    if (this.target && this.age < INTERVAL && (moved < MOVE || this.age < MIN_INTERVAL)) return this.target.texture;
+    const rescale = Math.abs(Math.log2(exposure / this.view.exposure.value)) > RESCALE;
+    if (this.target && this.age < INTERVAL && ((moved < MOVE && !rescale) || this.age < MIN_INTERVAL))
+      return this.target.texture;
     this.age = 0;
     this.last.copy(position);
     this.view.origin.value.copy(position);
     this.view.sunWorld.value.copy(sunWorld);
+    this.view.exposure.value = exposure;
     this.camera.update(this.renderer, this.scene);
     this.target = this.pmrem.fromCubemap(this.cube.texture, this.target);
     return this.target.texture;
+  }
+
+  /** The exposure the cube's light is held at, to divide back out of the camera's. */
+  get exposure(): number {
+    return this.view.exposure.value;
   }
 
   dispose(): void {
