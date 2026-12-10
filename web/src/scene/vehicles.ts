@@ -22,6 +22,21 @@ const whiteTwoSided = new THREE.MeshStandardMaterial({
   metalness: 0.05,
   side: THREE.DoubleSide,
 });
+// Carbon-fibre composite under a clear coat: the resin-rich surface reflects about 4% diffusely,
+// and the coat (n ≈ 1.5) adds its own sharper specular layer over the satin weave.
+const carbon = new THREE.MeshPhysicalMaterial({
+  color: 0x1c1c1e,
+  roughness: 0.5,
+  metalness: 0,
+  clearcoat: 0.6,
+  clearcoatRoughness: 0.2,
+});
+const carbonTwoSided = carbon.clone();
+carbonTwoSided.side = THREE.DoubleSide;
+
+/** A painted or composite hull's skin; bare steel has its own builder. */
+const skin = (part: Part, twoSided = false) =>
+  part.look.finish === 'carbon' ? (twoSided ? carbonTwoSided : carbon) : twoSided ? whiteTwoSided : white;
 
 function ogive(radius: number, length: number, phiLength = Math.PI * 2): THREE.BufferGeometry {
   // Tangent ogive with a short cylindrical base, as payload fairings are.
@@ -76,7 +91,7 @@ function landingLegs(g: THREE.Group, part: Part, legs: THREE.Object3D[]): void {
 function stageMesh(part: Part, options: StageOptions, legs: THREE.Object3D[]): THREE.Group {
   const g = new THREE.Group();
   const r = part.diameter / 2;
-  const body = new THREE.Mesh(new THREE.CylinderGeometry(r, r, part.length, 40), white);
+  const body = new THREE.Mesh(new THREE.CylinderGeometry(r, r, part.length, 40), skin(part));
   body.position.y = part.length / 2;
   g.add(body);
   if (options.booster) {
@@ -249,8 +264,10 @@ export interface VehicleModel {
 
 /** What a body is, beyond its parts, that shows on its model. */
 export interface ModelOptions {
-  /** A first stage (or strap-on) on its own. */
+  /** A first stage (or strap-on, or spent middle stage) on its own. */
   booster: boolean;
+  /** The vehicle's first stage, by name: grid fins and the hot-staging ring are its alone. */
+  firstStage: string;
   /** Flown back: legs and grid fins. */
   recoverable: boolean;
   /** The strap-ons on a stack fly back. */
@@ -300,16 +317,18 @@ export function buildModel(
         break;
       }
       case 'stage': {
-        // In a full stack the first stage is the booster; a lone stage is whatever the body is.
-        const isBooster = core.length > 1 ? stageIndex === 0 : booster;
+        // In a stack every stage with another on top is a booster to it, interstage and all; a
+        // lone stage is whatever the body is.
+        const isBooster = core.length > 1 ? stageIndex < core.length - 1 : booster;
+        const first = isBooster && part.label === options.firstStage;
         const exits: NozzleExit[] = [];
         const firing = stageIndex === 0 ? exits : null;
         const m =
           part.look.finish === 'stainless'
             ? steelStage(part, {
                 booster: isBooster,
-                finned: isBooster && (recoverable || (core.length > 1 && options.firstStageReturns)),
-                hotStage: isBooster && options.hotStage,
+                finned: first && (recoverable || (core.length > 1 && options.firstStageReturns)),
+                hotStage: first && options.hotStage,
                 exhausts,
                 exits: firing,
                 skirts,
@@ -320,7 +339,7 @@ export function buildModel(
                 part,
                 {
                   booster: isBooster,
-                  recoverable: isBooster && recoverable,
+                  recoverable: first && recoverable,
                   interstage: true,
                   exhausts,
                   exits: firing,
@@ -328,7 +347,7 @@ export function buildModel(
                 },
                 legs,
               );
-        if (part.look.finish === 'stainless' && isBooster && recoverable && (part.look.legs ?? 4) > 0)
+        if (part.look.finish === 'stainless' && first && recoverable && (part.look.legs ?? 4) > 0)
           landingLegs(m, part, legs);
         take(exits, false, part);
         m.position.y = y;
@@ -338,14 +357,14 @@ export function buildModel(
         break;
       }
       case 'fairing': {
-        const m = new THREE.Mesh(ogive(part.diameter / 2, part.length), white);
+        const m = new THREE.Mesh(ogive(part.diameter / 2, part.length), skin(part));
         m.position.y = y;
         group.add(m);
         y += part.length;
         break;
       }
       case 'fairingHalf': {
-        const m = new THREE.Mesh(ogive(part.diameter / 2, part.length, Math.PI), whiteTwoSided);
+        const m = new THREE.Mesh(ogive(part.diameter / 2, part.length, Math.PI), skin(part, true));
         m.position.y = -part.length / 2;
         group.add(m);
         y = part.length / 2;

@@ -52,6 +52,8 @@ pub enum BodyKind {
     /// The upper stage, which is the whole vehicle until staging.
     Upper,
     Booster,
+    /// A spent stage between the first and the one that goes on.
+    Stage,
     SideBooster,
     Fairing,
     Payload,

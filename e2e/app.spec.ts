@@ -212,6 +212,24 @@ test('flies ALOS-4 on H3 over its first-stage drop zone against JAXA’s timelin
   expect(errors).toEqual([]);
 });
 
+test('flies Electron and its kick stage to BlackSky’s orbit against Rocket Lab’s timeline', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto('/');
+  await expect(page.getByText('Success', { exact: true })).toBeVisible({ timeout: 60_000 });
+  await page.getByRole('tab', { name: 'Mission' }).click();
+  await page.getByLabel('Preset').selectOption('electron-f60');
+  await page.getByRole('button', { name: 'Simulate' }).click();
+  await page.getByRole('tab', { name: 'Events' }).click();
+  const seco = page.getByRole('button', { name: /Second-stage cutoff .*Rocket Lab T\+9:11 · [\d.]+ s (late|early)$/ });
+  await expect(seco).toContainText('175 × 474 km', { timeout: 60_000 });
+  await expect(page.getByRole('button', { name: /Battery hot-swap .*Rocket Lab T\+6:34/ })).toContainText('20 kg');
+  await expect(page.getByRole('button', { name: /Curie burn cutoff .*Rocket Lab T\+54:43/ })).toContainText('466 ×');
+  await page.getByRole('tab', { name: 'Summary' }).click();
+  await expect(page.getByText('Against Rocket Lab’s timeline')).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
 test('takes SXM-11 to a transfer orbit and brings the stage down from apogee', async ({ page }) => {
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(e.message));
@@ -352,6 +370,33 @@ test('builds a vehicle in the Design tab, keeps it and flies it', async ({ page 
   await expect(design.getByLabel('Vehicle')).toHaveValue('Falcon 9');
   await page.getByRole('tab', { name: 'Mission' }).click();
   await expect(mission.getByRole('option', { name: 'Falcon 9 with solids' })).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test('stacks a third stage in the Design tab and flies it', async ({ page }) => {
+  test.setTimeout(150_000);
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto('/');
+  await expect(page.getByText('Success', { exact: true })).toBeVisible({ timeout: 60_000 });
+  await page.getByRole('tab', { name: 'Design' }).click();
+  const design = page.getByRole('tabpanel', { name: 'Design' });
+  const paper = design.getByLabel('On paper');
+
+  // A copy of the upper stage to begin with, cut to 30 t of propellant: a whole second copy
+  // leaves the stack too heavy to make orbit.
+  await design.getByRole('button', { name: 'Add stage' }).click();
+  const middle = design.getByRole('group', { name: 'Second stage' });
+  await middle.getByLabel('Propellant').fill('30');
+  await expect(paper).toContainText('Stage 2');
+  await design.getByRole('button', { name: 'Simulate' }).click();
+  await page.getByRole('tab', { name: 'Events' }).click();
+  await expect(page.getByRole('button', { name: /Third-stage ignition/ })).toBeVisible({ timeout: 60_000 });
+  await expect(page.getByRole('button', { name: /Second-stage cutoff/ })).toBeVisible();
+
+  await page.getByRole('tab', { name: 'Design' }).click();
+  await design.getByRole('button', { name: 'Remove second stage' }).click();
+  await expect(paper).not.toContainText('Stage 2');
   expect(errors).toEqual([]);
 });
 

@@ -39,6 +39,8 @@ const FUELS: Record<Propellant, { ratio: number; density: number; cryogenic: boo
   kerolox: { ratio: 2.56, density: 820, cryogenic: false },
   hydrolox: { ratio: 6, density: 71, cryogenic: true },
   solid: null,
+  // Kept at room temperature: nothing frosts.
+  storable: null,
 };
 
 /** A stage's frost, set from the share of its propellant still aboard. */

@@ -9,16 +9,18 @@
 //! energy reaches the target's, so the solve only has to place cutoff at the right radius and
 //! flight-path angle, in the right plane. Re-solving every couple of seconds closes the loop.
 //!
-//! A vehicle whose first stage also flies closed-loop (Atlas V, once its solids are gone) solves
-//! one law across the rest of the booster burn, the staging coast and the upper-stage burn. Where
-//! the range sets where the spent first stage comes down, that constraint at staging breaks the
-//! law in two, as optimal control has it: the booster flies a linear-tangent law of its own, solved
-//! with the upper stage's to put the stage's impact point there as well, and with its two spare
-//! degrees of freedom chosen to leave the most propellant at cutoff.
+//! The law spans every stage still to burn: guidance that starts in the first stage (Atlas V, once
+//! its solids are gone) or in a middle stage solves one law across the rest of that burn, each
+//! staging coast and each burn after it, to cutoff in whichever stage reaches the orbit. Where the
+//! range sets where the spent first stage comes down, that constraint at staging breaks the law in
+//! two, as optimal control has it: the booster flies a linear-tangent law of its own, solved with
+//! the rest's to put the stage's impact point there as well, and with its two spare degrees of
+//! freedom chosen to leave the most propellant at cutoff.
 
 use crate::constants::MU_EARTH;
 use crate::dynamics::{BodyConfig, Command, Environment, State, Steering, mass_flow, rk4};
 use crate::frames::eci_to_ecef;
+use crate::vehicle::Jettison;
 use glam::DVec3;
 use std::f64::consts::TAU;
 
@@ -61,6 +63,10 @@ pub struct UpperStage {
     pub accel_limit_with_fairing: Option<f64>,
     /// Fairing still attached.
     pub fairing: Option<Fairing>,
+    /// When it lit, s: what its jettisons are timed from.
+    pub lit: f64,
+    /// What it still has to drop partway through its burn.
+    pub jettisons: Vec<Jettison>,
 }
 
 impl UpperStage {
@@ -110,6 +116,21 @@ impl UpperStage {
         (limit * mass / thrust).clamp(self.throttle_min, self.throttle_max)
     }
 
+    /// Drops whatever of its jettisons is due by `t`, and returns them.
+    pub fn jettison_due(&mut self, t: f64) -> Vec<Jettison> {
+        let lit = self.lit;
+        let due = |j: &Jettison| t >= lit + j.after_ignition - 1e-9;
+        if !self.jettisons.iter().any(due) {
+            return Vec::new();
+        }
+        let (gone, left) = std::mem::take(&mut self.jettisons).into_iter().partition(due);
+        self.jettisons = left;
+        for j in &gone {
+            self.cfg.fixed_mass -= j.mass;
+        }
+        gone
+    }
+
     /// Jettisons the fairing once heating has fallen below its limit and its time has come; true
     /// if it went now.
     pub fn drop_fairing_if_due(&mut self, env: &Environment, t: f64, s: &State) -> bool {
@@ -125,21 +146,17 @@ impl UpperStage {
     }
 }
 
-/// The rest of a first-stage burn, flown under the same steering law ahead of the upper stage.
+/// A stage to burn after the one burning now, under the same steering law.
 #[derive(Clone, Debug)]
-pub struct BoosterLeg {
-    /// The stack. Its state's propellant is what's left to burn before cutoff (the recovery
-    /// reserve, if any, counts as fixed mass).
+pub struct Later {
+    /// It, with everything it carries.
     pub stage: UpperStage,
-    /// Cutoff to upper-stage ignition, s.
+    /// Cutoff of the stage before it to its ignition, s.
     pub coast: f64,
-    /// Upper-stage propellant at ignition, kg.
-    pub upper_prop: f64,
-    /// The fairing stays on through the booster burn and goes this long after upper-stage
-    /// ignition at the earliest, s.
+    /// Its propellant at ignition, kg.
+    pub prop: f64,
+    /// The fairing, if it's still on, goes no sooner than this long after it lights, s.
     pub fairing_after_ignition: Option<f64>,
-    /// Where the spent stage has to come down, Earth-fixed, m: a point on the ground.
-    pub drop: Option<DVec3>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -187,7 +204,7 @@ pub struct Prediction {
     pub t: f64,
     /// Whether the target energy was reached before the propellant ran out.
     pub reached: bool,
-    /// Where the first stage comes down, Earth-fixed, when its drop point is set.
+    /// Where the stage burning now comes down, Earth-fixed, when its drop point is set.
     pub drop: Option<DVec3>,
 }
 
@@ -263,26 +280,29 @@ pub fn step_to_energy(
     (best.0, best.1, true)
 }
 
-/// A burn to plan: the stage, the frame its steering is written in, where it must end up, and the
-/// integration step for its predictions.
+/// A burn to plan: the stages still to burn, the frame their steering is written in, where they
+/// must end up, and the integration step for their predictions.
 pub struct Problem<'a> {
     pub env: &'a Environment,
+    /// The stage burning now. The state's propellant is what it has left to burn before cutoff (a
+    /// recovery reserve counts as fixed mass).
     pub stage: &'a UpperStage,
-    /// The first stage's remaining burn, when guidance starts before staging.
-    pub booster: Option<&'a BoosterLeg>,
+    /// The stages to burn after it, in order, for as long as the orbit isn't reached.
+    pub later: &'a [Later],
+    /// Where the stage burning now has to come down, Earth-fixed, m, when the range sets it: a
+    /// point on the ground. It then flies a law of its own, the rest's offset by `x[4..8]`.
+    pub drop: Option<DVec3>,
     pub frame: &'a Frame,
     pub target: &'a InsertionTarget,
     pub h: f64,
 }
 
-/// Flies the rest of the burn from (t0, s0) with fixed steering parameters `x` until the orbit's
-/// energy reaches the target's (or the propellant runs out).
+/// Flies the rest of the burn from (t0, s0) with fixed steering parameters `x`, stage by stage,
+/// until the orbit's energy reaches the target's (or the last stage's propellant runs out).
 pub fn predict(p: &Problem, x: Params, t0: f64, s0: State) -> Prediction {
     let Problem {
         env, frame, target, h, ..
     } = *p;
-    let mut stage = p.stage.clone();
-    let steering = frame.steering(x);
     let mut t = t0;
     let mut s = s0;
     let mut drop = None;
@@ -294,55 +314,63 @@ pub fn predict(p: &Problem, x: Params, t0: f64, s0: State) -> Prediction {
             drop,
         };
     }
-    if let Some(leg) = p.booster {
-        let mut booster = leg.stage.clone();
-        let steering = frame.booster_steering(x);
+    let mut stage = p.stage.clone();
+    let mut steering = if p.drop.is_some() {
+        frame.booster_steering(x)
+    } else {
+        frame.steering(x)
+    };
+    let mut later = p.later.iter();
+    loop {
+        let mut reached = false;
         for _ in 0..4000 {
-            booster.drop_fairing_if_due(env, t, &s);
-            let cmd = Command::burn(booster.engines, booster.throttle(&s), steering);
-            let (next, step, _) = step_to_energy(env, &booster.cfg, &cmd, t, &s, h, target);
+            stage.drop_fairing_if_due(env, t, &s);
+            stage.jettison_due(t);
+            let cmd = Command::burn(stage.engines, stage.throttle(&s), steering);
+            let (next, step, hit) = step_to_energy(env, &stage.cfg, &cmd, t, &s, h, target);
             s = next;
             t += step;
+            if hit {
+                reached = true;
+                break;
+            }
             if s.prop <= 1e-9 || step <= 0.0 {
                 break;
             }
         }
-        drop = leg.drop.map(|at| impact_point(env, t, &s, at.length()));
-        if booster.fairing.is_none()
-            && let Some(f) = stage.fairing.take()
-        {
-            stage.cfg.fixed_mass -= f.mass;
+        if drop.is_none() {
+            drop = p.drop.map(|at| impact_point(env, t, &s, at.length()));
         }
-        let coast = Command::coast(steering);
-        let mut left = leg.coast;
-        while left > 1e-9 {
-            let step = h.min(left);
-            s = rk4(env, &stage.cfg, &coast, t, &s, step);
-            t += step;
-            left -= step;
-        }
-        s.prop = leg.upper_prop;
-        if let (Some(f), Some(after)) = (stage.fairing.as_mut(), leg.fairing_after_ignition) {
-            f.not_before = t + after;
-        }
-    }
-    for _ in 0..4000 {
-        stage.drop_fairing_if_due(env, t, &s);
-        let cmd = Command::burn(stage.engines, stage.throttle(&s), steering);
-        let (next, step, reached) = step_to_energy(env, &stage.cfg, &cmd, t, &s, h, target);
-        s = next;
-        t += step;
         if reached {
             return Prediction {
                 state: s,
                 t,
-                reached: true,
+                reached,
                 drop,
             };
         }
-        if s.prop <= 1e-9 || step <= 0.0 {
-            break;
+        let Some(next) = later.next() else { break };
+        let mut up = next.stage.clone();
+        if stage.fairing.is_none()
+            && let Some(f) = up.fairing.take()
+        {
+            up.cfg.fixed_mass -= f.mass;
         }
+        let coast = Command::coast(steering);
+        let mut left = next.coast;
+        while left > 1e-9 {
+            let step = h.min(left);
+            s = rk4(env, &up.cfg, &coast, t, &s, step);
+            t += step;
+            left -= step;
+        }
+        s.prop = next.prop;
+        up.lit = t;
+        if let (Some(f), Some(after)) = (up.fairing.as_mut(), next.fairing_after_ignition) {
+            f.not_before = t + after;
+        }
+        stage = up;
+        steering = frame.steering(x);
     }
     Prediction {
         state: s,
@@ -353,7 +381,7 @@ pub fn predict(p: &Problem, x: Params, t0: f64, s0: State) -> Prediction {
 }
 
 fn has_drop(p: &Problem) -> bool {
-    p.booster.is_some_and(|b| b.drop.is_some())
+    p.drop.is_some()
 }
 
 /// Miss at cutoff, scaled so one unit is about a kilometre of radius or a milliradian of angle,
@@ -364,7 +392,7 @@ pub fn residual(p: &Problem, pred: &Prediction) -> Miss {
     let v = pred.state.v;
     let rn = r.length();
     let fpa = (r.dot(v) / (rn * v.length())).clamp(-1.0, 1.0).asin();
-    let (east, north) = match (p.booster.and_then(|b| b.drop), pred.drop) {
+    let (east, north) = match (p.drop, pred.drop) {
         (Some(aim), Some(got)) => {
             let up = aim.normalize();
             let east = DVec3::Z.cross(up).normalize();
@@ -501,11 +529,12 @@ pub fn initial_solve(p: &Problem, t0: f64, s0: State) -> Solution {
         let flow = mass_flow(&stage.cfg, &Command::burn(stage.engines, 1.0, Steering::Prograde));
         if flow > 0.0 { prop / flow } else { 300.0 }
     };
-    let burn = match p.booster {
-        Some(leg) => burn_time(&leg.stage, s0.prop) + leg.coast + burn_time(p.stage, leg.upper_prop),
-        None => burn_time(p.stage, s0.prop),
-    }
-    .max(30.0);
+    let burn = p
+        .later
+        .iter()
+        .map(|l| l.coast + burn_time(&l.stage, l.prop))
+        .fold(burn_time(p.stage, s0.prop), |a, b| a + b)
+        .max(30.0);
     let mut best: Option<Solution> = None;
     for pitch_deg in [5.0, 15.0, 25.0, 35.0, 45.0] {
         let pitch: f64 = f64::to_radians(pitch_deg);

@@ -12,8 +12,8 @@ use crate::mission::{
 use crate::nozzle::Nozzle;
 use crate::skirt::{Film, Skirt, SkirtMaterial};
 use crate::vehicle::{
-    DragCurve, ElectricPropulsion, EngineGroup, EngineSpec, FairingSpec, Finish, FlightProfile, PayloadShape,
-    PayloadSpec, Propellant, SideBoosterSpec, StageLook, StageSpec, VehicleSpec,
+    DragCurve, ElectricPropulsion, EngineGroup, EngineSpec, FairingSpec, Finish, FlightProfile, Jettison, PayloadShape,
+    PayloadSpec, Propellant, SideBoosterSpec, StageLook, StageSpec, Staging, VehicleSpec,
 };
 use serde::Serialize;
 
@@ -108,6 +108,8 @@ pub fn falcon9() -> VehicleSpec {
                 diameter: 3.66,
                 length: 47.7,
                 vacuum_engines: None,
+                staging: None,
+                jettisons: Vec::new(),
                 look: StageLook::default(),
             },
             StageSpec {
@@ -119,6 +121,8 @@ pub fn falcon9() -> VehicleSpec {
                 diameter: 3.66,
                 length: 13.8,
                 vacuum_engines: None,
+                staging: None,
+                jettisons: Vec::new(),
                 look: StageLook::default(),
             },
         ],
@@ -129,6 +133,7 @@ pub fn falcon9() -> VehicleSpec {
             length: 13.2,
             encloses_upper_stage: false,
             recovered: true,
+            finish: Finish::Paint,
         }),
         ascent_drag: DragCurve {
             points: vec![
@@ -377,6 +382,8 @@ pub fn starship() -> VehicleSpec {
                 diameter: 9.0,
                 length: 72.3,
                 vacuum_engines: None,
+                staging: None,
+                jettisons: Vec::new(),
                 look: stainless(StageLook {
                     grid_fins: Some(3),
                     legs: Some(0),
@@ -399,6 +406,8 @@ pub fn starship() -> VehicleSpec {
                     engine: raptor_3_vacuum(),
                     count: 3,
                 }),
+                staging: None,
+                jettisons: Vec::new(),
                 look: stainless(StageLook {
                     nose: true,
                     flaps: true,
@@ -613,6 +622,8 @@ pub fn atlas_v_551() -> VehicleSpec {
                 diameter: 3.81,
                 length: 32.46,
                 vacuum_engines: None,
+                staging: None,
+                jettisons: Vec::new(),
                 look: StageLook::default(),
             },
             StageSpec {
@@ -625,6 +636,8 @@ pub fn atlas_v_551() -> VehicleSpec {
                 diameter: 3.05,
                 length: 12.68,
                 vacuum_engines: None,
+                staging: None,
+                jettisons: Vec::new(),
                 look: StageLook::default(),
             },
         ],
@@ -637,6 +650,7 @@ pub fn atlas_v_551() -> VehicleSpec {
             length: 23.4,
             encloses_upper_stage: true,
             recovered: false,
+            finish: Finish::Paint,
         }),
         // No published curve: the same generic shape as Falcon 9's, on the 5.4 m fairing.
         ascent_drag: falcon9().ascent_drag,
@@ -868,6 +882,8 @@ pub fn vulcan(solids: u32, centaur: CentaurV, long_fairing: bool) -> VehicleSpec
                 diameter: 5.4,
                 length: 33.3,
                 vacuum_engines: None,
+                staging: None,
+                jettisons: Vec::new(),
                 look: StageLook::default(),
             },
             StageSpec {
@@ -879,6 +895,8 @@ pub fn vulcan(solids: u32, centaur: CentaurV, long_fairing: bool) -> VehicleSpec
                 diameter: 5.4,
                 length: upper_length,
                 vacuum_engines: None,
+                staging: None,
+                jettisons: Vec::new(),
                 look: StageLook::default(),
             },
         ],
@@ -889,6 +907,7 @@ pub fn vulcan(solids: u32, centaur: CentaurV, long_fairing: bool) -> VehicleSpec
             length: fairing_length,
             encloses_upper_stage: false,
             recovered: false,
+            finish: Finish::Paint,
         }),
         ascent_drag: falcon9().ascent_drag,
         booster_descent_drag: None,
@@ -1215,6 +1234,32 @@ pub fn starbase_olp2() -> LaunchSite {
     }
 }
 
+pub fn lc1b() -> LaunchSite {
+    LaunchSite {
+        id: "lc-1b".into(),
+        name: "LC-1B, Māhia".into(),
+        // McDowell's catalog. The pad stands about 100 m up on the peninsula's southern tip; the
+        // sites here are all taken at sea level.
+        lat: -39.2604,
+        lon: 177.8652,
+        alt: 0.0,
+        pad: Pad {
+            // Electron stands on its strongback's mount over a small flame duct that vents out to
+            // the side of the pad, towards the sea; its dimensions are estimates from imagery.
+            opening: Some(2.5),
+            depth: 4.0,
+            exits: vec![exit(135.0, 8.0, 3.0, 2.5, 1.0)],
+            // Rocket Lab: the deluge comes on 45 s before launch, "hundreds of gallons" onto the
+            // pad, and floods it at ignition. The rates are estimates, the flood scaled from the
+            // Falcon pads' by thrust.
+            water: vec![
+                water(WaterInto::Deck, 40.0, -45.0, 10.0),
+                water(WaterInto::Trench, 200.0, -2.0, 10.0),
+            ],
+        },
+    }
+}
+
 fn exit(azimuth_deg: f64, distance: f64, width: f64, height: f64, share: f64) -> TrenchExit {
     TrenchExit {
         azimuth_deg,
@@ -1238,6 +1283,7 @@ pub fn sites() -> Vec<LaunchSite> {
         slc4e(),
         ela4(),
         tnsc_lp2(),
+        lc1b(),
         starbase_olp2(),
     ]
 }
@@ -1357,6 +1403,8 @@ pub fn new_glenn(block: NewGlenn) -> VehicleSpec {
                 diameter: 7.0,
                 length: 57.4,
                 vacuum_engines: None,
+                staging: None,
+                jettisons: Vec::new(),
                 look: StageLook::default(),
             },
             // At the BE-3Us' mass flow the burn times fix the stage: SES-2's length to its goal
@@ -1375,6 +1423,8 @@ pub fn new_glenn(block: NewGlenn) -> VehicleSpec {
                 // What shows between the booster and the fairing of the 98 m stack.
                 length: 18.7,
                 vacuum_engines: None,
+                staging: None,
+                jettisons: Vec::new(),
                 look: StageLook::default(),
             },
         ],
@@ -1385,6 +1435,7 @@ pub fn new_glenn(block: NewGlenn) -> VehicleSpec {
             length: 21.9,
             encloses_upper_stage: false,
             recovered: false,
+            finish: Finish::Paint,
         }),
         ascent_drag: falcon9().ascent_drag,
         // Nothing is published for New Glenn's booster. NG-3's falls more slowly after its entry
@@ -1612,6 +1663,8 @@ pub fn ariane64() -> VehicleSpec {
                 diameter: 5.4,
                 length: 32.0,
                 vacuum_engines: None,
+                staging: None,
+                jettisons: Vec::new(),
                 look: StageLook::default(),
             },
             StageSpec {
@@ -1624,6 +1677,8 @@ pub fn ariane64() -> VehicleSpec {
                 diameter: 5.4,
                 length: 9.0,
                 vacuum_engines: None,
+                staging: None,
+                jettisons: Vec::new(),
                 look: StageLook::default(),
             },
         ],
@@ -1635,6 +1690,7 @@ pub fn ariane64() -> VehicleSpec {
             length: 20.0,
             encloses_upper_stage: false,
             recovered: false,
+            finish: Finish::Paint,
         }),
         ascent_drag: falcon9().ascent_drag,
         booster_descent_drag: None,
@@ -1830,6 +1886,8 @@ pub fn h3(solids: u32, fairing: H3Fairing) -> VehicleSpec {
                 diameter: 5.2,
                 length: 37.0,
                 vacuum_engines: None,
+                staging: None,
+                jettisons: Vec::new(),
                 look: StageLook::default(),
             },
             StageSpec {
@@ -1846,6 +1904,8 @@ pub fn h3(solids: u32, fairing: H3Fairing) -> VehicleSpec {
                 diameter: 5.2,
                 length: 12.0,
                 vacuum_engines: None,
+                staging: None,
+                jettisons: Vec::new(),
                 look: StageLook::default(),
             },
         ],
@@ -1857,6 +1917,7 @@ pub fn h3(solids: u32, fairing: H3Fairing) -> VehicleSpec {
                 length: 10.4,
                 encloses_upper_stage: false,
                 recovered: false,
+                finish: Finish::Paint,
             },
             H3Fairing::Wide => FairingSpec {
                 mass: 2_400.0,
@@ -1865,6 +1926,7 @@ pub fn h3(solids: u32, fairing: H3Fairing) -> VehicleSpec {
                 encloses_upper_stage: false,
                 // The halves float and are picked up at sea, without parafoils.
                 recovered: false,
+                finish: Finish::Paint,
             },
         }),
         // No published curve: the same generic shape as Falcon 9's.
@@ -1918,6 +1980,205 @@ pub fn h3_24w() -> VehicleSpec {
     h3(4, H3Fairing::Wide)
 }
 
+/// Rocket Lab's Rutherford: kerosene and oxygen pumped by battery-driven electric motors.
+pub fn rutherford() -> EngineSpec {
+    EngineSpec {
+        name: "Rutherford".into(),
+        propellant: Propellant::Kerolox,
+        // Rocket Lab publishes neither the chamber pressure nor the expansion; about 5.5 MPa is
+        // the figure usually quoted. The sea-level and vacuum thrusts put the exit at 0.0375 m²
+        // (22 cm across), which at that pressure is 14.8:1.
+        nozzle: Nozzle {
+            expansion: 14.8,
+            gamma: 1.210,
+            chamber_pressure: 5.5e6,
+            chamber_temperature: 3_600.0,
+            chambers: 1,
+        },
+        // Rocket Lab: 190 kN at liftoff and 224 kN at peak for the nine, 311 s.
+        thrust_vac: 24_900.0,
+        thrust_sl: Some(21_100.0),
+        isp_vac: 311.0,
+        // The pumps' motors set the flow, so the engine throttles by their speed. Rocket Lab
+        // doesn't say how far; the flown second-stage burns need it down to about 45%.
+        throttle_min: 0.4,
+        throttle_max: 1.0,
+        throttle_min_sl: None,
+        skirt: None,
+    }
+}
+
+/// The second stage's Rutherford, on a nozzle about 60 cm across (Rocket Lab's photographs).
+pub fn rutherford_vacuum() -> EngineSpec {
+    EngineSpec {
+        name: "Rutherford Vacuum".into(),
+        propellant: Propellant::Kerolox,
+        nozzle: Nozzle {
+            expansion: 115.0,
+            gamma: 1.23,
+            chamber_pressure: 5.5e6,
+            chamber_temperature: 3_600.0,
+            chambers: 1,
+        },
+        // Rocket Lab: 5,800 lbf (25.8 kN) and 343 s.
+        thrust_vac: 25_800.0,
+        thrust_sl: None,
+        isp_vac: 343.0,
+        throttle_min: 0.4,
+        throttle_max: 1.0,
+        throttle_min_sl: None,
+        skirt: None,
+    }
+}
+
+/// The kick stage's Curie: 120 N, pressure-fed. Rocket Lab calls its propellant only a "liquid
+/// bi-propellant"; it's taken as the nitrogen tetroxide and hydrazine its successor HyperCurie
+/// burns. 320 s is the usual estimate of its specific impulse, and the nozzle is an estimate.
+pub fn curie() -> EngineSpec {
+    EngineSpec {
+        name: "Curie".into(),
+        propellant: Propellant::Storable,
+        nozzle: Nozzle {
+            expansion: 100.0,
+            gamma: 1.25,
+            chamber_pressure: 1.5e6,
+            chamber_temperature: 3_100.0,
+            chambers: 1,
+        },
+        thrust_vac: 120.0,
+        thrust_sl: None,
+        isp_vac: 320.0,
+        throttle_min: 1.0,
+        throttle_max: 1.0,
+        throttle_min_sl: None,
+        skirt: None,
+    }
+}
+
+/// Electron with its Curie kick stage, as flown from Māhia in 2025. Rocket Lab's figures don't
+/// agree with its flights: at the rated thrusts the 13,000 kg it gives for liftoff would go
+/// supersonic at T+44 s and burn the stages' usually quoted 9,250 kg and 2,000 kg in 126 s and
+/// 261 s, where 'Fasten Your Space Belts' went supersonic at T+57 s, reached max-Q at T+69 s and
+/// burned its stages for 160 s and 387 s. The thrusts and specific impulses are taken as
+/// published; the loads are fitted to that flight's times, and its webcast's calls (the first
+/// stage throttling back for max-Q and again before cutoff) to the acceleration limits that
+/// stretch the burns.
+pub fn electron() -> VehicleSpec {
+    let look = StageLook {
+        finish: Finish::Carbon,
+        ..StageLook::default()
+    };
+    VehicleSpec {
+        id: "electron".into(),
+        name: "Electron".into(),
+        provider: "Rocket Lab".into(),
+        description: "Nine Rutherfords, a Rutherford Vacuum and a Curie kick stage".into(),
+        stages: vec![
+            StageSpec {
+                name: "Electron first stage".into(),
+                // McDowell's catalog: 950 kg dry. With the interstage, what the 18 m stack leaves
+                // after the second stage and fairing.
+                dry_mass: 950.0,
+                propellant: 10_800.0,
+                engine: rutherford(),
+                engine_count: 9,
+                diameter: 1.2,
+                length: 13.1,
+                vacuum_engines: None,
+                staging: None,
+                jettisons: Vec::new(),
+                look: look.clone(),
+            },
+            StageSpec {
+                name: "Electron second stage".into(),
+                dry_mass: 250.0,
+                propellant: 2_620.0,
+                engine: rutherford_vacuum(),
+                engine_count: 1,
+                diameter: 1.2,
+                length: 2.4,
+                vacuum_engines: None,
+                staging: None,
+                // Rocket Lab's timelines drop two of the three batteries that drive the pumps 230 s
+                // into the burn. Their mass isn't published: the pumps draw about 37 kW, so the
+                // two spent ones held some 2.4 kWh, about 15 kg of lithium-polymer cells at
+                // 160 Wh/kg, and 20 kg with their casings.
+                jettisons: vec![Jettison {
+                    name: "Battery hot-swap".into(),
+                    mass: 20.0,
+                    after_ignition: 230.0,
+                }],
+                look: look.clone(),
+            },
+            StageSpec {
+                name: "Kick Stage".into(),
+                // McDowell's catalog: 40 kg as left in orbit (marked uncertain). Rocket Lab loads
+                // it for each mission.
+                dry_mass: 40.0,
+                propellant: 110.0,
+                engine: curie(),
+                engine_count: 1,
+                diameter: 1.2,
+                length: 0.4,
+                vacuum_engines: None,
+                // Second-stage cutoff to its release, 4 s on Rocket Lab's timelines. It lights
+                // when its burns are scheduled.
+                staging: Some(Staging {
+                    separation_delay: 4.0,
+                    ignition_delay: 2.0,
+                    separation_dv: 0.5,
+                }),
+                jettisons: Vec::new(),
+                look: look.clone(),
+            },
+        ],
+        side_boosters: None,
+        // Rocket Lab: 2.5 m long over the kick stage and payload, 44 kg.
+        fairing: Some(FairingSpec {
+            mass: 44.0,
+            diameter: 1.2,
+            length: 2.5,
+            encloses_upper_stage: true,
+            recovered: false,
+            finish: Finish::Carbon,
+        }),
+        // No published curve: the same generic shape as Falcon 9's.
+        ascent_drag: falcon9().ascent_drag,
+        booster_descent_drag: None,
+        booster_lift_to_drag: 0.0,
+        upper_descent_drag: None,
+        upper_lift_to_drag: [0.0, 0.0],
+        flight_profile: FlightProfile {
+            pitch_kick_time: 6.0,
+            pitch_kick_duration: 8.0,
+            pitch_kick_deg: None,
+            booster_guidance_after: None,
+            throttle_schedule: Vec::new(),
+            core_throttle_with_strap_ons: Vec::new(),
+            strap_on_throttle_schedule: Vec::new(),
+            strap_on_separation_delay: 0.0,
+            // MECO at T+2:38 and SECO at T+9:11, as 'Fasten Your Space Belts' flew them.
+            max_accel_g: 3.25,
+            max_accel_g_with_fairing: None,
+            max_q_kpa: None,
+            upper_max_accel_g: 1.88,
+            // Rocket Lab's user's guide: stage separation at about 78 km.
+            meco_altitude_km: 78.0,
+            // MECO, separation 3 s later and second-stage ignition 3 s after that (2025 timelines).
+            separation_delay: 3.0,
+            ignition_delay: 3.0,
+            // The fairing went at T+3:32 and T+3:12 on the two 2025 flights here, both near
+            // 100 W/m².
+            fairing_heating_limit: 100.0,
+            fairing_after_ignition: None,
+            separation_dv: 1.0,
+            hot_staging_engines: 0,
+            // Rutherford ignition at T−2 s (Rocket Lab's countdowns).
+            hold_down: 2.0,
+        },
+    }
+}
+
 pub fn vehicles() -> Vec<VehicleSpec> {
     vec![
         falcon9(),
@@ -1933,6 +2194,7 @@ pub fn vehicles() -> Vec<VehicleSpec> {
         ariane64(),
         h3_22s(),
         h3_24w(),
+        electron(),
         starship(),
     ]
 }
@@ -1976,6 +2238,8 @@ pub fn payloads() -> Vec<PayloadSpec> {
         htv_x1(),
         viasat3(),
         roman(),
+        blacksky_gen3(),
+        raise4(),
         starlink_v3(),
     ]
 }
@@ -3247,6 +3511,8 @@ pub fn missions() -> Vec<MissionSpec> {
         amazon_leo_lv01(),
         ng2(),
         ng3(),
+        electron_f60(),
+        electron_f77(),
         starship_flight_15(),
     ])
     .collect()
@@ -3737,6 +4003,157 @@ fn starship_flight_15() -> MissionSpec {
     }
 }
 
+/// BlackSky's third-generation imaging satellite: 138 kg (McDowell's catalog), 1.5 m tall on its
+/// 1 m bus (BlackSky). Its arrays and drag are estimates.
+pub fn blacksky_gen3() -> PayloadSpec {
+    PayloadSpec {
+        id: "blacksky-gen-3".into(),
+        name: "BlackSky Gen-3".into(),
+        operator: "BlackSky".into(),
+        mass: 138.0,
+        count: 1,
+        adapter_mass: 0.0,
+        size: [1.0, 1.0, 1.5],
+        drag_area: 2.0,
+        drag_cd: 2.2,
+        separation_speed: 0.5,
+        propulsion: None,
+        operational_altitude_km: None,
+        shape: PayloadShape::Satellite,
+    }
+}
+
+/// JAXA's RAISE-4 technology demonstrator: about 110 kg, 0.79 by 1.0 by 1.01 m (JAXA).
+pub fn raise4() -> PayloadSpec {
+    PayloadSpec {
+        id: "raise-4".into(),
+        name: "RAISE-4".into(),
+        operator: "JAXA".into(),
+        mass: 110.0,
+        count: 1,
+        adapter_mass: 0.0,
+        size: [0.79, 1.0, 1.01],
+        drag_area: 1.5,
+        drag_cd: 2.2,
+        separation_speed: 0.5,
+        propulsion: None,
+        operational_altitude_km: None,
+        shape: PayloadShape::Satellite,
+    }
+}
+
+/// Electron loaded for one mission: Rocket Lab fills the kick stage for the burns it has to make.
+fn electron_with_kick(propellant: f64) -> VehicleSpec {
+    let mut v = electron();
+    v.stages[2].propellant = propellant;
+    v
+}
+
+/// A Curie burn raising the perigee, lit when Rocket Lab's timeline lights it. Its orbit puts apogee
+/// mid-burn, where a burn this long wastes least.
+fn circularise(t: f64, km: f64) -> BurnPlan {
+    BurnPlan {
+        name: "Curie burn".into(),
+        trigger: BurnTrigger::At { t },
+        goal: BurnGoal::RaisePerigee { km },
+        throttle: 1.0,
+        engines: None,
+    }
+}
+
+fn electron_f60() -> MissionSpec {
+    MissionSpec {
+        id: "electron-f60".into(),
+        name: "Fasten Your Space Belts".into(),
+        description:
+            "BlackSky's first Gen-3 satellite from Māhia to 470 km at 59°, the orbit rounded off by the kick stage"
+                .into(),
+        // Curie burns from T+51:20 to T+54:43 to raise the perigee by 290 km, about 84 m/s:
+        // 120 N does that in 203 s with some 290 kg in tow, the satellite and about 155 kg of
+        // kick stage.
+        vehicle: electron_with_kick(115.0),
+        payload: blacksky_gen3(),
+        site: lc1b(),
+        // Rocket Lab's launch-safety notice planned T−0 for 23:17:40 UTC, and it flew then.
+        launch_time: "2025-02-18T23:17:40Z".into(),
+        orbit: TargetOrbit {
+            // The second stage's catalogued orbit (McDowell).
+            perigee_km: 175.0,
+            apogee_km: 474.0,
+            inclination_deg: 59.0,
+            insertion_km: None,
+            insertion_before_perigee: false,
+            // The middle of the Curie burn.
+            apogee_at: Some(3_181.5),
+            raan_deg: None,
+            launch_azimuth_deg: None,
+            first_stage_drop: None,
+            northbound: false,
+        },
+        recovery: None,
+        upper_recovery: None,
+        side_recovery: Vec::new(),
+        // BlackSky's orbit as catalogued after deployment: 466 x 476 km.
+        burns: vec![circularise(3_080.0, 466.0)],
+        // "About T+55:28" (Rocket Lab).
+        deploy_time: Some(3_328.0),
+        deploy_duration: 0.0,
+        disposal: None,
+        duration: 5_400.0,
+        weather: weather("electron-f60"),
+        published: published("electron-f60"),
+    }
+}
+
+fn electron_f77() -> MissionSpec {
+    MissionSpec {
+        id: "electron-f77".into(),
+        name: "RAISE and Shine".into(),
+        description: "JAXA's RAISE-4 from Māhia to a 540 km sun-synchronous orbit, the kick stage raising the perigee"
+            .into(),
+        // Curie burns from T+51:43 to T+53:54 to raise the perigee by 264 km, about 75 m/s: some
+        // 210 kg in tow, the satellite and about 100 kg of kick stage. Rocket Lab flew this one's
+        // stages harder at the end: MECO 7 s and SECO 6 s sooner than 'Fasten Your Space Belts'
+        // for a heavier climb to a higher orbit. It went supersonic 6 s later, which this doesn't
+        // reproduce.
+        vehicle: {
+            let mut v = electron_with_kick(61.0);
+            v.flight_profile.max_accel_g = 3.9;
+            v.flight_profile.upper_max_accel_g = 2.07;
+            v
+        },
+        payload: raise4(),
+        site: lc1b(),
+        launch_time: "2025-12-14T03:09:00Z".into(),
+        orbit: TargetOrbit {
+            // The second stage's catalogued orbit (McDowell); RAISE-4's is 0.05° steeper, a turn
+            // the kick stage made that isn't modelled.
+            perigee_km: 263.0,
+            apogee_km: 547.0,
+            inclination_deg: 97.48,
+            insertion_km: None,
+            insertion_before_perigee: false,
+            apogee_at: Some(3_168.5),
+            raan_deg: None,
+            launch_azimuth_deg: None,
+            first_stage_drop: None,
+            northbound: false,
+        },
+        recovery: None,
+        upper_recovery: None,
+        side_recovery: Vec::new(),
+        // RAISE-4 as catalogued after deployment: 527 x 545 km.
+        burns: vec![circularise(3_103.0, 527.0)],
+        // "About T+54:44" (Rocket Lab); JAXA timed it at T+54:37.
+        deploy_time: Some(3_277.0),
+        deploy_duration: 0.0,
+        disposal: None,
+        duration: 5_400.0,
+        weather: weather("electron-f77"),
+        published: published("electron-f77"),
+    }
+}
+
 fn weather(id: &str) -> Option<Sounding> {
     let json = match id {
         "starlink-10-50" => include_str!("../data/weather/starlink-10-50.json"),
@@ -3765,6 +4182,8 @@ fn weather(id: &str) -> Option<Sounding> {
         "viasat-3-f3" => include_str!("../data/weather/viasat-3-f3.json"),
         "roman" => include_str!("../data/weather/roman.json"),
         "starship-flight-15" => include_str!("../data/weather/starship-flight-15.json"),
+        "electron-f60" => include_str!("../data/weather/electron-f60.json"),
+        "electron-f77" => include_str!("../data/weather/electron-f77.json"),
         _ => return None,
     };
     Some(serde_json::from_str(json).expect("weather data is valid"))
@@ -4144,6 +4563,40 @@ fn published(id: &str) -> Option<PublishedTimeline> {
                 ("landingHandover", 81_141.0),
                 ("landingHandover", 81_147.0),
                 ("landing", 81_148.0),
+            ],
+        ),
+        // Rocket Lab's press kits. "Vehicle supersonic" is Mach 1; the kick stage's release is the
+        // second separation.
+        "electron-f60" => (
+            "Rocket Lab",
+            &[
+                ("mach1", 57.0),
+                ("maxq", 69.0),
+                ("meco", 158.0),
+                ("stageSep", 161.0),
+                ("ses1", 164.0),
+                ("fairingSep", 212.0),
+                ("jettison", 394.0),
+                ("seco1", 551.0),
+                ("stageSep", 555.0),
+                ("burn", 3_080.0),
+                ("burnEnd", 3_283.0),
+            ],
+        ),
+        "electron-f77" => (
+            "Rocket Lab",
+            &[
+                ("mach1", 63.0),
+                ("maxq", 70.0),
+                ("meco", 151.0),
+                ("stageSep", 155.0),
+                ("ses1", 158.0),
+                ("fairingSep", 192.0),
+                ("jettison", 389.0),
+                ("seco1", 545.0),
+                ("stageSep", 549.0),
+                ("burn", 3_103.0),
+                ("burnEnd", 3_234.0),
             ],
         ),
         _ => return None,

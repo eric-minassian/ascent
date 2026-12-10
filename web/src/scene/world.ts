@@ -39,6 +39,7 @@ import { buildModel, disposeModel, setLegs, shapeAt, type VehicleModel } from '.
 const KIND_COLORS: Record<BodyKind, number> = {
   upper: 0x6cb6ff,
   booster: 0xf0b45a,
+  stage: 0xc39be8,
   sideBooster: 0xe8a05a,
   fairing: 0xb4b8bf,
   payload: 0x7ad99a,
@@ -859,7 +860,8 @@ export class World {
       const exhausts = this.run?.info.exhausts ?? [];
       const run = this.run;
       b.model = buildModel(parts, exhausts, this.pipeline.depth, {
-        booster: info.kind === 'booster' || info.kind === 'sideBooster',
+        booster: info.kind === 'booster' || info.kind === 'stage' || info.kind === 'sideBooster',
+        firstStage: run?.mission.vehicle.stages[0]?.name ?? '',
         recoverable: b.recoverable,
         strapOnsReturn: (run?.mission.sideRecovery?.length ?? 0) > 0,
         firstStageReturns: this.bodies.some((o) => o.info.kind === 'booster' && o.recoverable),
@@ -969,7 +971,12 @@ export class World {
       b.dot.visible = small && !occluded;
       projected.copy(b.position).project(camera);
       const onScreen = projected.z < 1 && Math.abs(projected.x) <= 1.05 && Math.abs(projected.y) <= 1.05;
-      const named = b.info.kind === 'upper' || b.info.kind === 'booster' || b.recoverable || b.info.id === selected;
+      const named =
+        b.info.kind === 'upper' ||
+        b.info.kind === 'booster' ||
+        b.info.kind === 'stage' ||
+        b.recoverable ||
+        b.info.id === selected;
       const x = ((projected.x + 1) / 2) * width;
       const y = ((1 - projected.y) / 2) * height;
       const clear = placed.every(([px, py]) => Math.abs(px - x) > 140 || Math.abs(py - y) > 18);

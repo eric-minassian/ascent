@@ -1,6 +1,6 @@
 // The simulator's JSON, as crates/sim serializes it (camelCase).
 
-export type Propellant = 'kerolox' | 'methalox' | 'hydrolox' | 'solid';
+export type Propellant = 'kerolox' | 'methalox' | 'hydrolox' | 'solid' | 'storable';
 
 export interface Nozzle {
   /** Exit over throat area. */
@@ -59,7 +59,29 @@ export interface StageSpec {
   length: number;
   /** Vacuum engines that burn beside `engine` whenever the stage burns at full strength. */
   vacuumEngines?: EngineGroup | null;
+  /** How it parts from the stage below and lights, where that differs from the flight profile's. */
+  staging?: Staging | null;
+  /** What it drops partway through its burn. */
+  jettisons?: Jettison[];
   look?: StageLook;
+}
+
+/** Something a stage drops partway through its burn (crates/sim `Jettison`). */
+export interface Jettison {
+  name: string;
+  mass: number;
+  /** How long after the stage lights it goes, s. */
+  afterIgnition: number;
+}
+
+/** How a stage parts from the one below it and lights (crates/sim `Staging`). */
+export interface Staging {
+  /** Cutoff of the stage below to separation, s. */
+  separationDelay: number;
+  /** Separation to this stage's ignition, s. */
+  ignitionDelay: number;
+  /** Separation impulse, m/s. */
+  separationDv: number;
 }
 
 /** Engines of one kind and how many there are. */
@@ -69,8 +91,10 @@ export interface EngineGroup {
 }
 
 /** What a stage looks like from outside (crates/sim `StageLook`). */
+export type Finish = 'paint' | 'stainless' | 'carbon';
+
 export interface StageLook {
-  finish?: 'paint' | 'stainless';
+  finish?: Finish;
   /** Ends in its own nose and carries its payload inside: no fairing or payload on top. */
   nose?: boolean;
   /** Grid fins round the top of a booster that flies back; the usual four without a count. */
@@ -145,6 +169,7 @@ export interface VehicleSpec {
     length: number;
     enclosesUpperStage?: boolean;
     recovered?: boolean;
+    finish?: Finish;
   } | null;
   ascentDrag: DragCurve;
   boosterDescentDrag?: DragCurve | null;
@@ -492,7 +517,7 @@ export interface SkirtView {
   emissivity: [number, number][];
 }
 
-export type BodyKind = 'upper' | 'booster' | 'sideBooster' | 'fairing' | 'payload';
+export type BodyKind = 'upper' | 'booster' | 'stage' | 'sideBooster' | 'fairing' | 'payload';
 
 /** How a stack too heavy to rise ends: it stands down on the pad (`flight::pad_abort`). */
 export const PAD_ABORT = 'Pad abort';
