@@ -38,7 +38,7 @@ const GLARE = 0.04;
 const GLARE_REACH = 0.08;
 /** The share of a glare level's light each level twice as wide carries. */
 const GLARE_FALLOFF = 0.5;
-const METER_SIZE = 48;
+export const METER_SIZE = 48;
 /** Reflected-light meter calibration (ISO 2720) and the ISO the exposure value is quoted at. */
 const METER_K = 12.5;
 const ISO = 100;
@@ -55,6 +55,17 @@ const METER_FLOOR = (METER_K * 2 ** -3) / ISO;
 /** Below this share of the frame lit, the meter has nothing to read and opens up this many stops. */
 const METER_MIN_LIT = 0.002;
 const METER_STEP = 6;
+/**
+ * In sunlight, a camera filming a launch exposes for the vehicle: the brightest share of the
+ * metered frame sits no more than this many stops over the grey the average puts at middle grey,
+ * where the tone curve still shows the colour of sunlit steel or paint. Without it a frame of dim
+ * high-altitude sky, lit but faint, opens the exposure until the vehicle in it burns out. At night
+ * the plume is the brightest thing in view and burns out on real cameras too.
+ */
+export const HIGHLIGHT_STOPS = 4.5;
+const HIGHLIGHT_SHARE = 0.02;
+/** The meter's histogram of log₂ luminance, for finding that share: quarter stops over its range. */
+const HISTOGRAM_BINS = 192;
 /** Frames after a cut the meter may take to settle on the new view. */
 const SNAP_FRAMES = 6;
 const EV_RANGE: [number, number] = [-8, 20];
@@ -393,6 +404,56 @@ void main() {
   #include <colorspace_fragment>
 }`;
 
+/**
+ * The exposure value a centre-weighted meter reads off the lit part of a frame drawn at `exposure`,
+ * from the meter's pixels (`METER_SIZE`² cells, each the log₂ luminance of its lit samples in two
+ * bytes and the share of them lit in a third). In sunlight (`sunlit` 1) the brightest share of the
+ * frame is held within `HIGHLIGHT_STOPS` of middle grey. `histogram` is scratch space.
+ */
+export function meterReading(
+  p: Uint8Array,
+  exposure: number,
+  sunlit: number,
+  histogram = new Float64Array(HISTOGRAM_BINS),
+): number {
+  let sum = 0;
+  let weights = 0;
+  let total = 0;
+  histogram.fill(0);
+  for (let j = 0; j < METER_SIZE; j++) {
+    for (let i = 0; i < METER_SIZE; i++) {
+      const k = (j * METER_SIZE + i) * 4;
+      const v = ((p[k] ?? 0) + (p[k + 1] ?? 0) / 255) / 255;
+      const lit = Math.round(((p[k + 2] ?? 0) / 255) * 16) / 16;
+      const x = (i + 0.5) / METER_SIZE - 0.5;
+      const y = (j + 0.5) / METER_SIZE - 0.5;
+      const w = Math.exp(-(x * x + y * y) / (2 * 0.3 * 0.3));
+      sum += (v * 48 - 24) * w * lit;
+      weights += w * lit;
+      total += w;
+      const bin = Math.min(Math.floor(v * HISTOGRAM_BINS), HISTOGRAM_BINS - 1);
+      histogram[bin] = (histogram[bin] ?? 0) + w * lit;
+    }
+  }
+  // Too dark at this exposure to read: open up and look again, as a camera hunts in the dark.
+  if (weights < METER_MIN_LIT * total) return Math.max(-Math.log2(1.2 * exposure) - METER_STEP, EV_RANGE[0]);
+  // The exposure value that puts a log₂ luminance, as drawn, at middle grey.
+  const evFor = (logDrawn: number) => Math.log2(((2 ** logDrawn / exposure) * ISO) / METER_K);
+  // The log₂ luminance (as drawn) the brightest share of the lit weight reaches.
+  let brightest = -24;
+  let above = 0;
+  for (let b = HISTOGRAM_BINS - 1; b >= 0; b--) {
+    above += histogram[b] ?? 0;
+    if (above >= weights * HIGHLIGHT_SHARE) {
+      brightest = ((b + 0.5) / HISTOGRAM_BINS) * 48 - 24;
+      break;
+    }
+  }
+  const ev = evFor(sum / weights);
+  const held = ev + sunlit * Math.max(evFor(brightest) - HIGHLIGHT_STOPS - ev, 0);
+  return Math.min(Math.max(held, EV_RANGE[0]), EV_RANGE[1]);
+}
+
 function hdrTarget(width: number, height: number, options: THREE.RenderTargetOptions = {}): THREE.WebGLRenderTarget {
   return new THREE.WebGLRenderTarget(width, height, {
     type: THREE.HalfFloatType,
@@ -509,6 +570,12 @@ export class Pipeline {
   private meteredEv: number | null = null;
   /** The exposure the frame being metered was drawn at. */
   private meteredExposure = 1;
+  /**
+   * How much sunlight falls on what the camera follows, 0 to 1: how far the meter holds the
+   * frame's highlights back.
+   */
+  sunlit = 0;
+  private readonly histogram = new Float64Array(HISTOGRAM_BINS);
   private snap = true;
   /** Frames drawn, the first one drawn after the last cut, and the one the meter last read. */
   private frame = 0;
@@ -803,30 +870,7 @@ export class Pipeline {
 
   /** The exposure value a centre-weighted meter reads off the lit part of the last frame. */
   private readMeter(): number {
-    let sum = 0;
-    let weights = 0;
-    let total = 0;
-    const p = this.meterPixels;
-    for (let j = 0; j < METER_SIZE; j++) {
-      for (let i = 0; i < METER_SIZE; i++) {
-        const k = (j * METER_SIZE + i) * 4;
-        const v = ((p[k] ?? 0) + (p[k + 1] ?? 0) / 255) / 255;
-        const lit = Math.round(((p[k + 2] ?? 0) / 255) * 16) / 16;
-        const x = (i + 0.5) / METER_SIZE - 0.5;
-        const y = (j + 0.5) / METER_SIZE - 0.5;
-        const w = Math.exp(-(x * x + y * y) / (2 * 0.3 * 0.3));
-        sum += (v * 48 - 24) * w * lit;
-        weights += w * lit;
-        total += w;
-      }
-    }
-    const drawnAt = -Math.log2(1.2 * this.meteredExposure);
-    // Too dark at this exposure to read: open up and look again, as a camera hunts in the dark.
-    const ev =
-      weights < METER_MIN_LIT * total
-        ? drawnAt - METER_STEP
-        : Math.log2(((2 ** (sum / weights) / this.meteredExposure) * ISO) / METER_K);
-    return Math.min(Math.max(ev, EV_RANGE[0]), EV_RANGE[1]);
+    return meterReading(this.meterPixels, this.meteredExposure, this.sunlit, this.histogram);
   }
 
   /** Meter the next frame afresh instead of easing toward it (a cut to a new view). */
