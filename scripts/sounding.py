@@ -1,11 +1,13 @@
-"""Picks the radiosonde sounding nearest a launch from an IGRA2 station file and writes it as a
-mission's weather, with the dew point wherever the sonde measured humidity (crates/sim/data/weather/<mission>.json).
+"""Picks the radiosonde sounding nearest a launch, or a stage's landing on a later day, from an
+IGRA2 station file and writes it as a mission's weather, with the dew point wherever the sonde
+measured humidity (crates/sim/data/weather/<mission>.json, <mission>-landing.json).
 
     unzip -p USM00074794-data.txt.zip | python3 scripts/sounding.py 2025-11-13T20:55:01Z > out.json
 
 Station files: https://www.ncei.noaa.gov/data/integrated-global-radiosonde-archive/access/
-(data-y2d for this year, data-por for earlier). It takes the release nearest the launch that
-reached 25 km, within 12 hours.
+(data-y2d for this year, data-por for earlier). It takes the release nearest the time that
+reached 25 km, within 12 hours; a second argument sets another height, km, for a time whose
+nearest sondes burst early (the model fades a sounding into the standard atmosphere above its top).
 """
 
 import datetime as dt
@@ -158,19 +160,20 @@ def convert(snd):
 
 
 def main():
-    launch = dt.datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00"))
+    when = dt.datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00"))
+    min_top = float(sys.argv[2]) * 1000 if len(sys.argv) > 2 else MIN_TOP
     best = None
     for snd in soundings(sys.stdin):
-        hours = abs((snd["released"] - launch).total_seconds()) / 3600
+        hours = abs((snd["released"] - when).total_seconds()) / 3600
         if hours > MAX_HOURS:
             continue
         top = max((r["z"] for r in snd["rows"] if r["z"] is not None), default=0)
-        if top < MIN_TOP:
+        if top < min_top:
             continue
         if best is None or hours < best[0]:
             best = (hours, snd)
     if best is None:
-        sys.exit(f"no sounding reaching {MIN_TOP / 1000:.0f} km within {MAX_HOURS:.0f} h of {sys.argv[1]}")
+        sys.exit(f"no sounding reaching {min_top / 1000:.0f} km within {MAX_HOURS:.0f} h of {sys.argv[1]}")
     json.dump(convert(best[1]), sys.stdout, separators=(",", ":"))
     sys.stdout.write("\n")
 

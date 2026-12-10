@@ -152,6 +152,8 @@ test('flies Starship Flight 15: Super Heavy offshore, the ship home to the tower
   await expect(page.getByRole('heading', { name: 'Starship catch' })).toBeVisible();
   await expect(page.getByText('Caught', { exact: true })).toBeVisible();
   await expect(page.getByText('Splashed down', { exact: true })).toBeVisible();
+  // The ship comes home through the next evening's air.
+  await expect(page.getByText('14 Nov 2026 23:01 UTC', { exact: true })).toBeVisible();
   await expect(page.getByText('Against SpaceX’s timeline')).toBeVisible();
   expect(errors).toEqual([]);
 });

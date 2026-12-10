@@ -143,6 +143,13 @@ export function Summary() {
                 {number(s.weather.maxQWind[0])} m/s from {number(s.weather.maxQWind[1])}°
               </Item>
             )}
+            {s.landingWeather && (
+              <Item label="Landing sonde">
+                {s.landingWeather.station !== s.weather.station &&
+                  `${s.landingWeather.station.replace(/\s*\(.*\)$/, '')}, `}
+                {utcDateTime(s.landingWeather.released)}
+              </Item>
+            )}
           </>
         ) : (
           <Item label="Model">US Standard 1976</Item>

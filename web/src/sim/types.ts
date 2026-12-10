@@ -350,6 +350,8 @@ export interface MissionSpec {
   deployDuration?: number;
   disposal?: BurnPlan | null;
   weather?: Sounding | null;
+  /** The air on a later day a stage comes home through: a sounding from near its landing. */
+  landingWeather?: Sounding | null;
   duration: number;
   /** The flight as its provider published it; edits that change the flight drop it. */
   published?: PublishedTimeline | null;
@@ -622,6 +624,8 @@ export interface Summary {
   upperLanding: Landing | null;
   upperPropAtSeco: number | null;
   weather: Weather | null;
+  /** The sounding a stage comes home through on a later day. */
+  landingWeather: Weather | null;
   published: Comparison | null;
   warnings: string[];
 }

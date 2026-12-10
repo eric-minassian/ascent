@@ -107,7 +107,9 @@ export function MissionEditor() {
   const sidesReusable = sideBoosters?.descentDrag != null;
   const sidesReturn = (draft.sideRecovery?.length ?? 0) > 0;
   // A balloon sounding describes the air over its own launch site only.
-  const sounding = draft.weather ?? (preset?.site.id === draft.site.id ? preset.weather : null) ?? null;
+  const local = preset?.site.id === draft.site.id ? preset : undefined;
+  const sounding = draft.weather ?? local?.weather ?? null;
+  const landingSounding = draft.landingWeather ?? local?.landingWeather ?? null;
   const vehicles = [...catalog.vehicles, ...designs.vehicles, draft.vehicle];
   const payloads = [...catalog.payloads, ...designs.payloads, draft.payload];
 
@@ -197,7 +199,7 @@ export function MissionEditor() {
                 value={draft.site.id}
                 onChange={(e) => {
                   const site = catalog.sites.find((s) => s.id === e.target.value);
-                  if (site) update({ site, weather: null, orbit: throughPad });
+                  if (site) update({ site, weather: null, landingWeather: null, orbit: throughPad });
                 }}
               >
                 {catalog.sites.map((s) => (
@@ -228,14 +230,25 @@ export function MissionEditor() {
                 size="compact"
                 value={draft.weather ? 'sounding' : 'standard'}
                 disabled={!sounding}
-                onChange={(e) => update({ weather: e.target.value === 'sounding' ? sounding : null })}
+                onChange={(e) => {
+                  const measured = e.target.value === 'sounding';
+                  update({ weather: measured ? sounding : null, landingWeather: measured ? landingSounding : null });
+                }}
               >
                 {sounding && (
                   <NativeSelectOption value="sounding">Sounding, {utcDateTime(sounding.released)}</NativeSelectOption>
                 )}
                 <NativeSelectOption value="standard">US Standard Atmosphere 1976</NativeSelectOption>
               </NativeSelect>
-              {draft.weather && <FieldDescription>Radiosonde from {draft.weather.station}.</FieldDescription>}
+              {draft.weather && (
+                <FieldDescription>
+                  Radiosonde from {draft.weather.station}
+                  {draft.landingWeather && (
+                    <>, and one released {utcDateTime(draft.landingWeather.released)} for the landing</>
+                  )}
+                  .
+                </FieldDescription>
+              )}
             </Field>
           </FieldGroup>
         </FieldSet>
