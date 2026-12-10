@@ -7,7 +7,7 @@
 // as it expands into near vacuum and catches the sunlight. Past the supersonic core, where the
 // simulator follows the stack's exhaust as a turbulent jet in the air streaming past
 // (crates/sim/src/cloud/jet.rs), its width, slowing, mixing, temperature and condensate are the
-// simulated jet's.
+// simulated jet's, and so is its course as it trails off the axis along the vehicle's path.
 import * as THREE from 'three';
 import { JET_STRIDE, type JetProfile } from '../sim/cloud.ts';
 import type { Exhaust, Propellant, SkyLayout } from '../sim/types.ts';
@@ -263,6 +263,7 @@ uniform vec3 seen;
 uniform vec4 far;
 uniform vec4 farShape[${FAR}];
 uniform float farCondensate[${FAR}];
+uniform vec2 farCentre[${FAR}];
 varying vec3 vView;
 
 #define PI 3.141592653589793
@@ -290,12 +291,14 @@ float inviscid(float x) {
 
 // The simulated jet x exit radii behind the exits (stations at far.x to far.y, evenly in log x): its
 // top-hat radius in exit radii, its speed past the vehicle over the exit's, the exhaust's share and
-// the temperature (K); and its condensate's extinction per kilogram of exhaust (m²/kg).
-vec4 farAt(float x, out float condensate) {
+// the temperature (K); its condensate's extinction per kilogram of exhaust (m²/kg); and its centre
+// across, in exit radii, as it trails off the axis into the air streaming past.
+vec4 farAt(float x, out float condensate, out vec2 centre) {
   float i = clamp(log(max(x, far.x) / far.x) / log(far.y / far.x), 0.0, 1.0) * float(FAR - 1);
   int k = int(min(floor(i), float(FAR - 2)));
   float f = i - float(k);
   condensate = mix(farCondensate[k], farCondensate[k + 1], f);
+  centre = mix(farCentre[k], farCentre[k + 1], f);
   return mix(farShape[k], farShape[k + 1], f);
 }
 
@@ -369,12 +372,14 @@ void sampleAt(vec3 p, float phase, float sootPhase, out vec3 extinction, out vec
   vec3 sunPerp = vec3(0.0, sunPlume.yz);
   float sunPerp2 = max(dot(sunPerp, sunPerp), 1e-4);
   float x = max(p.x, 0.0);
-  float r = length(p.yz);
   float rInviscid = inviscid(x);
   float condensate = 0.0;
+  vec2 centre = vec2(0.0);
   float w = farWeight(x);
   vec4 sim = vec4(0.0);
-  if (w > 0.0) sim = farAt(x, condensate);
+  if (far.z > 0.0) sim = farAt(x, condensate, centre);
+  vec2 across = p.yz - centre;
+  float r = length(across);
   // The edge thickens with the shear layer (in vacuum, with the expansion itself): a top hat at
   // the lip becomes a Gaussian downstream.
   vec2 width = widthAt(x, rInviscid, sim.x, w);
@@ -450,7 +455,7 @@ void sampleAt(vec3 p, float phase, float sootPhase, out vec3 extinction, out vec
   emission += radicals * rho * smoothstep(1700.0, 3200.0, T) * RADICAL_COLOR;
 
   // Sunlight, shaded by the plume between here and the Sun, and skylight.
-  vec3 pp = vec3(0.0, p.yz);
+  vec3 pp = vec3(0.0, across);
   float edgeRadius = 1.5 * rb;
   float toward = dot(pp, sunPerp);
   // How much of the ray toward the Sun lies within the jet: to its edge from inside, across it
@@ -500,11 +505,12 @@ void main() {
     vec3 p = o + d * t;
     float x = max(p.x, 0.0);
     float condensate = 0.0;
+    vec2 centre = vec2(0.0);
     float w = farWeight(x);
     vec4 sim = vec4(0.0);
-    if (w > 0.0) sim = farAt(x, condensate);
+    if (far.z > 0.0) sim = farAt(x, condensate, centre);
     float rb = widthAt(x, inviscid(x), sim.x, w).x;
-    float len = clamp(max(0.3 * rb, 0.7 * (length(p.yz) - 2.2 * rb)), 0.02, boxLength * 0.125);
+    float len = clamp(max(0.3 * rb, 0.7 * (length(p.yz - centre) - 2.2 * rb)), 0.02, boxLength * 0.125);
     // Where the last sample found smoke, no more than an optical depth or so at a time, so the
     // march doesn't stride over a dense trail's sunlit skin.
     if (thick > 0.0) len = min(len, max(1.0 / thick, 0.02));
@@ -539,11 +545,17 @@ void main() {
   gl_FragColor = vec4(light, alpha);
 }`;
 
+/** The simulated jet x exit radii behind the exits: its top-hat radius and how far off the axis its centre is, exit radii. */
+interface FarJet {
+  width(x: number): number;
+  offset(x: number): number;
+}
+
 /**
- * The cone (r = a + b·x, exit radii) holding the plume out to 2.5 half-density radii; `far` gives
- * the simulated jet's top-hat radius x exit radii out, where there is one.
+ * The cone (r = a + b·x, exit radii) holding the plume out to 2.5 half-density radii about its
+ * centre; `far` is the simulated jet, where there is one.
  */
-function envelope(jet: Jet, length: number, out: THREE.Vector2, far: ((x: number) => number) | null): THREE.Vector2 {
+function envelope(jet: Jet, length: number, out: THREE.Vector2, far: FarJet | null): THREE.Vector2 {
   const a = 2.5;
   let b = 0.02;
   const settle = jet.radius - 1;
@@ -554,12 +566,12 @@ function envelope(jet: Jet, length: number, out: THREE.Vector2, far: ((x: number
         ? 1 + x * jet.tan
         : jet.radius - settle * Math.exp((-x * Math.abs(jet.tan)) / Math.abs(settle));
     let half = inviscid + SPREAD * jet.air * Math.max(x - 0.7 * jet.core, 0);
-    // Past the core, as the shader blends in the simulated jet.
+    // Past the core, as the shader blends in the simulated jet; all along, about its centre.
     if (far) {
       const w = smoothstep(jet.core, 3 * jet.core, x);
-      half += (Math.max(inviscid, GAUSSIAN_HALF * far(x)) - half) * w;
+      half += (Math.max(inviscid, GAUSSIAN_HALF * far.width(x)) - half) * w;
     }
-    b = Math.max(b, (2.5 * half - a) / x);
+    b = Math.max(b, (2.5 * half + (far?.offset(x) ?? 0) - a) / x);
   }
   return out.set(a, b);
 }
@@ -578,6 +590,8 @@ export interface PlumeInput {
   altitude: number;
   /** The stack's exhaust as the simulator follows it, where it does. */
   jet: JetProfile | null;
+  /** Turns the pad's east, up and south, which the simulator places the jet in, into Earth-fixed axes. */
+  padFrame: THREE.Quaternion;
   /** Exposure times the air's transmittance between the camera and the plume, per channel. */
   seen: THREE.Vector3;
   /** Sunlight and skylight at the plume, lux. */
@@ -601,6 +615,7 @@ export class Plume {
     plume: new THREE.Matrix4(),
     camera: new THREE.Vector3(),
     quaternion: new THREE.Quaternion(),
+    centre: new THREE.Vector3(),
     position: new THREE.Vector3(),
     scale: new THREE.Vector3(),
   };
@@ -635,6 +650,7 @@ export class Plume {
       far: { value: new THREE.Vector4() },
       farShape: { value: Array.from({ length: FAR }, () => new THREE.Vector4()) },
       farCondensate: { value: Array.from({ length: FAR }, () => 0) },
+      farCentre: { value: Array.from({ length: FAR }, () => new THREE.Vector2()) },
     };
     this.material = new THREE.ShaderMaterial({
       vertexShader: VERTEX,
@@ -684,9 +700,20 @@ export class Plume {
     const jetT = e.chamberTemperature * Math.min(ambient / chamber, 1) ** ((g - 1) / g);
     const machDisk = 1 + ((2 * g) / (g + 1)) * (Math.max(jet.mach, 1) ** 2 - 1);
 
+    // The plume's frame: x downstream (the nozzle's −y), y and z across, in exit radii.
+    const s = this.scratch;
+    const parent = this.mesh.parent;
+    if (!parent) return (this.mesh.visible = false);
+    parent.updateWorldMatrix(true, false);
+    parent.matrixWorld.decompose(s.position, s.quaternion, s.scale);
+    s.plume.makeRotationFromQuaternion(s.quaternion);
+    // Rows: the plume's axes in world terms (x = −y_local, y = x_local, z = z_local).
+    const k = (i: number) => s.plume.elements[i] ?? 0;
+    const toPlume = s.rotation.set(-k(4), -k(5), -k(6), 0, k(0), k(1), k(2), 0, k(8), k(9), k(10), 0, 0, 0, 0, 1);
+
     // Low down, the jet's smoke runs on until it gives out and the column begins, where it ends,
     // or into the ground; elsewhere the fade at its end straddles where it gives out.
-    const far = this.far(input.jet, exitRadius);
+    const far = this.far(input.jet, exitRadius, input.padFrame, toPlume);
     const reach = far ? (input.jet?.reach ?? 0) / exitRadius : 0;
     const extent = this.extent(jet, exitRadius, exitDensity, jetT, afterburn, input.sunlight);
     const length = far && input.jet?.column ? reach : Math.max(extent, Math.min(reach / 0.85, LONGEST));
@@ -711,16 +738,6 @@ export class Plume {
       .multiply(input.seen)
       .multiplyScalar(1 / Math.PI);
 
-    // The plume's frame: x downstream (the nozzle's −y), y and z across, in exit radii.
-    const s = this.scratch;
-    const parent = this.mesh.parent;
-    if (!parent) return (this.mesh.visible = false);
-    parent.updateWorldMatrix(true, false);
-    parent.matrixWorld.decompose(s.position, s.quaternion, s.scale);
-    s.plume.makeRotationFromQuaternion(s.quaternion);
-    // Rows: the plume's axes in world terms (x = −y_local, y = x_local, z = z_local).
-    const k = (i: number) => s.plume.elements[i] ?? 0;
-    const toPlume = s.rotation.set(-k(4), -k(5), -k(6), 0, k(0), k(1), k(2), 0, k(8), k(9), k(10), 0, 0, 0, 0, 1);
     const relative = s.camera.setFromMatrixPosition(camera.matrixWorld).sub(s.position);
     u.cameraPlume.value.copy(relative).applyMatrix4(toPlume).divideScalar(exitRadius);
     u.sunPlume.value.copy(input.sun).applyMatrix4(toPlume).normalize();
@@ -731,11 +748,16 @@ export class Plume {
 
   /**
    * Loads the simulated jet into the shader in this plume's exit radii, its speed against its
-   * speed at the exits, on the stations the shader reads; its top-hat radius by x in exit radii,
-   * or null (and none loaded) where there's no jet to load. Every plume of the stack spreads its
-   * own exhaust over the stack's one jet, which all of theirs have merged into by then.
+   * speed at the exits, on the stations the shader reads, and where it runs in this plume's frame;
+   * null (and none loaded) where there's no jet to load. Every plume of the stack spreads its own
+   * exhaust over the stack's one jet, which all of theirs have merged into by then.
    */
-  private far(profile: JetProfile | null, exitRadius: number): ((x: number) => number) | null {
+  private far(
+    profile: JetProfile | null,
+    exitRadius: number,
+    padFrame: THREE.Quaternion,
+    toPlume: THREE.Matrix4,
+  ): FarJet | null {
     const u = this.uniforms;
     u.far.value.set(1, 2, 0, 0);
     const n = profile?.count ?? 0;
@@ -745,23 +767,33 @@ export class Plume {
     const last = field(n - 1, 0);
     if (!(first > 0 && last > 1.001 * first)) return null;
     const exitSpeed = Math.max(field(0, 2), 1);
-    const station = (j: number, k: number) => {
-      const i = (j / (FAR - 1)) * (n - 1);
-      const a = Math.min(Math.floor(i), n - 2);
-      return field(a, k) + (field(a + 1, k) - field(a, k)) * (i - a);
-    };
+    const span = Math.log(last / first);
+    const centre = this.scratch.centre;
+    // The record's stations are spaced evenly in log distance along the jet; the shader's, in log
+    // distance behind the exits down their axis.
+    let i = 0;
     for (let j = 0; j < FAR; j++) {
-      u.farShape.value[j]?.set(station(j, 1) / exitRadius, station(j, 2) / exitSpeed, station(j, 3), station(j, 4));
-      u.farCondensate.value[j] = station(j, 5);
+      const x = first * Math.exp((span * j) / (FAR - 1));
+      while (i < n - 2 && field(i + 1, 0) < x) i++;
+      const [lo, hi] = [field(i, 0), field(i + 1, 0)];
+      const f = hi > lo ? Math.min(Math.max(Math.log(x / lo) / Math.log(hi / lo), 0), 1) : 0;
+      const at = (k: number) => field(i, k) + (field(i + 1, k) - field(i, k)) * f;
+      u.farShape.value[j]?.set(at(1) / exitRadius, at(2) / exitSpeed, at(3), at(4));
+      u.farCondensate.value[j] = at(5);
+      // Where it is from the pad's east, north and up, turned into the plume's frame.
+      centre.set(at(6), at(8), -at(7)).applyQuaternion(padFrame).applyMatrix4(toPlume).divideScalar(exitRadius);
+      u.farCentre.value[j]?.set(centre.y, centre.z);
     }
     const x0 = first / exitRadius;
-    const span = Math.log(last / first);
     u.far.value.set(x0, last / exitRadius, 1, profile.column ? 1 : 0);
-    return (x: number) => {
+    const lookup = (x: number, value: (j: number) => number) => {
       const j = Math.min(Math.max(Math.log(Math.max(x, x0) / x0) / span, 0), 1) * (FAR - 1);
       const k = Math.min(Math.floor(j), FAR - 2);
-      const a = u.farShape.value[k]?.x ?? 0;
-      return a + ((u.farShape.value[k + 1]?.x ?? 0) - a) * (j - k);
+      return value(k) + (value(k + 1) - value(k)) * (j - k);
+    };
+    return {
+      width: (x) => lookup(x, (j) => u.farShape.value[j]?.x ?? 0),
+      offset: (x) => lookup(x, (j) => u.farCentre.value[j]?.length() ?? 0),
     };
   }
 

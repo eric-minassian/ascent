@@ -357,7 +357,7 @@ export interface CloudInfo {
 export interface JetSample {
   /** s from liftoff. */
   t: number;
-  /** m behind the exits; 0 when nothing fires or it isn't followed. */
+  /** m behind the exits down their axis; 0 when nothing fires or it isn't followed. */
   reach: number;
   /** Where it ends, east, north and up from the pad, m. */
   end: number[];

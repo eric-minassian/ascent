@@ -22,7 +22,17 @@ export const CLOUD_FIELDS = [
 const STRIDE = CLOUD_FIELDS.length;
 
 /** Fields of each station along the jet, in order; the simulator's must match. */
-export const JET_FIELDS = ['x', 'radius', 'speed', 'share', 'temperature', 'condensate'] as const;
+export const JET_FIELDS = [
+  'x',
+  'radius',
+  'speed',
+  'share',
+  'temperature',
+  'condensate',
+  'east',
+  'north',
+  'up',
+] as const;
 export const JET_STRIDE = JET_FIELDS.length;
 
 /** Every lump in the air at one moment, in the order they were released. */
@@ -69,7 +79,7 @@ export function emptyFrame(lumps: number): CloudFrame {
 
 /** The stack's jet at one moment. */
 export interface JetProfile {
-  /** m behind the exits it runs, and where it ends, east, north and up from the pad, m. */
+  /** m behind the exits down their axis it runs, and where it ends, east, north and up from the pad, m. */
   reach: number;
   end: number[];
   /** Whether it gives out in the air and feeds the column there. */
@@ -79,7 +89,7 @@ export interface JetProfile {
   alumina: number;
   soot: number;
   coflow: number;
-  /** Stations from the exits out to `reach`, evenly spaced in log x, `JET_FIELDS` each; none when 0. */
+  /** Stations from the exits out to `reach`, evenly spaced in log distance along the jet, `JET_FIELDS` each; none when 0. */
   count: number;
   stations: Float32Array;
 }
