@@ -4,6 +4,7 @@
 import * as THREE from 'three';
 import type { BodyInfo, Exhaust, Part } from '../sim/types.ts';
 import { Plume } from './plume.ts';
+import { SkirtGlow } from './skirt.ts';
 import type { DepthUniforms } from './sky/pipeline.ts';
 
 const white = new THREE.MeshStandardMaterial({ color: 0xf2f2f0, roughness: 0.55, metalness: 0.05 });
@@ -61,23 +62,38 @@ function bellOf(exhaust: Exhaust | undefined, stageRadius: number): Bell {
  * A bell nozzle with its exit plane at y = 0 and the throat and chamber above: an 80% bell (the
  * length of a 15° cone of the same expansion, as Rao's contours are), its wall opening from the
  * throat as a parabola to an exit angle of about 10°, under a chamber of three times the throat's
- * area. Returns it and its height.
+ * area; the simulator's skirt model (crates/sim/src/skirt.rs) works on the same contour. With a
+ * `skirt`, the wall below where it hangs is that. Returns it and its height.
  */
-function nozzle(bell: Bell): { mesh: THREE.Mesh; height: number } {
+function nozzle(bell: Bell, skirt: SkirtGlow | null): { mesh: THREE.Object3D; height: number } {
   const re = bell.exitRadius;
-  const rt = re / Math.sqrt(Math.max(bell.expansion, 1.5));
+  const rt = throatRadius(bell);
   const length = (0.8 * (re - rt)) / Math.tan((15 * Math.PI) / 180);
   const rc = rt * Math.sqrt(3);
+  const at = (f: number) => new THREE.Vector2(rt + (re - rt) * Math.sqrt(f), length * (1 - f));
+  // Where a radiatively cooled skirt hangs from the cooled nozzle above, as a share of the length.
+  const top = skirt ? ((Math.sqrt(skirt.view.stations[0] ?? 1) - 1) / (Math.sqrt(bell.expansion) - 1)) ** 2 : 1;
   const points: THREE.Vector2[] = [];
   const steps = 16;
   for (let i = steps; i >= 0; i--) {
-    const f = i / steps;
-    points.push(new THREE.Vector2(rt + (re - rt) * Math.sqrt(f), length * (1 - f)));
+    const f = (top * i) / steps;
+    points.push(at(f));
   }
   points.push(new THREE.Vector2(rc, length + rt * 1.2));
   points.push(new THREE.Vector2(rc, length + rt * 3));
-  const mesh = new THREE.Mesh(new THREE.LatheGeometry(points, 32), bellMetal);
-  return { mesh, height: length + rt * 3 };
+  const cooled = new THREE.Mesh(new THREE.LatheGeometry(points, 32), bellMetal);
+  if (!skirt) return { mesh: cooled, height: length + rt * 3 };
+  const group = new THREE.Group();
+  group.add(cooled);
+  const wall: THREE.Vector2[] = [];
+  const skirtSteps = 24;
+  for (let i = skirtSteps; i >= 0; i--) wall.push(at(top + ((1 - top) * i) / skirtSteps));
+  group.add(new THREE.Mesh(new THREE.LatheGeometry(wall, 48), skirt.material));
+  return { mesh: group, height: length + rt * 3 };
+}
+
+function throatRadius(bell: Bell): number {
+  return bell.exitRadius / Math.sqrt(Math.max(bell.expansion, 1.5));
 }
 
 /**
@@ -113,14 +129,22 @@ const MERGED = 5;
  * A stage's nozzles under its base, each with its exit plane at its height below; `exits` (for the
  * stage that's firing) collects where the plumes hang from.
  */
-function engines(g: THREE.Group, part: Part, exhaust: Exhaust | undefined, exits: NozzleExit[] | null): void {
+function engines(
+  g: THREE.Group,
+  part: Part,
+  exhaust: Exhaust | undefined,
+  exits: NozzleExit[] | null,
+  skirts: SkirtSlot[],
+): void {
   const r = part.diameter / 2;
   const bell = bellOf(exhaust, r);
   const n = Math.max(1, part.engines) * (exhaust?.chambers ?? 1);
   const layout = engineLayout(n, r, bell.exitRadius);
+  const skirt = exhaust?.skirt && part.exhaust !== null ? new SkirtGlow(exhaust.skirt, throatRadius(bell)) : null;
+  if (skirt && part.exhaust !== null) skirts.push({ glow: skirt, exhaust: part.exhaust });
   let height = 0;
   layout.forEach(([x, z], index) => {
-    const { mesh, height: h } = nozzle(bell);
+    const { mesh, height: h } = nozzle(bell, skirt);
     mesh.position.set(x, -h, z);
     g.add(mesh);
     height = h;
@@ -144,6 +168,8 @@ interface StageOptions {
   exhaust: Exhaust | undefined;
   /** Where the plumes go, for the stage that's firing. */
   exits: NozzleExit[] | null;
+  /** Collects the stage's radiatively cooled skirts. */
+  skirts: SkirtSlot[];
 }
 
 function stageMesh(part: Part, options: StageOptions, legs: THREE.Object3D[]): THREE.Group {
@@ -181,7 +207,7 @@ function stageMesh(part: Part, options: StageOptions, legs: THREE.Object3D[]): T
       }
     }
   }
-  engines(g, part, options.exhaust, options.exits);
+  engines(g, part, options.exhaust, options.exits, options.skirts);
   return g;
 }
 
@@ -202,7 +228,7 @@ function sideBoosters(
     const nose = new THREE.Mesh(new THREE.ConeGeometry(r, part.length * 0.1, 24), white);
     nose.position.y = part.length * 0.95;
     b.add(tube, nose);
-    const { mesh, height } = nozzle(bellOf(exhaust, r * 0.8));
+    const { mesh, height } = nozzle(bellOf(exhaust, r * 0.8), null);
     mesh.position.y = -height;
     b.add(mesh);
     if (exits) exits.push({ anchor: exitAt(b, 0, -height, 0), index: i });
@@ -294,9 +320,16 @@ export interface PlumeSlot {
   chambers: number;
 }
 
+/** A stage's nozzle skirts and the exhaust (an index into the run's) whose wall record lights them. */
+export interface SkirtSlot {
+  glow: SkirtGlow;
+  exhaust: number;
+}
+
 export interface VehicleModel {
   group: THREE.Group;
   plumes: PlumeSlot[];
+  skirts: SkirtSlot[];
   /** Hinges of the landing legs, if any. */
   legs: THREE.Object3D[];
   /** Length along the long axis (for camera distance). */
@@ -318,6 +351,7 @@ export function buildModel(
 ): VehicleModel {
   const group = new THREE.Group();
   const legs: THREE.Object3D[] = [];
+  const skirts: SkirtSlot[] = [];
   let y = 0;
   const core = parts.filter((p) => p.kind === 'stage');
   const coreRadius = core[0] ? core[0].diameter / 2 : null;
@@ -352,6 +386,7 @@ export function buildModel(
             recoverable: isBooster && recoverable,
             exhaust: exhaustOf(part),
             exits: stageIndex === 0 ? exits : null,
+            skirts,
           },
           legs,
         );
@@ -416,7 +451,7 @@ export function buildModel(
     exit.anchor.add(plume.mesh);
     plumes.push({ plume, source, index: exit.index, chambers: exhaust.chambers });
   }
-  return { group, plumes, legs, length: Math.max(y, 1), radius };
+  return { group, plumes, skirts, legs, length: Math.max(y, 1), radius };
 }
 
 /** Frees a model's buffers and its plumes' materials. */
@@ -427,6 +462,7 @@ export function disposeModel(model: VehicleModel): void {
     if (o instanceof THREE.Mesh && o.geometry instanceof THREE.BufferGeometry && !plumes.has(o)) o.geometry.dispose();
   });
   for (const { plume } of model.plumes) plume.dispose();
+  for (const { glow } of model.skirts) glow.dispose();
 }
 
 /** Swings the landing legs out: 0 folded up against the body, 1 down and out at 30° from the axis. */

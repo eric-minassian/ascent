@@ -17,6 +17,7 @@ use crate::record::{
     BodyInfo, BodyKind, Compared, Comparison, Event, FIELDS, Landing, Part, Peak, RunInfo, Shape, SimResult, Snapshot,
     Summary, Track, Weather, field,
 };
+use crate::skirt::{self, Wall};
 use crate::time::Epoch;
 use crate::vehicle::{DragCurve, FairingSpec, PayloadShape, PayloadSpec};
 use glam::DVec3;
@@ -1767,6 +1768,19 @@ impl<'m> Plan<'m> {
         });
         let sun = self.env.epoch.sun_direction();
         let duration = out.bodies.iter().map(|b| b.end).fold(0.0, f64::max);
+        let v = &self.m.vehicle;
+        let engines = v
+            .stages
+            .iter()
+            .map(|s| &s.engine)
+            .chain(v.side_boosters.iter().map(|b| &b.engine));
+        let skirts: Vec<_> = engines.map(Wall::new).collect();
+        let walls = out
+            .bodies
+            .iter()
+            .zip(&out.tracks)
+            .map(|(b, t)| skirt::record(&skirts, b, &t.data))
+            .collect();
         SimResult {
             info: RunInfo {
                 mission_id: self.m.id.clone(),
@@ -1791,6 +1805,7 @@ impl<'m> Plan<'m> {
             },
             bodies: out.bodies,
             tracks: out.tracks.into_iter().map(|t| t.data).collect(),
+            walls,
             events: out.events,
             summary: out.summary,
         }

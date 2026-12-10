@@ -15,6 +15,27 @@ export interface Nozzle {
   chambers?: number;
 }
 
+export type SkirtMaterial = 'niobium' | 'carbonCarbon' | 'carbonSiliconCarbide';
+
+/** Gas laid along a skirt's wall where it begins. */
+export interface Film {
+  /** Its flow as a share of the engine's propellant flow. */
+  share: number;
+  /** K, as it enters. */
+  temperature: number;
+  /** J/(kg K). */
+  specificHeat: number;
+}
+
+/** A nozzle section cooled only by radiating, from area ratio `from` to the exit. */
+export interface Skirt {
+  from: number;
+  material: SkirtMaterial;
+  /** Wall thickness, m. */
+  thickness: number;
+  film?: Film | null;
+}
+
 export interface EngineSpec {
   name: string;
   propellant: Propellant;
@@ -24,6 +45,7 @@ export interface EngineSpec {
   thrustSl?: number | null;
   throttleMin: number;
   throttleMax: number;
+  skirt?: Skirt | null;
 }
 
 export interface StageSpec {
@@ -287,6 +309,16 @@ export interface Exhaust {
    * supersonic-core length in exit diameters.
    */
   jet: [number, number, number, number][];
+  skirt: SkirtView | null;
+}
+
+/** A radiatively cooled skirt as the renderer draws it. */
+export interface SkirtView {
+  material: SkirtMaterial;
+  /** Area ratio of each station, top to lip: a body's wall record holds their temperatures. */
+  stations: number[];
+  /** Emissivity against temperature (K), rows of both. */
+  emissivity: [number, number][];
 }
 
 export type BodyKind = 'upper' | 'booster' | 'sideBooster' | 'fairing' | 'payload';
@@ -387,6 +419,8 @@ export interface SimRun {
   info: RunInfo;
   bodies: BodyInfo[];
   tracks: Float64Array[];
+  /** Each body's skirt temperatures: rows of time, exhaust index, then each station's K. */
+  walls: Float32Array[];
   events: SimEvent[];
   summary: Summary;
   /** Wall-clock time the simulation took, ms. */

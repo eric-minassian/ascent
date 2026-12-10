@@ -18,6 +18,7 @@ function exhaust(overrides: Partial<Exhaust> = {}): Exhaust {
     gamma: 1.2,
     jetStep: 0.5,
     jet: Array.from({ length: 61 }, (_, i) => [0.01 * i, 1 + 0.5 * i, 2 + i, 10 + i]),
+    skirt: null,
     ...overrides,
   };
 }

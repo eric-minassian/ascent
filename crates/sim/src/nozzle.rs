@@ -3,6 +3,7 @@
 //!
 //! Frozen flow at a constant ratio of specific heats, as in Sutton & Biblarz ch. 3.
 
+use crate::skirt::SkirtView;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::FRAC_PI_2;
 
@@ -230,6 +231,8 @@ pub struct Exhaust {
     /// i · `jet_step`, and holds the lip angle (rad) and the expanded diameter, shock-cell length
     /// and supersonic-core length in exit diameters.
     pub jet: Vec<[f64; 4]>,
+    /// Its radiatively cooled skirt, if it has one.
+    pub skirt: Option<SkirtView>,
 }
 
 impl Exhaust {
@@ -258,6 +261,7 @@ impl Exhaust {
             gamma: nozzle.gamma,
             jet_step: JET_STEP,
             jet,
+            skirt: None,
         }
     }
 }

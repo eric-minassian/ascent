@@ -5,6 +5,7 @@ import * as THREE from 'three';
 import { eciToEcef, R_EQ } from '../sim/geo.ts';
 import { Track, type Vec3 } from '../sim/track.ts';
 import type { BodyInfo, BodyKind, SimRun, SkyData } from '../sim/types.ts';
+import { WallRecord } from '../sim/wall.ts';
 import { activeBody, type CameraMode } from '../state/store.ts';
 import { CameraRig } from './camera.ts';
 import { disposeGeometries, disposeMaterial } from './dispose.ts';
@@ -60,6 +61,9 @@ interface BodyView {
   throttle: number;
   strapOn: number;
   altitude: number;
+  /** Its nozzle skirts' temperatures over the flight, and this frame's (K). */
+  wall: WallRecord | null;
+  temperatures: Float32Array;
 }
 
 function dotTexture(): THREE.Texture {
@@ -228,7 +232,9 @@ export class World {
     const surface = run.mission.weather?.winds[0];
     this.wind = surface ? Math.hypot(surface[1], surface[2]) : DEFAULT_SEA_WIND;
     const recoverable = run.mission.recovery != null;
+    const stations = run.info.exhausts.find((e) => e.skirt)?.skirt?.stations.length ?? 0;
     this.bodies = run.bodies.map((info, i) => {
+      const walls = run.walls[i];
       const track = tracks[i] ?? new Track(new Float64Array(0), run.info.fields);
       const root = new THREE.Group();
       const color = KIND_COLORS[info.kind];
@@ -280,6 +286,8 @@ export class World {
         throttle: 0,
         strapOn: 0,
         altitude: 0,
+        wall: walls && walls.length > 0 ? new WallRecord(walls, stations) : null,
+        temperatures: new Float32Array(stations),
       };
     });
 
@@ -439,6 +447,7 @@ export class World {
       this.scene.environmentIntensity = exposure / this.environment.exposure;
     }
     const glow = this.updatePlumes(camera, exposure);
+    this.updateSkirts(camera, exposure, time);
     this.stars.update(theta, camera, this.pipeline.renderHeight);
     this.updateMarkers(this.renderer.domElement.clientWidth, this.renderer.domElement.clientHeight, state.selected);
     this.pipeline.render(dt, this.scene, camera, s.sun, glow);
@@ -517,6 +526,23 @@ export class World {
       }
     }
     return any;
+  }
+
+  /** Each body's nozzle skirts aglow at their wall's temperatures now, seen through the air. */
+  private updateSkirts(camera: THREE.Camera, exposure: number, t: number): void {
+    const air = this.air;
+    if (!air) return;
+    const { seen } = this.scratch;
+    for (const b of this.bodies) {
+      const skirts = b.model?.skirts ?? [];
+      if (skirts.length === 0) continue;
+      const exhaust = b.visible && b.wall ? b.wall.at(t, b.temperatures) : -1;
+      if (exhaust >= 0) air.transmittanceBetween(camera.position, b.centre, seen).multiplyScalar(exposure);
+      for (const slot of skirts) {
+        if (slot.exhaust === exhaust) slot.glow.set(b.temperatures, air, seen);
+        else slot.glow.dark();
+      }
+    }
   }
 
   private updateBody(b: BodyView, t: number, theta0: number, omega: number, selected: boolean): void {

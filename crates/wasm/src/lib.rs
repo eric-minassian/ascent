@@ -39,6 +39,11 @@ impl Run {
     pub fn track(&self, body: usize) -> js_sys::Float64Array {
         js_sys::Float64Array::from(self.inner.tracks[body].as_slice())
     }
+
+    /// A body's nozzle-skirt temperatures, row-major (see `ascent_sim::skirt::record`).
+    pub fn wall(&self, body: usize) -> js_sys::Float32Array {
+        js_sys::Float32Array::from(self.inner.walls[body].as_slice())
+    }
 }
 
 /// Runs a mission given as JSON (`MissionSpec`).
