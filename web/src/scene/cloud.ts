@@ -6,8 +6,8 @@
 // The ground cloud is splatted into a grid each frame, each lump spreading what it holds over a
 // smooth profile so that the grid holds exactly what the lumps do, and raymarched through:
 // sunlight scattered and shadowed by the cloud itself, and diffusing through it as two-stream
-// theory has it, skylight from above and the ground's light from below, and soot glowing at its
-// temperature. Turbulence too fine for the simulation erodes its edges into billows that ride
+// theory has it, skylight from above and the ground's light from below, the lamps and exhaust close
+// by, and soot glowing at its temperature. Turbulence too fine for the simulation erodes its edges into billows that ride
 // with the lumps and grow as they do. The column, a chain of slices often only metres wide but
 // kilometres long, is drawn slice by slice in closed form: a Gaussian tube's optical depth along a
 // ray and toward the Sun.
@@ -20,6 +20,7 @@ import {
   JET_STRIDE,
   type JetProfile,
 } from '../sim/cloud.ts';
+import { LOCAL_LIGHTS_GLSL, type LocalLights, localUniforms } from './local-lights.ts';
 import {
   ALUMINA_ALBEDO,
   BLACKBODY_GLSL,
@@ -260,6 +261,7 @@ const float SOOT_ASYMMETRY = ${SOOT_ASYMMETRY.toFixed(2)};
 ${LUMA_GLSL}
 ${LIGHTING_GLSL}
 ${BLACKBODY_GLSL}
+${LOCAL_LIGHTS_GLSL}
 
 vec3 gridCoord(vec3 p) {
   return ((p - boxMin) / boxSize).xzy;
@@ -299,6 +301,14 @@ float depthToward(vec3 p, vec3 dir, float step) {
   vec3 far = p + dir * 6.0 * step;
   if (inBox(far)) tau += dot(extinctionAt(far), LUMA) * 6.0 * step;
   return tau;
+}
+
+// The same toward a light at the given distance, no farther than the light: from one sample
+// halfway, since there may be several lights to look toward from every step.
+float depthTo(vec3 p, vec3 dir, float distance, float step) {
+  float reach = min(distance, 8.0 * step);
+  vec3 mid = p + dir * 0.5 * reach;
+  return inBox(mid) ? dot(extinctionAt(mid), LUMA) * reach : 0.0;
 }
 
 // 0 where the billows leave the lump be, 1 where they'd eat it away; they turn over slowly.
@@ -361,12 +371,25 @@ void main() {
         // Skylight from the upper half of the sphere around, the ground's light from the lower,
         // each diffusing in through the cloud between.
         vec3 ambient = 0.5 * skylight * diffused(vec3(tauUp)) + 0.5 * groundlight * diffused(vec3(tauDown));
-        vec3 source = m.x * e * (sun + ambient);
+        // Lamps and exhaust close by, as the Sun is, each through the cloud between it and here.
+        vec3 near = vec3(0.0);
+        vec3 nearSoot = vec3(0.0);
+        for (int j = 0; j < LOCAL_LIGHTS; j++) {
+          if (j >= localCount) break;
+          vec3 l;
+          float distance;
+          vec3 lux = localLight(j, p, l, distance) * seen;
+          float tau = depthTo(p, l, distance, coarse);
+          float cosLight = dot(d, l);
+          near += lux * scatteredSun(cosLight, vec3(tau), tau + tauUp + tauDown);
+          nearSoot += lux * henyeyGreenstein(cosLight, SOOT_ASYMMETRY) * exp(-tau);
+        }
+        vec3 source = m.x * e * (sun + ambient + near);
         if (m.z > 1e-9) {
           // Soot scatters a little too, once: what it scatters again it mostly absorbs.
           vec3 soot = m.z * e * SOOT_SPECTRUM;
           source += soot * blackbody(m.w / m.z) * seen;
-          source += soot * SOOT_SCATTERING * (sunlight * henyeyGreenstein(mu, SOOT_ASYMMETRY) * exp(-tauSun) + ambient);
+          source += soot * SOOT_SCATTERING * (sunlight * henyeyGreenstein(mu, SOOT_ASYMMETRY) * exp(-tauSun) + ambient + nearSoot);
         }
         vec3 through = exp(-extinction * len);
         vec3 held = vec3(
@@ -622,6 +645,8 @@ export interface CloudInput {
   /** Earth-fixed unit vector to the Sun. */
   sun: THREE.Vector3;
   exposure: number;
+  /** The lamps and exhaust close by. */
+  lights: LocalLights;
 }
 
 /** A lump's light-bearing makings: scattering, grey absorption and soot's absorption, m². */
@@ -692,6 +717,9 @@ export class ExhaustCloud {
     world: new THREE.Vector3(),
     sun: new THREE.Vector3(),
     sky: new THREE.Vector3(),
+    near: new THREE.Vector3(),
+    below: new THREE.Vector3(),
+    normal: new THREE.Vector3(),
     seen: new THREE.Vector3(),
     lo: new THREE.Vector3(),
     hi: new THREE.Vector3(),
@@ -770,6 +798,7 @@ export class ExhaustCloud {
       groundlight: { value: new THREE.Vector3() },
       seen: { value: new THREE.Vector3() },
       time: { value: 0 },
+      ...localUniforms(),
     };
     this.ground = new THREE.Mesh(
       new THREE.BoxGeometry(1, 1, 1),
@@ -900,6 +929,7 @@ export class ExhaustCloud {
     s.inverse.copy(this.group.quaternion).invert();
     u.sunLocal.value.copy(input.sun).applyQuaternion(s.inverse).normalize();
     u.time.value = input.time;
+    input.lights.load(u, s.matrix.copy(this.group.matrixWorld).invert());
     for (const uniforms of [u, this.columnUniforms]) {
       uniforms.blackbodyTable.value = air.blackbodyTable;
       uniforms.blackbodyLayout.value.set(
@@ -927,21 +957,27 @@ export class ExhaustCloud {
     return s.sphere.radius / distance > fov / 2_000;
   }
 
-  /** Sunlight, skylight and ground light at a point in the group's frame, and how it's seen. */
+  /**
+   * Sunlight, skylight, ground light and the light of lamps and exhaust close by (square to each)
+   * at a point in the group's frame, and how it's seen.
+   */
   private lightAt(point: THREE.Vector3, input: CloudInput) {
     const s = this.scratch;
     const world = this.group.localToWorld(s.world.copy(point));
     input.air.sunlightAt(world, s.sun);
     input.air.skylightAt(world, s.sky);
     input.air.transmittanceBetween(input.camera.position, world, s.seen).multiplyScalar(input.exposure);
+    input.lights.irradianceAt(world, null, s.near);
     const up = Math.max(this.marchUniforms.sunLocal.value.y, 0);
-    // The ground's radiance under it: diffuse, from the Sun and sky that reach it.
-    const ground = s.c
-      .copy(s.sun)
-      .multiplyScalar(up)
+    // The ground's radiance under it: diffuse, from the Sun, sky and lights close by that reach it.
+    const below = this.group.localToWorld(s.below.set(point.x, 0, point.z));
+    const normal = s.normal.set(0, 1, 0).applyQuaternion(this.group.quaternion);
+    const ground = input.lights
+      .irradianceAt(below, normal, s.c)
+      .addScaledVector(s.sun, up)
       .add(s.sky)
       .multiplyScalar(GROUND_ALBEDO / Math.PI);
-    return { sun: s.sun, sky: s.sky.multiplyScalar(1 / Math.PI), ground, seen: s.seen };
+    return { sun: s.sun, sky: s.sky.multiplyScalar(1 / Math.PI), ground, near: s.near, seen: s.seen };
   }
 
   /** Splats the ground cloud's lumps into the grid and fits the raymarch's box around them. */
@@ -1135,8 +1171,12 @@ export class ExhaustCloud {
         .multiplyScalar(0.5);
       const light = this.lightAt(mid, input);
       c.sun.data.set([light.sun.x, light.sun.y, light.sun.z], slot * 3);
-      // Skylight from above and the ground's light from below, each over half the sphere.
-      const ambient = light.sky.add(light.ground).multiplyScalar(0.5);
+      // Skylight from above and the ground's light from below, each over half the sphere, and the
+      // lights close by, scattered as though evenly over the sphere.
+      const ambient = light.sky
+        .add(light.ground)
+        .multiplyScalar(0.5)
+        .addScaledVector(light.near, 1 / (4 * Math.PI));
       c.ambient.data.set([ambient.x, ambient.y, ambient.z], slot * 3);
       c.seen.data.set([light.seen.x, light.seen.y, light.seen.z], slot * 3);
     });

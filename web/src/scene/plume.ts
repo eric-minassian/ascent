@@ -10,6 +10,7 @@
 // simulated jet's, and so is its course as it trails off the axis along the vehicle's path.
 import * as THREE from 'three';
 import { JET_STRIDE, type JetProfile } from '../sim/cloud.ts';
+import { FLATTENING } from '../sim/geo.ts';
 import type { Exhaust, Propellant, SkyLayout } from '../sim/types.ts';
 import type { Air } from './sky/air.ts';
 import { type DepthUniforms, LAYER_GLOW } from './sky/pipeline.ts';
@@ -261,6 +262,7 @@ uniform vec3 sunlight;
 uniform vec3 skylight;
 uniform vec3 seen;
 uniform vec4 far;
+uniform vec4 groundPlane;
 uniform vec4 farShape[${FAR}];
 uniform float farCondensate[${FAR}];
 uniform vec2 farCentre[${FAR}];
@@ -480,6 +482,16 @@ void main() {
   vec3 d = normalize(viewToPlume * viewDir);
   vec3 o = cameraPlume;
   vec2 span = coneSpan(o, d);
+  // None of it below the ground, which a jet that reaches it spreads along instead.
+  float rise = dot(groundPlane.xyz, d);
+  float above = dot(groundPlane.xyz, o) + groundPlane.w;
+  if (abs(rise) > 1e-6) {
+    float crossing = -above / rise;
+    if (rise < 0.0) span.y = min(span.y, crossing);
+    else span.x = max(span.x, crossing);
+  } else if (above < 0.0) {
+    discard;
+  }
   // Behind whatever stands in front, from the scene's logarithmic depth.
   float depth = texture2D(sceneDepth, gl_FragCoord.xy / resolution).r;
   if (depth < 1.0) {
@@ -592,6 +604,8 @@ export interface PlumeInput {
   jet: JetProfile | null;
   /** Turns the pad's east, up and south, which the simulator places the jet in, into Earth-fixed axes. */
   padFrame: THREE.Quaternion;
+  /** Height of the ground under it over the ellipsoid, m. */
+  ground: number;
   /** Exposure times the air's transmittance between the camera and the plume, per channel. */
   seen: THREE.Vector3;
   /** Sunlight and skylight at the plume, lux. */
@@ -602,6 +616,7 @@ export interface PlumeInput {
 }
 
 const geometry = new THREE.CylinderGeometry(1, 1, 1, SIDES, 1, false).translate(0, -0.5, 0);
+const DARK = new THREE.Vector3();
 
 /** One engine's (or one cluster's) exhaust, hung from the nozzle exit at its parent's origin, flowing down −y. */
 export class Plume {
@@ -610,6 +625,12 @@ export class Plume {
   private readonly exhaust: Exhaust;
   private readonly mixture: Mixture;
   private readonly uniforms;
+  /** The camera it's drawn for this frame, and what it's seen by there, kept while it's measured. */
+  private viewer: THREE.Camera | null = null;
+  private readonly viewed = { seen: new THREE.Vector3(), sunlight: new THREE.Vector3(), skylight: new THREE.Vector3() };
+  /** How far downstream it glows, m, and how wide its cone is by then. */
+  glowLength = 0;
+  glowRadius = 0;
   private readonly scratch = {
     rotation: new THREE.Matrix4(),
     plume: new THREE.Matrix4(),
@@ -618,6 +639,8 @@ export class Plume {
     centre: new THREE.Vector3(),
     position: new THREE.Vector3(),
     scale: new THREE.Vector3(),
+    up: new THREE.Vector3(),
+    cone: new THREE.Vector2(),
   };
 
   constructor(exhaust: Exhaust, propellant: Propellant, depth: DepthUniforms) {
@@ -648,6 +671,8 @@ export class Plume {
       skylight: { value: new THREE.Vector3() },
       seen: { value: new THREE.Vector3() },
       far: { value: new THREE.Vector4() },
+      /** The ground as a plane in the plume's frame: its up, and how high over it the exits are, exit radii. */
+      groundPlane: { value: new THREE.Vector4(0, 0, 0, 1) },
       farShape: { value: Array.from({ length: FAR }, () => new THREE.Vector4()) },
       farCondensate: { value: Array.from({ length: FAR }, () => 0) },
       farCentre: { value: Array.from({ length: FAR }, () => new THREE.Vector2()) },
@@ -683,6 +708,7 @@ export class Plume {
     this.mesh.visible = visible;
     if (!visible) return false;
     const u = this.uniforms;
+    this.viewer = camera;
     const g = e.gamma;
     const exitRadius = (e.exitDiameter / 2) * Math.sqrt(nozzles);
     const chamber = e.chamberPressure * level;
@@ -720,6 +746,19 @@ export class Plume {
     u.exitRadius.value = exitRadius;
     u.boxLength.value = length;
     envelope(jet, length, u.envelope.value, far);
+    // The ground under it: the ellipsoid's normal there, as high below the exits as they're up.
+    const p = s.position;
+    const up = s.up.set(p.x, p.y, p.z / (1 - FLATTENING) ** 2).normalize();
+    const height = Math.max(input.altitude - input.ground, 0) / exitRadius;
+    const upPlume = up.applyMatrix4(toPlume);
+    u.groundPlane.value.set(upPlume.x, upPlume.y, upPlume.z, height);
+    // What glows of it, unlit: its hot core and afterburning sheath, and alumina until it cools,
+    // as far as the ground; and how wide its own jet (not the simulated one it runs into) is there.
+    let glow = Math.min(this.extent(jet, exitRadius, exitDensity, jetT, afterburn, DARK), length);
+    if (upPlume.x < 0) glow = Math.min(glow, height / -upPlume.x);
+    const cone = envelope(jet, glow, s.cone, null);
+    this.glowLength = glow * exitRadius;
+    this.glowRadius = (cone.x + cone.y * glow) * exitRadius;
     u.jet.value.set(jet.radius, jet.tan, jet.cell, jet.core);
     u.shock.value.set(ambient > 1 ? jet.mismatch : 1, jet.first);
     u.gas.value.set(g, exitT, e.chamberTemperature, ambientT);
@@ -738,12 +777,45 @@ export class Plume {
       .multiply(input.seen)
       .multiplyScalar(1 / Math.PI);
 
-    const relative = s.camera.setFromMatrixPosition(camera.matrixWorld).sub(s.position);
-    u.cameraPlume.value.copy(relative).applyMatrix4(toPlume).divideScalar(exitRadius);
     u.sunPlume.value.copy(input.sun).applyMatrix4(toPlume).normalize();
-    // View space to world is the camera's rotation; then into the plume's axes.
-    u.viewToPlume.value.setFromMatrix4(s.plume.multiplyMatrices(toPlume, camera.matrixWorld));
+    this.aim(camera);
     return true;
+  }
+
+  /** Points the march from `camera` (its world matrix current), in the frame `update` last set. */
+  private aim(camera: THREE.Camera): void {
+    const s = this.scratch;
+    const u = this.uniforms;
+    const relative = s.camera.setFromMatrixPosition(camera.matrixWorld).sub(s.position);
+    u.cameraPlume.value.copy(relative).applyMatrix4(s.rotation).divideScalar(u.exitRadius.value);
+    // View space to world is the camera's rotation; then into the plume's axes.
+    u.viewToPlume.value.setFromMatrix4(s.plume.multiplyMatrices(s.rotation, camera.matrixWorld));
+  }
+
+  /**
+   * Readies it to be drawn from `camera` for the light it gives off alone, its radiance scaled by
+   * `scale` and nothing in front of it; until `endMeasure`.
+   */
+  beginMeasure(camera: THREE.Camera, scale: number): void {
+    const u = this.uniforms;
+    const v = this.viewed;
+    v.seen.copy(u.seen.value);
+    v.sunlight.copy(u.sunlight.value);
+    v.skylight.copy(u.skylight.value);
+    u.seen.value.setScalar(scale);
+    u.sunlight.value.set(0, 0, 0);
+    u.skylight.value.set(0, 0, 0);
+    this.aim(camera);
+  }
+
+  /** Back to being drawn for the frame's camera. */
+  endMeasure(): void {
+    const u = this.uniforms;
+    const v = this.viewed;
+    u.seen.value.copy(v.seen);
+    u.sunlight.value.copy(v.sunlight);
+    u.skylight.value.copy(v.skylight);
+    if (this.viewer) this.aim(this.viewer);
   }
 
   /**

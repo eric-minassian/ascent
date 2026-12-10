@@ -19,7 +19,10 @@ import { activeBody, type CameraMode } from '../state/store.ts';
 import { CameraRig } from './camera.ts';
 import { ExhaustCloud } from './cloud.ts';
 import { disposeGeometries, disposeMaterial } from './dispose.ts';
-import { DEFAULT_SEA_WIND, Earth } from './earth.ts';
+import { DEFAULT_SEA_WIND, Earth, lightsOn } from './earth.ts';
+import { ExhaustMeter } from './exhaust-light.ts';
+import { FLOOD_KELVIN, Floodlights } from './floodlights.ts';
+import { LocalLight, LocalLights } from './local-lights.ts';
 import type { PlumeInput } from './plume.ts';
 import { Bellies } from './roll.ts';
 import { createDroneShip, createLandingZone, createPad, placeOnSurface } from './sites.ts';
@@ -55,6 +58,15 @@ const J2000 = Date.UTC(2000, 0, 1, 12);
 const JULIAN_YEAR = 365.25 * 86_400_000;
 /** Shadow map resolution, texels a side. */
 const SHADOW_MAP = 2048;
+/** How far from the pad its deck is the ground under a vehicle, m. */
+const PAD_REACH = 2_000;
+/** Burning bodies whose exhaust lights the scene at once: the floods and these fill the shaders' eight local lights. */
+const EXHAUST_LIGHTS = 3;
+/**
+ * Points round the ring the exhaust that lights the view most shines on the standard materials
+ * from (the ring tells only up close; the others are points).
+ */
+const EXHAUST_RING = 4;
 
 interface BodyView {
   info: BodyInfo;
@@ -88,6 +100,8 @@ interface BodyView {
   /** Its nozzle skirts' temperatures over the flight, and this frame's (K). */
   wall: WallRecord | null;
   temperatures: Float32Array;
+  /** What its exhaust's light is measured at, once it has burned. */
+  exhaust: ExhaustMeter | null;
 }
 
 function dotTexture(): THREE.Texture {
@@ -184,6 +198,15 @@ export class World {
   private ground: THREE.Group[] = [];
   /** Launch and catch towers, and where each stands. */
   private towers: { tower: LaunchTower; lat: number; lon: number }[] = [];
+  /** The launch pad's floodlights, and their colour at unit luminance. */
+  private floods: Floodlights | null = null;
+  private readonly floodColor = new THREE.Vector3(1, 1, 1);
+  /** Lights near the ground: the floods, and the exhaust of the burning bodies that light the view most. */
+  private readonly local = new LocalLights();
+  private readonly exhaustLights = Array.from(
+    { length: EXHAUST_LIGHTS },
+    (_, i) => new LocalLight(null, i === 0 ? EXHAUST_RING : 1),
+  );
   private catches: Catch[] = [];
   /** Which way a model's belly and side face this frame, and the turn that sets it. */
   private readonly basis = { x: new THREE.Vector3(), m: new THREE.Matrix4() };
@@ -216,6 +239,7 @@ export class World {
     seen: new THREE.Vector3(),
     plumeSun: new THREE.Vector3(),
     plumeSky: new THREE.Vector3(),
+    padUp: new THREE.Vector3(),
     stretched: new THREE.Vector3(),
     idle: new THREE.Vector3(R_EQ * 3, 0, 0),
     size: new THREE.Vector2(),
@@ -262,7 +286,10 @@ export class World {
       this.moonLight.target,
       this.ring.line,
       this.cloud.group,
+      this.local.group,
     );
+    this.local.add(...this.exhaustLights);
+    this.earth.setLocalLights(this.local);
     this.rig = new CameraRig(this.renderer.domElement);
   }
 
@@ -349,6 +376,7 @@ export class World {
         altitude: 0,
         wall: walls && walls.length > 0 ? new WallRecord(walls, stations) : null,
         temperatures: new Float32Array(stations),
+        exhaust: null,
       };
     });
 
@@ -379,6 +407,10 @@ export class World {
     this.cloud.setTrack(this.cloudTrack);
     placeOnSurface(this.cloud.group, launch.lat, launch.lon, launch.alt);
     this.ground.push(pad);
+    this.floods = new Floodlights(stackLength);
+    placeOnSurface(this.floods.group, launch.lat, launch.lon, launch.alt);
+    this.ground.push(this.floods.group);
+    this.local.add(...this.floods.lights);
     this.earth.addPatch(run.mission.site.lat, run.mission.site.lon, 250_000);
     for (const { landing, target } of homes) {
       this.earth.addPatch(landing.lat, landing.lon, 60_000);
@@ -413,6 +445,10 @@ export class World {
     this.sky = sky;
     this.air?.dispose();
     this.air = sky ? new Air(sky) : null;
+    if (this.air) {
+      const c = this.air.blackbody(FLOOD_KELVIN, this.floodColor);
+      c.multiplyScalar(1 / (0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z));
+    }
     this.pipeline.setAir(this.air);
     this.earth.setAir(this.air);
     this.environment.setAir(this.air);
@@ -521,6 +557,7 @@ export class World {
   private clearRun(): void {
     for (const b of this.bodies) {
       if (b.model) disposeModel(b.model);
+      b.exhaust?.dispose();
       b.trail?.dispose();
       b.dot.geometry.dispose();
       disposeMaterial(b.dot.material);
@@ -534,6 +571,11 @@ export class World {
       this.scene.remove(g);
     }
     this.ground = [];
+    if (this.floods) {
+      this.local.remove(...this.floods.lights);
+      this.floods.dispose();
+      this.floods = null;
+    }
     this.towers = [];
     this.catches = [];
     this.cloudTrack = null;
@@ -593,6 +635,9 @@ export class World {
     for (const b of this.bodies) this.updateBody(b, time, theta0, omega, b.info.id === state.selected);
     this.updateArms(time);
 
+    // A seek that carries the body far is a cut too, as much as switching to another body is.
+    const played = state.playing ? dt * state.rate : 0;
+    const seeked = Math.abs(time - this.lastTime - played) > Math.max(1, played);
     // Camera on the active body (before a booster separates, that's the stack it rides on).
     const active = activeBody(run, state.selected, time);
     const followed = this.bodies[active];
@@ -604,9 +649,6 @@ export class World {
           if (before.centre.distanceTo(followed.centre) > 20_000) this.pipeline.cut();
         }
       }
-      // A seek that carries the body far is a cut too, as much as switching to another body is.
-      const played = state.playing ? dt * state.rate : 0;
-      const seeked = Math.abs(time - this.lastTime - played) > Math.max(1, played);
       if (seeked && this.followed === active && this.lastCentre.distanceTo(followed.centre) > 20_000)
         this.pipeline.cut();
       this.lastTime = time;
@@ -619,15 +661,21 @@ export class World {
       this.rig.update(dt, target);
       this.updateRing(followed, time, theta);
       this.aimLights(followed, exposure);
-      // Full sun is about 100,000 lux; a vehicle in the Earth's shadow, or the pad at night, gets
-      // none, and twilight blends between.
-      const lux = air.sunlightAt(followed.centre, s.daylight).dot(LUMINANCE);
-      this.pipeline.sunlit = THREE.MathUtils.smoothstep(Math.log10(Math.max(lux, 1e-6)), 2, 4);
       this.scene.environment = this.environment.update(dt, followed.centre, s.sun, exposure);
       this.scene.environmentIntensity = exposure / this.environment.exposure;
     }
     const plumes = this.updatePlumes(camera, exposure, time);
-    const cloud = this.cloud.update({ time, camera, air, sun: s.sun, exposure });
+    this.updateLocalLights(camera, exposure, seeked);
+    if (followed) {
+      // The meter exposes for the vehicle as far as it's lit as a filmed subject is: by the Sun
+      // (full sun is about 100,000 lux) or the pad's floods (about a thousand), with twilight
+      // between. Not by its own exhaust: at night that's the brightest thing in view, and burns
+      // out on real cameras too.
+      const sunlight = air.sunlightAt(followed.centre, s.daylight).dot(LUMINANCE);
+      const lux = sunlight + (this.floods?.illuminanceAt(followed.centre) ?? 0);
+      this.pipeline.lit = THREE.MathUtils.smoothstep(Math.log10(Math.max(lux, 1e-6)), 2, 4);
+    }
+    const cloud = this.cloud.update({ time, camera, air, sun: s.sun, exposure, lights: this.local });
     const glow = plumes || cloud;
     this.updateSkirts(camera, exposure, time);
     this.stars.update(theta, camera, this.pipeline.renderHeight);
@@ -667,6 +715,49 @@ export class World {
   }
 
   /**
+   * The floods, on through the night, and the light of the burning bodies' exhaust: each one's
+   * measured, and the ones that light the view most (brightest for their distance from the
+   * camera) shine on it.
+   */
+  private updateLocalLights(camera: THREE.Camera, exposure: number, seeked: boolean): void {
+    const floods = this.floods;
+    if (floods) {
+      const up = this.scratch.padUp.set(0, 1, 0).applyQuaternion(floods.group.quaternion);
+      floods.update(this.floodColor, lightsOn(up.dot(this.scratch.sun)), exposure, camera.position);
+    }
+    const burning: { b: BodyView; exhaust: ExhaustMeter; weight: number }[] = [];
+    for (const b of this.bodies) {
+      const plumes = b.model?.plumes.map((p) => p.plume) ?? [];
+      if (!b.visible || !plumes.some((p) => p.mesh.visible)) {
+        b.exhaust?.reset();
+        continue;
+      }
+      b.exhaust ??= new ExhaustMeter();
+      if (seeked) b.exhaust.jumped();
+      b.exhaust.measure(this.renderer, b.root, plumes, this.pipeline.depth);
+      const lux = b.exhaust.intensity.dot(LUMINANCE);
+      if (lux > 0) {
+        burning.push({ b, exhaust: b.exhaust, weight: lux / Math.max(b.centre.distanceToSquared(camera.position), 1) });
+      }
+    }
+    burning.sort((x, y) => y.weight - x.weight);
+    this.exhaustLights.forEach((light, i) => {
+      const lit = burning[i];
+      if (!lit) {
+        light.intensity.set(0, 0, 0);
+        return;
+      }
+      lit.b.root.updateWorldMatrix(true, false);
+      light.position.copy(lit.exhaust.centre).applyMatrix4(lit.b.root.matrixWorld);
+      light.intensity.copy(lit.exhaust.intensity);
+      light.size = Math.max(lit.exhaust.size, 1);
+      light.axis.copy(lit.b.axis);
+      light.radius = lit.exhaust.radius;
+    });
+    this.local.apply(exposure);
+  }
+
+  /**
    * The exhaust of every burning body, lit by the Sun and sky there and seen through the air
    * between it and the camera; whether any shows.
    */
@@ -681,6 +772,7 @@ export class World {
       altitude: 0,
       jet: null,
       padFrame: this.cloud.group.quaternion,
+      ground: 0,
       seen,
       sunlight: plumeSun,
       skylight: plumeSky,
@@ -697,6 +789,9 @@ export class World {
       air.sunlightAt(b.centre, plumeSun);
       air.skylightAt(b.centre, plumeSky);
       input.altitude = b.altitude;
+      // The pad's deck stands at the site's height; elsewhere the ground is the ellipsoid's.
+      const site = this.run?.mission.site;
+      input.ground = site && b.position.distanceTo(this.cloud.group.position) < PAD_REACH ? site.alt : 0;
       // The simulator follows the stack's exhaust down to the ground or the column.
       const jet = this.scratch.jet;
       input.jet = b === this.bodies[0] && this.cloudTrack?.jetProfile(time, jet) ? jet : null;
@@ -908,6 +1003,7 @@ export class World {
     this.dotMap.dispose();
     this.sunLight.dispose();
     this.moonLight.dispose();
+    this.local.dispose();
     this.renderer.dispose();
     this.renderer.domElement.remove();
   }
