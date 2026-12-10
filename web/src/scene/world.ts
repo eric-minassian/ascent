@@ -238,7 +238,9 @@ export class World {
     this.eclipticPole.set(0, -Math.sin(obliquity), Math.cos(obliquity));
     const surface = run.mission.weather?.winds[0];
     this.wind = surface ? Math.hypot(surface[1], surface[2]) : DEFAULT_SEA_WIND;
-    const recoverable = run.mission.recovery != null;
+    // Everything flown back, landed or lost, has its legs and grid fins.
+    const landings = [run.summary.landing, ...run.summary.sideLandings].flatMap((l) => (l ? [l] : []));
+    const flownBack = new Set(landings.map((l) => l.booster));
     const stations = run.info.exhausts.find((e) => e.skirt)?.skirt?.stations.length ?? 0;
     this.bodies = run.bodies.map((info, i) => {
       const walls = run.walls[i];
@@ -284,7 +286,7 @@ export class World {
         trail,
         dot,
         label,
-        recoverable: recoverable && info.kind === 'booster',
+        recoverable: flownBack.has(info.name) && (info.kind === 'booster' || info.kind === 'sideBooster'),
         position: new THREE.Vector3(),
         axis: new THREE.Vector3(0, 1, 0),
         centre: new THREE.Vector3(),
@@ -311,15 +313,12 @@ export class World {
     placeOnSurface(this.cloud.group, launch.lat, launch.lon, launch.alt);
     this.ground.push(pad);
     this.earth.addPatch(run.mission.site.lat, run.mission.site.lon, 250_000);
-    const landing = run.summary.landing;
-    const target = run.mission.recovery?.target;
-    if (landing && target) {
-      const lat = target.kind === 'landingZone' ? target.lat : landing.lat;
-      const lon = target.kind === 'landingZone' ? target.lon : landing.lon;
-      const site = target.kind === 'droneShip' ? createDroneShip() : createLandingZone();
-      placeOnSurface(site, lat, lon, 0);
+    for (const landing of [run.summary.landing, ...run.summary.sideLandings]) {
+      if (!landing) continue;
+      const site = landing.ship ? createDroneShip() : createLandingZone();
+      placeOnSurface(site, landing.lat, landing.lon, 0);
       this.ground.push(site);
-      this.earth.addPatch(lat, lon, 60_000);
+      this.earth.addPatch(landing.lat, landing.lon, 60_000);
     }
     for (const g of this.ground) {
       g.traverse((o) => {
@@ -537,7 +536,8 @@ export class World {
       for (const slot of b.model.plumes) {
         const nozzles = b.engines * slot.chambers;
         if (slot.source === 'strapOn') {
-          input.nozzles = b.strapOn > 0 ? 1 : 0;
+          // A solid's one nozzle, or a liquid booster's whole cluster as one plume.
+          input.nozzles = b.strapOn > 0 ? (slot.index < 0 ? slot.engines * slot.chambers : 1) : 0;
           input.level = b.strapOn;
         } else {
           input.nozzles = slot.index < 0 ? nozzles : slot.index < nozzles ? 1 : 0;
@@ -596,7 +596,8 @@ export class World {
       const parts = info.shapes[shape]?.parts ?? [];
       const exhausts = this.run?.info.exhausts ?? [];
       const booster = info.kind === 'booster' || info.kind === 'sideBooster';
-      b.model = buildModel(parts, exhausts, this.pipeline.depth, booster, b.recoverable);
+      const strapOnsReturn = (this.run?.mission.sideRecovery?.length ?? 0) > 0;
+      b.model = buildModel(parts, exhausts, this.pipeline.depth, booster, b.recoverable, strapOnsReturn);
       b.root.add(b.model.group);
       b.shape = shape;
     }
@@ -663,7 +664,7 @@ export class World {
       b.dot.visible = small && !occluded;
       projected.copy(b.position).project(camera);
       const onScreen = projected.z < 1 && Math.abs(projected.x) <= 1.05 && Math.abs(projected.y) <= 1.05;
-      const named = b.info.kind === 'upper' || b.info.kind === 'booster' || b.info.id === selected;
+      const named = b.info.kind === 'upper' || b.info.kind === 'booster' || b.recoverable || b.info.id === selected;
       const x = ((projected.x + 1) / 2) * width;
       const y = ((1 - projected.y) / 2) * height;
       const clear = placed.every(([px, py]) => Math.abs(px - x) > 140 || Math.abs(py - y) > 18);

@@ -11,7 +11,16 @@ import type {
   Sounding,
   VehicleSpec,
 } from '../sim/types.ts';
-import { type Designs, keep, loadDesigns, remove, saveDesigns, withPayload, withVehicle } from './designs.ts';
+import {
+  type Designs,
+  keep,
+  loadDesigns,
+  remove,
+  saveDesigns,
+  recoveryFor,
+  withPayload,
+  withVehicle,
+} from './designs.ts';
 
 export type CameraMode = 'follow' | 'ground' | 'earth';
 
@@ -153,7 +162,7 @@ export const useStore = create<Store>((set, get) => ({
     let next = draft;
     if (draft.vehicle.id === id) {
       const vehicle = preset.vehicle;
-      next = { ...next, vehicle, recovery: vehicle.boosterDescentDrag ? (preset.recovery ?? null) : null };
+      next = { ...next, vehicle, ...recoveryFor(vehicle, preset) };
     }
     if (draft.payload.id === id) next = { ...next, payload: preset.payload };
     set({ designs: kept, draft: next });

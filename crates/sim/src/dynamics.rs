@@ -90,6 +90,8 @@ pub struct Command {
     pub steering: Steering,
     /// Aerodynamic control acceleration (grid fins, lift), inertial, m/s^2.
     pub aero_accel: DVec3,
+    /// Throttle of liquid strap-ons, 0 once they've shut down; solids ignore it.
+    pub strap_throttle: f64,
 }
 
 impl Command {
@@ -99,6 +101,7 @@ impl Command {
             engines: 0,
             steering,
             aero_accel: DVec3::ZERO,
+            strap_throttle: 1.0,
         }
     }
 
@@ -108,16 +111,20 @@ impl Command {
             engines,
             steering,
             aero_accel: DVec3::ZERO,
+            strap_throttle: 1.0,
         }
     }
 }
 
-/// Strap-on boosters burning alongside the core: they can't throttle and follow their thrust
-/// curve, indexed by how much of their propellant is gone.
+/// Strap-on boosters burning alongside the core. Solids can't throttle and follow their thrust
+/// curve, indexed by how much of their propellant is gone; liquids run at the command's
+/// `strap_throttle`.
 #[derive(Clone, Debug)]
 pub struct StrapOns {
     pub engine: EngineSpec,
+    /// Engines on all the boosters together.
     pub count: u32,
+    pub liquid: bool,
     /// Propellant of all boosters at ignition, kg.
     pub propellant: f64,
     pub curve: BurnCurve,
@@ -128,11 +135,20 @@ pub struct StrapOns {
 }
 
 impl StrapOns {
-    pub fn level(&self, aux: f64) -> f64 {
+    /// Thrust as a share of rated with `aux` kg left, at the strap-on throttle `throttle`.
+    pub fn level(&self, aux: f64, throttle: f64) -> f64 {
         if aux <= 0.0 {
             return 0.0;
         }
+        if self.liquid {
+            return throttle;
+        }
         self.curve.level(1.0 - aux / self.propellant)
+    }
+
+    /// Propellant they burn at `level`, kg/s.
+    pub fn mass_flow(&self, level: f64) -> f64 {
+        self.engine.mass_flow() * level * self.count as f64
     }
 }
 
@@ -260,12 +276,11 @@ pub fn evaluate(env: &Environment, cfg: &BodyConfig, cmd: &Command, t: f64, s: &
     let mut aux_flow = 0.0;
     let mut strap_on = 0.0;
     if let Some(so) = &cfg.strap_ons {
-        let level = so.level(s.aux);
+        let level = so.level(s.aux, cmd.strap_throttle);
         if level > 0.0 {
             strap_on = level;
-            let n = so.count as f64;
-            thrust += so.engine.thrust(level, atm.pressure) * n * so.axial;
-            aux_flow = so.engine.mass_flow() * level * n;
+            thrust += so.engine.thrust(level, atm.pressure) * so.count as f64 * so.axial;
+            aux_flow = so.mass_flow(level);
         }
     }
 
@@ -340,6 +355,20 @@ pub fn step_to_depletion(cfg: &BodyConfig, cmd: &Command, s: &State, h: f64, res
         return (h, false);
     }
     let left = (s.prop - reserve).max(0.0) / mdot;
+    if left <= h { (left, true) } else { (h, false) }
+}
+
+/// A step that ends exactly when liquid strap-ons are down to `reserve`, if they would be within
+/// `h`; solids, which can't be shut down, burn on.
+pub fn step_to_strap_cutoff(cfg: &BodyConfig, cmd: &Command, s: &State, h: f64, reserve: f64) -> (f64, bool) {
+    let Some(so) = cfg.strap_ons.as_ref().filter(|so| so.liquid) else {
+        return (h, false);
+    };
+    let mdot = so.mass_flow(so.level(s.aux, cmd.strap_throttle));
+    if mdot <= 0.0 {
+        return (h, false);
+    }
+    let left = (s.aux - reserve).max(0.0) / mdot;
     if left <= h { (left, true) } else { (h, false) }
 }
 

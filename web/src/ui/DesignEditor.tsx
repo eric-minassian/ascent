@@ -234,7 +234,7 @@ function StrapOnFields({
       <FieldGroup className="gap-3">
         <div className="grid grid-cols-2 gap-3">
           <Field>
-            <FieldLabel htmlFor={id}>Motor</FieldLabel>
+            <FieldLabel htmlFor={id}>Booster</FieldLabel>
             <NativeSelect
               id={id}
               size="compact"

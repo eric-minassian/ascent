@@ -28,8 +28,12 @@ const MARKED = new Set([
   'entryBurn',
   'landingBurn',
   'boostback',
+  'beco',
   'sideBoosterSep',
 ]);
+
+/** Bodies whose touchdowns are marked: boosters flown back. */
+const LANDERS = new Set(['booster', 'sideBooster']);
 
 export function Timeline() {
   const run = useStore((s) => s.run);
@@ -57,7 +61,7 @@ export function Timeline() {
   }, []);
 
   const ticks = (run?.events ?? []).filter(
-    (e) => MARKED.has(e.kind) && (e.kind !== 'landing' || run?.bodies[e.body]?.kind === 'booster'),
+    (e) => MARKED.has(e.kind) && (e.kind !== 'landing' || LANDERS.has(run?.bodies[e.body]?.kind ?? '')),
   );
   const atEnd = time >= end;
 

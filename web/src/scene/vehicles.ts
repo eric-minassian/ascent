@@ -147,6 +147,8 @@ interface StageOptions {
   booster: boolean;
   /** Landing legs and grid fins, for a booster flown back. */
   recoverable: boolean;
+  /** The black interstage at a first stage's top; a side booster has its nose cone there. */
+  interstage: boolean;
   exhaust: Exhaust | undefined;
   /** Where the plumes go, for the stage that's firing. */
   exits: NozzleExit[] | null;
@@ -161,10 +163,12 @@ function stageMesh(part: Part, options: StageOptions, legs: THREE.Object3D[]): T
   body.position.y = part.length / 2;
   g.add(body);
   if (options.booster) {
-    const bandLength = Math.min(6.5, part.length * 0.14);
-    const band = new THREE.Mesh(new THREE.CylinderGeometry(r * 1.002, r * 1.002, bandLength, 40), black);
-    band.position.y = part.length - bandLength / 2;
-    g.add(band);
+    const bandLength = options.interstage ? Math.min(6.5, part.length * 0.14) : 0;
+    if (options.interstage) {
+      const band = new THREE.Mesh(new THREE.CylinderGeometry(r * 1.002, r * 1.002, bandLength, 40), black);
+      band.position.y = part.length - bandLength / 2;
+      g.add(band);
+    }
     const sooty = new THREE.Mesh(new THREE.CylinderGeometry(r * 1.001, r * 1.001, part.length * 0.12, 40), soot);
     sooty.position.y = part.length * 0.06;
     g.add(sooty);
@@ -193,27 +197,44 @@ function stageMesh(part: Part, options: StageOptions, legs: THREE.Object3D[]): T
   return g;
 }
 
-/** Strap-ons round the core (or one on its own), each on its nozzle; `exits` collects those. */
+/**
+ * Strap-ons round the core (or one on its own); `exits` collects where their plumes hang. A solid
+ * is a tube on one nozzle; a liquid booster is a first stage of its own under a nose cone, its
+ * engine cluster under it and, built to fly back, its legs (into `legs`) and grid fins.
+ */
 function sideBoosters(
   part: Part,
   coreRadius: number | null,
   exhaust: Exhaust | undefined,
   exits: NozzleExit[] | null,
+  recoverable: boolean,
+  skirts: SkirtSlot[],
+  legs: THREE.Object3D[],
 ): THREE.Group {
   const g = new THREE.Group();
   const r = part.diameter / 2;
   for (let i = 0; i < part.count; i++) {
     const a = (i / part.count) * Math.PI * 2;
     const b = new THREE.Group();
-    const tube = new THREE.Mesh(new THREE.CylinderGeometry(r, r, part.length * 0.9, 24), white);
-    tube.position.y = part.length * 0.45;
-    const nose = new THREE.Mesh(new THREE.ConeGeometry(r, part.length * 0.1, 24), white);
-    nose.position.y = part.length * 0.95;
-    b.add(tube, nose);
-    const { mesh, height } = nozzle(bellOf(exhaust, r * 0.8), null);
-    mesh.position.y = -height;
-    b.add(mesh);
-    if (exits) exits.push({ anchor: exitAt(b, 0, -height, 0), index: i });
+    if (part.engines > 1) {
+      // Falcon Heavy's are Falcon 9 first stages under an ogive about 1.5 diameters long.
+      const noseLength = Math.min(part.diameter * 1.5, part.length * 0.2);
+      const body = { ...part, length: part.length - noseLength, count: 1 };
+      b.add(stageMesh(body, { booster: true, recoverable, interstage: false, exhaust, exits, skirts }, legs));
+      const nose = new THREE.Mesh(ogive(r, noseLength), white);
+      nose.position.y = body.length;
+      b.add(nose);
+    } else {
+      const tube = new THREE.Mesh(new THREE.CylinderGeometry(r, r, part.length * 0.9, 24), white);
+      tube.position.y = part.length * 0.45;
+      const nose = new THREE.Mesh(new THREE.ConeGeometry(r, part.length * 0.1, 24), white);
+      nose.position.y = part.length * 0.95;
+      b.add(tube, nose);
+      const { mesh, height } = nozzle(bellOf(exhaust, r * 0.8), null);
+      mesh.position.y = -height;
+      b.add(mesh);
+      if (exits) exits.push({ anchor: exitAt(b, 0, -height, 0), index: i });
+    }
     // A detached booster flies on its own, centred on its own axis.
     if (coreRadius !== null) b.position.set(Math.cos(a) * (coreRadius + r), 0, Math.sin(a) * (coreRadius + r));
     g.add(b);
@@ -296,10 +317,12 @@ function capsule(part: Part): THREE.Group {
 export interface PlumeSlot {
   plume: Plume;
   source: 'core' | 'strapOn';
-  /** Which of the core's nozzles, or −1 for the cluster as one. */
+  /** Which of the core's nozzles, or −1 for a cluster as one. */
   index: number;
-  /** Nozzles on each of the core's engines. */
+  /** Nozzles on each engine. */
   chambers: number;
+  /** Engines on the part it hangs from: a strap-on's whole cluster feeds its plume. */
+  engines: number;
 }
 
 /** A stage's nozzle skirts and the exhaust (an index into the run's) whose wall record lights them. */
@@ -321,8 +344,9 @@ export interface VehicleModel {
 
 /**
  * Builds the model for a body's parts at one point in its flight. `booster` marks a body that is a
- * first stage on its own; `recoverable` adds legs and grid fins to it. Its plumes are those of the
- * lowest stage (the one that fires) and of any strap-ons, drawn against the scene's `depth`.
+ * first stage (or strap-on) on its own; `recoverable` adds legs and grid fins to it, and
+ * `strapOnsReturn` to the strap-ons on a stack. Its plumes are those of the lowest stage (the one
+ * that fires) and of any strap-ons, drawn against the scene's `depth`.
  */
 export function buildModel(
   parts: Part[],
@@ -330,6 +354,7 @@ export function buildModel(
   depth: DepthUniforms,
   booster: boolean,
   recoverable: boolean,
+  strapOnsReturn: boolean,
 ): VehicleModel {
   const group = new THREE.Group();
   const legs: THREE.Object3D[] = [];
@@ -349,7 +374,7 @@ export function buildModel(
       case 'sideBoosters': {
         // Attached, they fire alongside the core; dropped, one flies alone as its own core.
         const exits: NozzleExit[] = [];
-        group.add(sideBoosters(part, coreRadius, exhaustOf(part), exits));
+        group.add(sideBoosters(part, coreRadius, exhaustOf(part), exits, strapOnsReturn, skirts, legs));
         take(exits, coreRadius === null ? 'core' : 'strapOn', part);
         if (coreRadius === null) {
           y = part.length;
@@ -366,6 +391,7 @@ export function buildModel(
           {
             booster: isBooster,
             recoverable: isBooster && recoverable,
+            interstage: true,
             exhaust: exhaustOf(part),
             exits: stageIndex === 0 ? exits : null,
             skirts,
@@ -431,7 +457,7 @@ export function buildModel(
     if (!exhaust) continue;
     const plume = new Plume(exhaust, part.propellant ?? (source === 'strapOn' ? 'solid' : 'kerolox'), depth);
     exit.anchor.add(plume.mesh);
-    plumes.push({ plume, source, index: exit.index, chambers: exhaust.chambers });
+    plumes.push({ plume, source, index: exit.index, chambers: exhaust.chambers, engines: Math.max(1, part.engines) });
   }
   return { group, plumes, skirts, legs, length: Math.max(y, 1), radius };
 }

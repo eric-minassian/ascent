@@ -155,6 +155,9 @@ pub struct BoosterRecovery {
     pub target: LandingTarget,
     /// First-stage propellant kept at cutoff for the recovery burns, kg.
     pub reserve_kg: f64,
+    /// Separation to the end of the turn engines-first, when the boostback can light, s.
+    #[serde(default = "flip_time")]
+    pub flip_time: f64,
     #[serde(default = "three")]
     pub boostback_engines: u32,
     /// Boostback thrust direction above the local horizontal, deg.
@@ -201,6 +204,11 @@ impl BoosterRecovery {
 
 fn three() -> u32 {
     3
+}
+
+/// SpaceX's 2026 Falcon 9 timelines light the boostback 13 s after stage separation.
+fn flip_time() -> f64 {
+    13.0
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -275,6 +283,9 @@ pub struct MissionSpec {
     pub orbit: TargetOrbit,
     #[serde(default)]
     pub recovery: Option<BoosterRecovery>,
+    /// How each liquid strap-on comes back, in order; any without one is expended.
+    #[serde(default)]
+    pub side_recovery: Vec<BoosterRecovery>,
     /// Upper-stage burns after the first cutoff and before deployment, in order.
     #[serde(default)]
     pub burns: Vec<BurnPlan>,

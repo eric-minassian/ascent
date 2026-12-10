@@ -6,7 +6,7 @@ import { Download, Upload } from 'lucide-react';
 import { useId, useRef, useState } from 'react';
 import { utcDateTime } from '../sim/format.ts';
 import type { MissionSpec } from '../sim/types.ts';
-import { adopt, fileName, parseMission } from '../state/designs.ts';
+import { adopt, fileName, parseMission, recoveryFor } from '../state/designs.ts';
 import { useStore } from '../state/store.ts';
 import { DraftForm, NumberField } from './fields.tsx';
 
@@ -74,6 +74,7 @@ export function MissionEditor() {
     atmosphere: useId(),
     direction: useId(),
     recovery: useId(),
+    sideRecovery: useId(),
   };
   if (!catalog || !draft) return null;
 
@@ -86,6 +87,9 @@ export function MissionEditor() {
   const preset = catalog.missions.find((m) => m.id === draft.id);
   // Only boosters built to fly back (grid fins, restartable engines, legs) can land.
   const reusable = draft.vehicle.boosterDescentDrag != null;
+  const sideBoosters = draft.vehicle.sideBoosters ?? null;
+  const sidesReusable = sideBoosters?.descentDrag != null;
+  const sidesReturn = (draft.sideRecovery?.length ?? 0) > 0;
   // A balloon sounding describes the air over its own launch site only.
   const sounding = draft.weather ?? (preset?.site.id === draft.site.id ? preset.weather : null) ?? null;
   const vehicles = [...catalog.vehicles, ...designs.vehicles, draft.vehicle];
@@ -126,7 +130,7 @@ export function MissionEditor() {
                 value={draft.vehicle.id}
                 onChange={(e) => {
                   const vehicle = vehicles.find((v) => v.id === e.target.value);
-                  if (vehicle) update({ vehicle, recovery: vehicle.boosterDescentDrag ? draft.recovery : null });
+                  if (vehicle) update({ vehicle, ...recoveryFor(vehicle, draft) });
                 }}
               >
                 <Choices catalog={catalog.vehicles} designs={designs.vehicles} current={draft.vehicle} />
@@ -317,6 +321,30 @@ export function MissionEditor() {
                   update({ recovery: { ...recovery, target: { ...ship, downrangeKm: km > 0 ? km : null } } })
                 }
               />
+            )}
+            {sideBoosters && (
+              <Field>
+                <FieldLabel htmlFor={ids.sideRecovery}>Side boosters</FieldLabel>
+                <NativeSelect
+                  id={ids.sideRecovery}
+                  size="compact"
+                  value={sidesReturn ? 'return' : 'expend'}
+                  disabled={!sidesReusable}
+                  onChange={(e) => {
+                    const flown =
+                      [preset, current, ...catalog.missions].find(
+                        (m) => m && (m.sideRecovery?.length ?? 0) >= sideBoosters.count,
+                      )?.sideRecovery ?? [];
+                    update({
+                      sideRecovery: e.target.value === 'expend' ? [] : flown.slice(0, sideBoosters.count),
+                    });
+                  }}
+                >
+                  <NativeSelectOption value="return">Return to launch site</NativeSelectOption>
+                  <NativeSelectOption value="expend">Expend</NativeSelectOption>
+                </NativeSelect>
+                {!sidesReusable && <FieldDescription>{draft.vehicle.name} expends its side boosters.</FieldDescription>}
+              </Field>
             )}
           </FieldGroup>
         </FieldSet>

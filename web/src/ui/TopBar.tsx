@@ -8,7 +8,7 @@ import { type CameraMode, useStore } from '../state/store.ts';
 const GROUPS: { kind: BodyKind; label: string }[] = [
   { kind: 'upper', label: 'Vehicle' },
   { kind: 'booster', label: 'Booster' },
-  { kind: 'sideBooster', label: 'Strap-on boosters' },
+  { kind: 'sideBooster', label: 'Side boosters' },
   { kind: 'fairing', label: 'Fairing' },
   { kind: 'payload', label: 'Payloads' },
 ];
