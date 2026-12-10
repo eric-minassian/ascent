@@ -92,6 +92,8 @@ export interface FlightProfile {
   fairingHeatingLimit: number;
   fairingAfterIgnition?: number;
   separationDv: number;
+  /** How long the first stage's engines run held down on the pad before release, s. */
+  holdDown?: number;
 }
 
 export interface VehicleSpec {
@@ -138,6 +140,37 @@ export interface LaunchSite {
   lat: number;
   lon: number;
   alt: number;
+  /** How the pad takes the exhaust; a flat deck without deluge when not given. */
+  pad?: Pad;
+}
+
+/** A pad's flame trench and sound-suppression water (crates/sim `Pad`). */
+export interface Pad {
+  /** Width of the opening under the engines, m; null on a flat deck. */
+  opening?: number | null;
+  /** From the engines' exits down to the deflector, m. */
+  depth?: number;
+  exits?: TrenchExit[];
+  water?: Water[];
+}
+
+export interface TrenchExit {
+  /** Direction the exhaust leaves along, deg from true north. */
+  azimuthDeg: number;
+  /** From the vehicle's axis to the exit, m. */
+  distance: number;
+  width: number;
+  height: number;
+  /** Share of the trench's exhaust that leaves this way. */
+  share: number;
+}
+
+/** Deluge water, kg/s, into the trench or over the deck, from `start` to `end` s from liftoff. */
+export interface Water {
+  into: 'trench' | 'deck';
+  rate: number;
+  start: number;
+  end: number;
 }
 
 export interface TargetOrbit {
@@ -304,6 +337,21 @@ export interface RunInfo {
   exhausts: Exhaust[];
   fields: string[];
   duration: number;
+  /** The ground cloud's layout (its samples are `SimRun.cloud`). */
+  cloud: CloudInfo;
+}
+
+/** The exhaust cloud's record: `lumps` capsules with `fields` each, at each of `times` (s from liftoff). */
+export interface CloudInfo {
+  lumps: number;
+  fields: string[];
+  times: number[];
+  /**
+   * How far behind the stack's engines the exhaust is still a jet, m, at `jetTimes`: to where the
+   * column begins, or to the ground while it reaches it.
+   */
+  jetTimes: number[];
+  jet: number[];
 }
 
 export type PartKind = 'stage' | 'fairing' | 'payload' | 'sideBoosters' | 'fairingHalf' | 'satellite' | 'capsule';
@@ -458,6 +506,8 @@ export interface SimRun {
   tracks: Float64Array[];
   /** Each body's skirt temperatures: rows of time, exhaust index, then each station's K. */
   walls: Float32Array[];
+  /** The exhaust cloud, sample by sample and lump by lump (see `RunInfo.cloud`). */
+  cloud: Float32Array;
   events: SimEvent[];
   summary: Summary;
   /** Wall-clock time the simulation took, ms. */

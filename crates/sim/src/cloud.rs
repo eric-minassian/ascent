@@ -608,7 +608,7 @@ struct Lump {
 }
 
 /// Fields of each lump in a sample of the record.
-pub const CLOUD_FIELDS: [&str; 12] = [
+pub const CLOUD_FIELDS: [&str; 13] = [
     "headX",
     "headY",
     "headZ",
@@ -621,18 +621,25 @@ pub const CLOUD_FIELDS: [&str; 12] = [
     "alumina",
     "soot",
     "temperature",
+    "column",
 ];
 const STRIDE: usize = CLOUD_FIELDS.len();
 
 /// The cloud over time: every lump at every sample. Positions east, north and up from the pad (m);
-/// the extinction coefficients of the condensate and of the deluge's drops (m⁻¹); alumina and
-/// soot, kg/m³; temperature, K. A lump not yet released, or gone, has radius 0.
+/// what the lump holds of its parcel, shared among the parcel's lumps by their volumes: the
+/// extinction cross-sections of the condensate and of the deluge's drops (m², extinction
+/// coefficient times volume), and alumina and soot (kg); the parcel's temperature, K; 1 while the
+/// parcel is a slice of the column, else 0. A lump not yet released has radius 0.
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudInfo {
     pub lumps: usize,
     pub fields: Vec<&'static str>,
     pub times: Vec<f64>,
+    /// How far behind the engines' exits the exhaust is still a jet, m, at `jet_times` (s from
+    /// liftoff): to where it gives out and the column begins, or to the ground while it reaches it.
+    pub jet_times: Vec<f64>,
+    pub jet: Vec<f64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -771,6 +778,22 @@ impl Source<'_> {
         let heat = flow * q.heat * (1.0 - self.radiated);
         let buoyancy = G0 * heat / (a.density * CP_AIR * a.temperature);
         PENETRATION * morton_length(thrust, buoyancy, a.density)
+    }
+
+    /// How far behind the exits the exhaust of `f` is still a jet, m: to where it stops
+    /// penetrating, as `release` leaves the column there, or to the ground before that.
+    fn reach(&self, f: &Firing) -> f64 {
+        let (flow, q) = mixed_products(&f.flows);
+        let height = f.position.z.max(0.0);
+        if flow <= 0.0 || f.thrust <= 0.0 || height >= COLUMN_TOP {
+            return 0.0;
+        }
+        let ground = if f.axis.z > 1e-3 {
+            height / f.axis.z
+        } else {
+            f64::INFINITY
+        };
+        self.penetration(flow, &q, f.thrust, height).min(ground)
     }
 
     /// The bodies the exhaust of `f` over `dt` seconds makes, with the deluge water `trench` and
@@ -979,6 +1002,8 @@ fn run(
             lumps: n,
             fields: CLOUD_FIELDS.to_vec(),
             times,
+            jet_times: firings.iter().map(|f| f.t).collect(),
+            jet: firings.iter().map(|f| source.reach(f)).collect(),
         },
         data: flat,
     }
@@ -1209,6 +1234,17 @@ fn condensate_extinction(b: &Body, a: &Ambient) -> f64 {
 }
 
 fn sample(air: &Air, bodies: &[Option<Body>], lumps: &[Lump], t: f64) -> Vec<[f32; STRIDE]> {
+    let placed: Vec<Option<(DVec3, DVec3, f64)>> = lumps
+        .iter()
+        .map(|l| bodies[l.body].as_ref().map(|b| place(l, b, t)))
+        .collect();
+    // The volume each parcel's lumps fill between them, to share out what it holds.
+    let mut filled = vec![0.0; bodies.len()];
+    for (l, p) in lumps.iter().zip(&placed) {
+        if let Some((head, tail, r)) = p {
+            filled[l.body] += capsule_volume(*head, *tail, *r);
+        }
+    }
     let state: Vec<Option<(f64, f64)>> = bodies
         .iter()
         .map(|b| {
@@ -1216,22 +1252,23 @@ fn sample(air: &Air, bodies: &[Option<Body>], lumps: &[Lump], t: f64) -> Vec<[f3
                 let a = air.at(b.position.z);
                 let r = b.spray_radius();
                 let spray = if r > 0.0 {
-                    0.75 * EXTINCTION_EFFICIENCY * b.parcel.spray / (WATER_DENSITY * r) / b.thermo.volume
+                    0.75 * EXTINCTION_EFFICIENCY * b.parcel.spray / (WATER_DENSITY * r)
                 } else {
                     0.0
                 };
-                (condensate_extinction(&b, &a), spray)
+                (condensate_extinction(&b, &a) * b.thermo.volume, spray)
             })
         })
         .collect();
     lumps
         .iter()
-        .map(|l| {
-            let (Some(b), Some((condensate, spray))) = (bodies[l.body], state[l.body]) else {
+        .zip(&placed)
+        .map(|(l, p)| {
+            let (Some(b), Some((condensate, spray)), Some((head, tail, r))) = (bodies[l.body], state[l.body], *p)
+            else {
                 return [0.0; STRIDE];
             };
-            let (head, tail, r) = place(l, &b, t);
-            let v = b.thermo.volume;
+            let share = capsule_volume(head, tail, r) / filled[l.body];
             [
                 head.x as f32,
                 head.y as f32,
@@ -1240,14 +1277,23 @@ fn sample(air: &Air, bodies: &[Option<Body>], lumps: &[Lump], t: f64) -> Vec<[f3
                 tail.y as f32,
                 tail.z as f32,
                 r as f32,
-                condensate as f32,
-                spray as f32,
-                (b.parcel.alumina / v) as f32,
-                (b.parcel.soot / v) as f32,
+                (condensate * share) as f32,
+                (spray * share) as f32,
+                (b.parcel.alumina * share) as f32,
+                (b.parcel.soot * share) as f32,
                 b.thermo.temperature as f32,
+                if matches!(b.kind, Kind::Column { .. }) {
+                    1.0
+                } else {
+                    0.0
+                },
             ]
         })
         .collect()
+}
+
+fn capsule_volume(head: DVec3, tail: DVec3, r: f64) -> f64 {
+    PI * r * r * (head.distance(tail) + 4.0 / 3.0 * r)
 }
 
 #[cfg(test)]
@@ -1419,6 +1465,31 @@ mod tests {
         assert!((1_300.0..3_500.0).contains(&top), "{report}");
         assert!((400.0..1_000.0).contains(&base), "{report}");
         assert!((180.0..480.0).contains(&settled), "{report}");
+    }
+
+    #[test]
+    fn the_jet_runs_into_the_ground_then_gives_out_in_the_air() {
+        let (pad, firings, radiated) = shuttle();
+        let record = run(&florida_afternoon(), &pad, 0.0, &firings, radiated, &mut |_, _, _| {});
+        let info = &record.info;
+        assert_eq!(info.jet_times.len(), firings.len());
+        assert_eq!(info.jet.len(), firings.len());
+        // On the pad the exhaust runs into the ground just below the exits.
+        let on_pad = firings.iter().position(|f| f.t >= 0.0).expect("lifts off");
+        let height = firings[on_pad].position.z;
+        assert!(
+            (info.jet[on_pad] - height).abs() < 1e-9,
+            "{} m from {height} m up",
+            info.jet[on_pad]
+        );
+        // At the top it gives out in the air, where the column starts.
+        let (last, f) = (firings.len() - 1, &firings[firings.len() - 1]);
+        let ground = f.position.z / f.axis.z;
+        assert!(
+            info.jet[last] > 0.0 && info.jet[last] < ground,
+            "{} m with the ground {ground} m off",
+            info.jet[last]
+        );
     }
 
     #[test]

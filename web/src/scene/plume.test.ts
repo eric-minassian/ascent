@@ -40,6 +40,7 @@ function input(nozzles: number, altitude: number): PlumeInput {
     nozzles,
     level: 1,
     altitude,
+    reach: 0,
     seen: new THREE.Vector3(1e-4, 1e-4, 1e-4),
     sunlight: new THREE.Vector3(1e5, 1e5, 1e5),
     skylight: new THREE.Vector3(1e4, 1e4, 1e4),
@@ -110,6 +111,16 @@ describe('plume', () => {
     expect(plume.update(input(0, 0), air, new THREE.PerspectiveCamera())).toBe(false);
     expect(plume.mesh.visible).toBe(false);
     expect(plume.mesh.layers.isEnabled(LAYER_GLOW)).toBe(true);
+  });
+
+  it('draws the jet out as far as the simulator follows it', () => {
+    const { plume, uniforms } = mounted(exhaust());
+    const drawn = (reach: number) => {
+      plume.update({ ...input(9, 0), reach }, air, new THREE.PerspectiveCamera());
+      return Number(uniforms.boxLength?.value) * Number(uniforms.exitRadius?.value);
+    };
+    expect(drawn(0)).toBeLessThan(400);
+    expect(drawn(400)).toBeGreaterThan(400);
   });
 
   it('draws a cluster as one jet of the nozzles’ combined exit', () => {

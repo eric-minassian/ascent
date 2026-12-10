@@ -22,7 +22,15 @@ export interface SkyTablesMessage {
 
 export type WorkerResponse =
   | { id: number; type: 'catalog'; catalog: string }
-  | { id: number; type: 'simulate'; result: string; tracks: Float64Array[]; walls: Float32Array[]; elapsedMs: number }
+  | {
+      id: number;
+      type: 'simulate';
+      result: string;
+      tracks: Float64Array[];
+      walls: Float32Array[];
+      cloud: Float32Array;
+      elapsedMs: number;
+    }
   | { id: number; type: 'sky'; sky: SkyTablesMessage }
   | { id: number; type: 'design'; design: string }
   | { id: number; type: 'error'; message: string };
@@ -52,7 +60,7 @@ function sky(weather: Sounding | null): SkyTablesMessage {
 }
 
 function transfers(response: WorkerResponse): Transferable[] {
-  if (response.type === 'simulate') return [...response.tracks, ...response.walls].map((t) => t.buffer);
+  if (response.type === 'simulate') return [...response.tracks, ...response.walls, response.cloud].map((t) => t.buffer);
   if (response.type === 'sky') {
     const s = response.sky;
     return [s.transmittance, s.multipleScattering, s.irradiance, s.density, s.pressure, s.blackbody].map(
@@ -86,6 +94,7 @@ function run(request: WorkerRequest): WorkerResponse {
       result: result.resultJson(),
       tracks,
       walls,
+      cloud: result.cloud(),
       elapsedMs: performance.now() - started,
     };
   } finally {

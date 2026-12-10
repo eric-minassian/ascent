@@ -2862,7 +2862,7 @@ mod tests {
     }
 
     /// A cloud that's all there, stays over the range, and is white with the deluge's spray and
-    /// steam at liftoff.
+    /// steam at liftoff: some lump low down that light gets less than two-thirds through.
     fn leaves_a_ground_cloud(m: &MissionSpec, r: &SimResult) {
         let c = &r.info.cloud;
         let n = cloud::CLOUD_FIELDS.len();
@@ -2877,7 +2877,9 @@ mod tests {
                 }
                 assert!(l[2].max(l[5]) < 30_000.0, "{} lump at {} m", m.id, l[2]);
                 assert!(l[0].hypot(l[1]) < 100_000.0, "{} lump {} m out", m.id, l[0].hypot(l[1]));
-                white |= t < 30.0 && l[7] + l[8] > 2e-3 && l[2] < 1_000.0;
+                // Optical depth through the lump: its extinction cross-section over its silhouette.
+                let depth = (l[7] + l[8]) / (std::f32::consts::PI * l[6] * l[6]);
+                white |= t < 30.0 && depth > 0.5 && l[2] < 1_000.0;
             }
         }
         assert!(white, "{} is white at liftoff", m.id);

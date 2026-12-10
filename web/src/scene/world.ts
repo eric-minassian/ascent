@@ -2,12 +2,14 @@
 // and marker, the ground objects and the camera, drawn in the Earth-fixed frame at the store's
 // playback time and lit by the Sun and Moon through the flight's own air.
 import * as THREE from 'three';
+import { CloudTrack } from '../sim/cloud.ts';
 import { eciToEcef, R_EQ } from '../sim/geo.ts';
 import { Track, type Vec3 } from '../sim/track.ts';
 import { type BodyInfo, type BodyKind, PAD_ABORT, type SimRun, type SkyData } from '../sim/types.ts';
 import { WallRecord } from '../sim/wall.ts';
 import { activeBody, type CameraMode } from '../state/store.ts';
 import { CameraRig } from './camera.ts';
+import { ExhaustCloud } from './cloud.ts';
 import { disposeGeometries, disposeMaterial } from './dispose.ts';
 import { DEFAULT_SEA_WIND, Earth } from './earth.ts';
 import type { PlumeInput } from './plume.ts';
@@ -125,6 +127,8 @@ export class World {
   private readonly renderer: THREE.WebGLRenderer;
   private readonly scene = new THREE.Scene();
   private readonly pipeline: Pipeline;
+  private readonly cloud: ExhaustCloud;
+  private cloudTrack: CloudTrack | null = null;
   /** The camera's exposure, shared by every material that draws light of its own. */
   private readonly exposure: THREE.IUniform<number> = { value: 1 };
   private readonly earth: Earth;
@@ -186,6 +190,7 @@ export class World {
     this.renderer.domElement.style.touchAction = 'none';
     this.renderer.domElement.style.display = 'block';
     this.pipeline = new Pipeline(this.renderer);
+    this.cloud = new ExhaustCloud(this.renderer, this.pipeline.depth);
     this.earth = new Earth(this.renderer, this.exposure);
     this.stars = new Stars(this.exposure);
     this.moon = new Moon(this.exposure);
@@ -207,6 +212,7 @@ export class World {
       this.moonLight,
       this.moonLight.target,
       this.ring.line,
+      this.cloud.group,
     );
     this.rig = new CameraRig(this.renderer.domElement);
   }
@@ -295,8 +301,12 @@ export class World {
     const stack = run.bodies[0]?.shapes[0]?.parts ?? [];
     const stackLength = stack.filter((p) => p.kind !== 'sideBoosters').reduce((sum, p) => sum + p.length, 0);
     const coreRadius = (stack.find((p) => p.kind === 'stage')?.diameter ?? 3.7) / 2;
-    const pad = createPad(coreRadius, stackLength);
-    placeOnSurface(pad, run.mission.site.lat, run.mission.site.lon, run.mission.site.alt);
+    const launch = run.mission.site;
+    const pad = createPad(coreRadius, stackLength, launch.pad);
+    placeOnSurface(pad, launch.lat, launch.lon, launch.alt);
+    this.cloudTrack = new CloudTrack(run.info.cloud, run.cloud);
+    this.cloud.setTrack(this.cloudTrack);
+    placeOnSurface(this.cloud.group, launch.lat, launch.lon, launch.alt);
     this.ground.push(pad);
     this.earth.addPatch(run.mission.site.lat, run.mission.site.lon, 250_000);
     const landing = run.summary.landing;
@@ -363,6 +373,8 @@ export class World {
       this.scene.remove(g);
     }
     this.ground = [];
+    this.cloudTrack = null;
+    this.cloud.setTrack(null);
     this.earth.clearPatches();
   }
 
@@ -446,7 +458,9 @@ export class World {
       this.scene.environment = this.environment.update(dt, followed.centre, s.sun, exposure);
       this.scene.environmentIntensity = exposure / this.environment.exposure;
     }
-    const glow = this.updatePlumes(camera, exposure);
+    const plumes = this.updatePlumes(camera, exposure, time);
+    const cloud = this.cloud.update({ time, camera, air, sun: s.sun, exposure });
+    const glow = plumes || cloud;
     this.updateSkirts(camera, exposure, time);
     this.stars.update(theta, camera, this.pipeline.renderHeight);
     this.updateMarkers(this.renderer.domElement.clientWidth, this.renderer.domElement.clientHeight, state.selected);
@@ -488,7 +502,7 @@ export class World {
    * The exhaust of every burning body, lit by the Sun and sky there and seen through the air
    * between it and the camera; whether any shows.
    */
-  private updatePlumes(camera: THREE.Camera, exposure: number): boolean {
+  private updatePlumes(camera: THREE.Camera, exposure: number, time: number): boolean {
     const air = this.air;
     if (!air) return false;
     const { seen, plumeSun, plumeSky } = this.scratch;
@@ -497,6 +511,7 @@ export class World {
       nozzles: 0,
       level: 0,
       altitude: 0,
+      reach: 0,
       seen,
       sunlight: plumeSun,
       skylight: plumeSky,
@@ -513,6 +528,8 @@ export class World {
       air.sunlightAt(b.centre, plumeSun);
       air.skylightAt(b.centre, plumeSky);
       input.altitude = b.altitude;
+      // The simulator follows the stack's exhaust down to the ground or the column.
+      input.reach = b === this.bodies[0] ? (this.cloudTrack?.jetAt(time) ?? 0) : 0;
       for (const slot of b.model.plumes) {
         const nozzles = b.engines * slot.chambers;
         if (slot.source === 'strapOn') {
@@ -669,6 +686,7 @@ export class World {
     this.stars.dispose();
     this.moon.dispose();
     this.environment.dispose();
+    this.cloud.dispose();
     this.pipeline.dispose();
     this.air?.dispose();
     this.ring.dispose();
