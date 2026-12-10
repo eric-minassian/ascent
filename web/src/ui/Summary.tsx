@@ -89,7 +89,7 @@ export function Summary() {
         <Item label="Liftoff mass">{mass(s.liftoffMass)}</Item>
         <Item label="Payload">{mass(s.payloadMass)}</Item>
         <Item label="Launch azimuth">{number(s.launchAzimuthDeg, 1)}°</Item>
-        <Item label="Pitch kick">{number(s.pitchKickDeg, 2)}°</Item>
+        {s.pitchKickDeg !== null && <Item label="Pitch kick">{number(s.pitchKickDeg, 2)}°</Item>}
         {s.maxQ && (
           <Item label="Max-Q">
             {number(s.maxQ.value / 1000, 1)} kPa at {shortTime(s.maxQ.t)}, {number(s.maxQ.altKm, 1)} km

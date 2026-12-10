@@ -2,7 +2,8 @@
 //! `Float64Array` per body track (see `ascent_sim::record::FIELDS` for the columns).
 
 use ascent_sim::atmosphere::{Atmosphere, Sounding};
-use ascent_sim::{MissionSpec, SimResult, catalog, optics};
+use ascent_sim::vehicle::{PayloadSpec, VehicleSpec};
+use ascent_sim::{MissionSpec, SimResult, catalog, design, optics};
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen(start)]
@@ -14,6 +15,21 @@ pub fn start() {
 #[wasm_bindgen(js_name = catalogJson)]
 pub fn catalog_json() -> String {
     serde_json::to_string(&catalog::catalog()).expect("catalog serializes")
+}
+
+/// A design on paper, as JSON `{ problem, performance }`: what's wrong with the vehicle and payload
+/// (given as JSON) if they can't fly together, otherwise the rocket equation through their burns.
+#[wasm_bindgen(js_name = designJson)]
+pub fn design_json(vehicle_json: &str, payload_json: &str) -> Result<String, JsError> {
+    let vehicle: VehicleSpec =
+        serde_json::from_str(vehicle_json).map_err(|e| JsError::new(&format!("Invalid vehicle: {e}")))?;
+    let payload: PayloadSpec =
+        serde_json::from_str(payload_json).map_err(|e| JsError::new(&format!("Invalid payload: {e}")))?;
+    let out = match design::check(&vehicle, &payload) {
+        Ok(()) => serde_json::json!({ "problem": null, "performance": design::performance(&vehicle, &payload) }),
+        Err(problem) => serde_json::json!({ "problem": problem, "performance": null }),
+    };
+    Ok(out.to_string())
 }
 
 #[wasm_bindgen]

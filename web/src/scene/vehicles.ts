@@ -3,6 +3,7 @@
 // nozzle, with the exhaust plume each fires.
 import * as THREE from 'three';
 import type { BodyInfo, Exhaust, Part } from '../sim/types.ts';
+import { engineLayout } from './layout.ts';
 import { Plume } from './plume.ts';
 import { SkirtGlow } from './skirt.ts';
 import type { DepthUniforms } from './sky/pipeline.ts';
@@ -94,25 +95,6 @@ function nozzle(bell: Bell, skirt: SkirtGlow | null): { mesh: THREE.Object3D; he
 
 function throatRadius(bell: Bell): number {
   return bell.exitRadius / Math.sqrt(Math.max(bell.expansion, 1.5));
-}
-
-/**
- * Nozzle positions on the base of a stage of radius `r`: one in the middle, or a ring (with one in
- * the middle past four), spaced so the bells don't overlap.
- */
-function engineLayout(n: number, r: number, exitRadius: number): [number, number][] {
-  if (n <= 1) return [[0, 0]];
-  const ring = n <= 4 ? n : n - 1;
-  const clear = exitRadius * 1.03;
-  const spaced = Math.max(clear / Math.sin(Math.PI / ring), ring < n ? 2 * clear : 0);
-  const radius = Math.max(n <= 4 ? r * 0.42 : r * 0.64, spaced);
-  const out: [number, number][] = [];
-  for (let i = 0; i < ring; i++) {
-    const a = (i / ring) * Math.PI * 2;
-    out.push([Math.cos(a) * radius, Math.sin(a) * radius]);
-  }
-  if (ring < n) out.push([0, 0]);
-  return out;
 }
 
 /** Where a nozzle's exit plane is, in its stage's frame; the plume hangs from it. */

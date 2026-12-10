@@ -252,7 +252,36 @@ export interface Catalog {
   vehicles: VehicleSpec[];
   payloads: PayloadSpec[];
   sites: LaunchSite[];
+  /** Every engine the vehicles fly, once each, to build vehicles from. */
+  engines: EngineSpec[];
+  /** Every strap-on motor the vehicles fly, once each. */
+  strapOns: SideBoosterSpec[];
 }
+
+/** One burn on paper. */
+export interface Burn {
+  name: string;
+  /** At full throttle, s. */
+  duration: number;
+  startMass: number;
+  endMass: number;
+  /** The rocket equation's velocity change in vacuum, m/s. */
+  deltaV: number;
+}
+
+/** What a design can do before it flies (`ascent_sim::design::Performance`). */
+export interface Performance {
+  liftoffMass: number;
+  /** Sea-level thrust as the vehicle rises, N. */
+  liftoffThrust: number;
+  thrustToWeight: number;
+  burns: Burn[];
+  /** m/s. */
+  deltaV: number;
+}
+
+/** A vehicle and payload on paper: what stops them flying together, or what they can do. */
+export type DesignCheck = { problem: string; performance: null } | { problem: null; performance: Performance };
 
 export interface RunInfo {
   missionId: string;
@@ -322,6 +351,9 @@ export interface SkirtView {
 }
 
 export type BodyKind = 'upper' | 'booster' | 'sideBooster' | 'fairing' | 'payload';
+
+/** How a stack too heavy to rise ends: it stands down on the pad (`flight::pad_abort`). */
+export const PAD_ABORT = 'Pad abort';
 
 export interface BodyInfo {
   id: number;
@@ -398,7 +430,8 @@ export interface Summary {
   liftoffMass: number;
   payloadMass: number;
   launchAzimuthDeg: number;
-  pitchKickDeg: number;
+  /** Null when nothing left the pad. */
+  pitchKickDeg: number | null;
   maxQ: Peak | null;
   maxAccelG: Peak | null;
   meco: Snapshot | null;

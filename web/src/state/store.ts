@@ -1,14 +1,28 @@
 import { create } from 'zustand';
 import { SimClient } from '../sim/client.ts';
 import { Track } from '../sim/track.ts';
-import type { Catalog, MissionSpec, SimRun, SkyData, Sounding } from '../sim/types.ts';
+import type {
+  Catalog,
+  DesignCheck,
+  MissionSpec,
+  PayloadSpec,
+  SimRun,
+  SkyData,
+  Sounding,
+  VehicleSpec,
+} from '../sim/types.ts';
+import { type Designs, keep, loadDesigns, remove, saveDesigns, withPayload, withVehicle } from './designs.ts';
 
 export type CameraMode = 'follow' | 'ground' | 'earth';
 
 export interface Store {
   catalog: Catalog | null;
-  /** The mission as edited; runs when changed. */
+  /** The mission that ran. */
   mission: MissionSpec | null;
+  /** The mission as edited, to run next. */
+  draft: MissionSpec | null;
+  /** Vehicles and payloads built here, kept in this browser. */
+  designs: Designs;
   run: SimRun | null;
   /** How sunlight crosses the run's air. */
   sky: SkyData | null;
@@ -22,6 +36,14 @@ export interface Store {
   camera: CameraMode;
   load: () => Promise<void>;
   simulate: (mission: MissionSpec) => Promise<void>;
+  /** Starts editing another mission (a preset, or one read from a file). */
+  setDraft: (mission: MissionSpec) => void;
+  edit: (patch: Partial<MissionSpec>) => void;
+  /** Changes the draft's vehicle, copying a catalog vehicle into a design first. */
+  editVehicle: (change: (vehicle: VehicleSpec) => VehicleSpec) => void;
+  editPayload: (change: (payload: PayloadSpec) => PayloadSpec) => void;
+  /** Deletes a design; a draft flying it goes back to its preset's. */
+  forget: (id: string) => void;
   setTime: (t: number) => void;
   setPlaying: (playing: boolean) => void;
   setRate: (rate: number) => void;
@@ -32,23 +54,31 @@ export interface Store {
 let client: SimClient | null = null;
 const sim = () => (client ??= new SimClient());
 
-// The sky tables come from a second worker, so they're ready about when the flight is.
-let skyClient: SimClient | null = null;
+// The sky tables and a design's figures come from a second worker, so the sky is ready about when
+// the flight is and the figures keep up with the editor while a flight runs.
+let sideClient: SimClient | null = null;
+const side = () => (sideClient ??= new SimClient());
 const skies = new Map<string, Promise<SkyData>>();
 function skyFor(weather: Sounding | null | undefined): Promise<SkyData> {
   const key = weather ? `${weather.station} ${weather.released}` : 'standard';
   let sky = skies.get(key);
   if (!sky) {
-    sky = (skyClient ??= new SimClient()).sky(weather ?? null);
+    sky = side().sky(weather ?? null);
     sky.catch(() => skies.delete(key));
     skies.set(key, sky);
   }
   return sky;
 }
 
+/** A vehicle and payload on paper. */
+export const checkDesign = (vehicle: VehicleSpec, payload: PayloadSpec): Promise<DesignCheck> =>
+  side().design(vehicle, payload);
+
 export const useStore = create<Store>((set, get) => ({
   catalog: null,
   mission: null,
+  draft: null,
+  designs: loadDesigns(),
   run: null,
   sky: null,
   tracks: [],
@@ -72,7 +102,9 @@ export const useStore = create<Store>((set, get) => ({
   },
 
   simulate: async (mission) => {
-    set({ mission, status: 'running', error: null });
+    const designs = keep(get().designs, mission);
+    if (designs !== get().designs) saveDesigns(designs);
+    set({ mission, draft: mission, designs, status: 'running', error: null });
     try {
       const [run, sky] = await Promise.all([sim().simulate(mission), skyFor(mission.weather)]);
       if (get().mission !== mission) return;
@@ -82,6 +114,49 @@ export const useStore = create<Store>((set, get) => ({
       if (get().mission !== mission) return;
       set({ status: 'error', error: error instanceof Error ? error.message : String(error) });
     }
+  },
+
+  setDraft: (draft) => set({ draft }),
+
+  edit: (patch) => {
+    const { draft, designs } = get();
+    if (!draft) return;
+    // The provider's timeline describes the preset as flown: a changed vehicle, payload, orbit,
+    // site or clock makes it another flight, but the same flight through another atmosphere still
+    // compares.
+    const sameFlight = Object.keys(patch).every((k) => k === 'weather');
+    const next = { ...draft, ...patch, ...(sameFlight ? {} : { published: null }) };
+    const kept = keep(designs, next);
+    if (kept !== designs) saveDesigns(kept);
+    set({ draft: next, designs: kept });
+  },
+
+  editVehicle: (change) => {
+    const draft = get().draft;
+    if (draft) get().edit(withVehicle(draft, change));
+  },
+
+  editPayload: (change) => {
+    const draft = get().draft;
+    if (draft) get().edit(withPayload(draft, change));
+  },
+
+  forget: (id) => {
+    const { draft, designs, catalog } = get();
+    const kept = remove(designs, id);
+    saveDesigns(kept);
+    const preset = draft && catalog && (catalog.missions.find((m) => m.id === draft.id) ?? catalog.missions[0]);
+    if (!draft || !preset) {
+      set({ designs: kept });
+      return;
+    }
+    let next = draft;
+    if (draft.vehicle.id === id) {
+      const vehicle = preset.vehicle;
+      next = { ...next, vehicle, recovery: vehicle.boosterDescentDrag ? (preset.recovery ?? null) : null };
+    }
+    if (draft.payload.id === id) next = { ...next, payload: preset.payload };
+    set({ designs: kept, draft: next });
   },
 
   setTime: (t) => {

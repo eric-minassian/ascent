@@ -6,6 +6,7 @@
 pub mod atmosphere;
 pub mod catalog;
 pub mod constants;
+pub mod design;
 pub mod dynamics;
 pub mod ephemeris;
 pub mod flight;

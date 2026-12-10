@@ -1,6 +1,18 @@
 // Checks on the JSON the simulator hands back, so a mismatch between the Rust and TypeScript types
 // fails loudly at the boundary instead of as undefined values deep in the UI.
-import type { BodyInfo, Catalog, Exhaust, RunInfo, SimEvent, SkirtView, SkyLayout, Summary } from './types.ts';
+import type {
+  BodyInfo,
+  Burn,
+  Catalog,
+  DesignCheck,
+  Exhaust,
+  Performance,
+  RunInfo,
+  SimEvent,
+  SkirtView,
+  SkyLayout,
+  Summary,
+} from './types.ts';
 
 type Guard<T> = (value: unknown) => value is T;
 
@@ -89,7 +101,29 @@ const isCatalog = (v: unknown): v is Catalog =>
   Array.isArray(v.missions) &&
   Array.isArray(v.vehicles) &&
   Array.isArray(v.payloads) &&
-  Array.isArray(v.sites);
+  Array.isArray(v.sites) &&
+  Array.isArray(v.engines) &&
+  Array.isArray(v.strapOns);
+
+const isBurn = (v: unknown): v is Burn =>
+  isRecord(v) &&
+  isString(v.name) &&
+  isNumber(v.duration) &&
+  isNumber(v.startMass) &&
+  isNumber(v.endMass) &&
+  isNumber(v.deltaV);
+
+const isPerformance = (v: unknown): v is Performance =>
+  isRecord(v) &&
+  isNumber(v.liftoffMass) &&
+  isNumber(v.liftoffThrust) &&
+  isNumber(v.thrustToWeight) &&
+  arrayOf(isBurn)(v.burns) &&
+  isNumber(v.deltaV);
+
+const isDesignCheck = (v: unknown): v is DesignCheck =>
+  isRecord(v) &&
+  ((isString(v.problem) && v.performance === null) || (v.problem === null && isPerformance(v.performance)));
 
 function decode<T>(text: string, guard: Guard<T>, what: string): T {
   const value: unknown = JSON.parse(text);
@@ -111,3 +145,4 @@ const isSkyLayout = (v: unknown): v is SkyLayout =>
 export const decodeRun = (text: string): RunResult => decode(text, isRunResult, 'result');
 export const decodeSkyLayout = (text: string): SkyLayout => decode(text, isSkyLayout, 'sky layout');
 export const decodeCatalog = (text: string): Catalog => decode(text, isCatalog, 'catalog');
+export const decodeDesign = (text: string): DesignCheck => decode(text, isDesignCheck, 'design');

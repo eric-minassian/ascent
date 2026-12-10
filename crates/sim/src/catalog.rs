@@ -1422,6 +1422,28 @@ pub fn vehicles() -> Vec<VehicleSpec> {
     ]
 }
 
+/// Every engine the catalog's vehicles fly, once each, for building vehicles from.
+pub fn engines() -> Vec<EngineSpec> {
+    let mut out: Vec<EngineSpec> = Vec::new();
+    for e in vehicles().into_iter().flat_map(|v| v.stages).map(|s| s.engine) {
+        if !out.contains(&e) {
+            out.push(e);
+        }
+    }
+    out
+}
+
+/// Every strap-on motor the catalog's vehicles fly, once each, at the count it first flies in.
+pub fn strap_ons() -> Vec<SideBoosterSpec> {
+    let mut out: Vec<SideBoosterSpec> = Vec::new();
+    for b in vehicles().into_iter().filter_map(|v| v.side_boosters) {
+        if !out.iter().any(|o| o.name == b.name) {
+            out.push(b);
+        }
+    }
+    out
+}
+
 pub fn payloads() -> Vec<PayloadSpec> {
     vec![
         starlink_v2_mini(),
@@ -3141,6 +3163,8 @@ pub struct Catalog {
     pub vehicles: Vec<VehicleSpec>,
     pub payloads: Vec<PayloadSpec>,
     pub sites: Vec<LaunchSite>,
+    pub engines: Vec<EngineSpec>,
+    pub strap_ons: Vec<SideBoosterSpec>,
 }
 
 pub fn catalog() -> Catalog {
@@ -3149,5 +3173,7 @@ pub fn catalog() -> Catalog {
         vehicles: vehicles(),
         payloads: payloads(),
         sites: sites(),
+        engines: engines(),
+        strap_ons: strap_ons(),
     }
 }

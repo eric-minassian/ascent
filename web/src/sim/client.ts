@@ -1,5 +1,14 @@
-import { decodeCatalog, decodeRun, decodeSkyLayout } from './decode.ts';
-import type { Catalog, MissionSpec, SimRun, SkyData, Sounding } from './types.ts';
+import { decodeCatalog, decodeDesign, decodeRun, decodeSkyLayout } from './decode.ts';
+import type {
+  Catalog,
+  DesignCheck,
+  MissionSpec,
+  PayloadSpec,
+  SimRun,
+  SkyData,
+  Sounding,
+  VehicleSpec,
+} from './types.ts';
 import type { WorkerRequest, WorkerResponse } from './worker.ts';
 
 /** `Omit` over each member of a union, not the union as a whole. */
@@ -49,6 +58,13 @@ export class SimClient {
     if (response.type !== 'sky') throw new Error('Unexpected response');
     const { layout, ...tables } = response.sky;
     return { layout: decodeSkyLayout(layout), ...tables };
+  }
+
+  /** A vehicle and payload on paper, before they fly. */
+  async design(vehicle: VehicleSpec, payload: PayloadSpec): Promise<DesignCheck> {
+    const response = await this.request({ type: 'design', vehicle, payload });
+    if (response.type !== 'design') throw new Error('Unexpected response');
+    return decodeDesign(response.design);
   }
 
   async simulate(mission: MissionSpec): Promise<SimRun> {
