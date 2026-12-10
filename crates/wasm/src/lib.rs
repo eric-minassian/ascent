@@ -65,6 +65,12 @@ impl Run {
     pub fn cloud(&self) -> js_sys::Float32Array {
         js_sys::Float32Array::from(self.inner.cloud.as_slice())
     }
+
+    /// The stack's exhaust jet, firing by firing and station by station (see
+    /// `ascent_sim::cloud::JET_FIELDS`).
+    pub fn jet(&self) -> js_sys::Float32Array {
+        js_sys::Float32Array::from(self.inner.jet.as_slice())
+    }
 }
 
 /// Runs a mission given as JSON (`MissionSpec`).

@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { describe, expect, it } from 'vitest';
+import { emptyProfile, JET_STRIDE, type JetProfile } from '../sim/cloud.ts';
 import type { Exhaust } from '../sim/types.ts';
 import { airTemperature, expandedJet, Plume, type PlumeAir, type PlumeInput } from './plume.ts';
 import { LAYER_GLOW } from './sky/pipeline.ts';
@@ -40,7 +41,7 @@ function input(nozzles: number, altitude: number): PlumeInput {
     nozzles,
     level: 1,
     altitude,
-    reach: 0,
+    jet: null,
     seen: new THREE.Vector3(1e-4, 1e-4, 1e-4),
     sunlight: new THREE.Vector3(1e5, 1e5, 1e5),
     skylight: new THREE.Vector3(1e4, 1e4, 1e4),
@@ -113,14 +114,67 @@ describe('plume', () => {
     expect(plume.mesh.layers.isEnabled(LAYER_GLOW)).toBe(true);
   });
 
+  /** The stack's jet out to `reach` m: 4 stations, b = 0.2·x + `b0` m wide, slowing from 3 km/s. */
+  function simulated(reach: number, column: boolean, b0 = 1): JetProfile {
+    const jet = emptyProfile(4);
+    jet.reach = reach;
+    jet.column = column;
+    jet.flow = 2_500;
+    jet.count = 4;
+    for (let i = 0; i < 4; i++) {
+      const x = reach ** (i / 3);
+      jet.stations.set([x, b0 + 0.2 * x, 3_000 / (1 + x / 10), 1 / (1 + x / 10), 300, 2], i * JET_STRIDE);
+    }
+    return jet;
+  }
+
   it('draws the jet out as far as the simulator follows it', () => {
     const { plume, uniforms } = mounted(exhaust());
-    const drawn = (reach: number) => {
-      plume.update({ ...input(9, 0), reach }, air, new THREE.PerspectiveCamera());
+    const drawn = (jet: JetProfile | null) => {
+      plume.update({ ...input(9, 0), jet }, air, new THREE.PerspectiveCamera());
       return Number(uniforms.boxLength?.value) * Number(uniforms.exitRadius?.value);
     };
-    expect(drawn(0)).toBeLessThan(400);
-    expect(drawn(400)).toBeGreaterThan(400);
+    expect(drawn(null)).toBeLessThan(400);
+    expect(drawn(simulated(400, false))).toBeGreaterThan(400);
+    // Where the column carries on from it, it ends right there.
+    expect(drawn(simulated(400, true))).toBeCloseTo(400, 6);
+  });
+
+  it('bounds the plume by the jet it draws, the simulated one only past the core', () => {
+    const { plume, uniforms } = mounted(exhaust());
+    const camera = new THREE.PerspectiveCamera();
+    // High up the simulated jet is already wide at the exits, where the nozzle's own is drawn.
+    plume.update({ ...input(9, 0), jet: simulated(1_000, true, 20) }, air, camera);
+    const cone = uniform(uniforms, 'envelope', THREE.Vector2);
+    const exitRadius = 0.46 * 3;
+    const length = Number(uniforms.boxLength?.value);
+    const top = (20 + 0.2 * 1_000) / exitRadius;
+    // Out to 2.5 half-density radii at the end, and no wider than that asks for.
+    expect(cone.x + cone.y * length).toBeGreaterThanOrEqual(2.5 * Math.sqrt(Math.LN2 / 2) * top * 0.99);
+    expect(cone.y).toBeLessThan(1);
+  });
+
+  it('reads the simulated jet in its own exit radii, slowing against its speed at the exits', () => {
+    const { plume, uniforms } = mounted(exhaust());
+    plume.update({ ...input(9, 0), jet: simulated(1_000, true) }, air, new THREE.PerspectiveCamera());
+    const exitRadius = 0.46 * 3;
+    const far = uniform(uniforms, 'far', THREE.Vector4);
+    expect(far.x).toBeCloseTo(1 / exitRadius, 6);
+    expect(far.y).toBeCloseTo(1_000 / exitRadius, 3);
+    expect(far.z).toBe(1);
+    expect(far.w).toBe(1);
+    const shape: unknown = uniforms.farShape?.value;
+    const stations = Array.isArray(shape) ? shape.filter((v) => v instanceof THREE.Vector4) : [];
+    expect(stations).toHaveLength(16);
+    const end = stations.at(-1);
+    expect(end?.x).toBeCloseTo((1 + 0.2 * 1_000) / exitRadius, 3);
+    expect(end?.y).toBeCloseTo(1.1 / 101, 6);
+    expect(end?.z).toBeCloseTo(1 / 101, 6);
+    // Each of the shader's stations sits as far along in log x as its place in the record.
+    const middle = stations[5];
+    const k = (5 / 15) * 3;
+    const x = 1_000 ** (k / 3);
+    expect(middle?.x).toBeCloseTo((1 + 0.2 * x) / exitRadius, 6);
   });
 
   it('draws a cluster as one jet of the nozzles’ combined exit', () => {

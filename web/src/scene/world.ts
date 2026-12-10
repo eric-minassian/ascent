@@ -2,7 +2,7 @@
 // and marker, the ground objects and the camera, drawn in the Earth-fixed frame at the store's
 // playback time and lit by the Sun and Moon through the flight's own air.
 import * as THREE from 'three';
-import { CloudTrack } from '../sim/cloud.ts';
+import { CloudTrack, emptyProfile } from '../sim/cloud.ts';
 import { eciToEcef, R_EQ } from '../sim/geo.ts';
 import { Track, type Vec3 } from '../sim/track.ts';
 import { type BodyInfo, type BodyKind, PAD_ABORT, type SimRun, type SkyData } from '../sim/types.ts';
@@ -171,6 +171,7 @@ export class World {
     stretched: new THREE.Vector3(),
     idle: new THREE.Vector3(R_EQ * 3, 0, 0),
     size: new THREE.Vector2(),
+    jet: emptyProfile(0),
   };
   private readonly onSelect: (body: number) => void;
 
@@ -304,7 +305,8 @@ export class World {
     const launch = run.mission.site;
     const pad = createPad(coreRadius, stackLength, launch.pad);
     placeOnSurface(pad, launch.lat, launch.lon, launch.alt);
-    this.cloudTrack = new CloudTrack(run.info.cloud, run.cloud);
+    this.cloudTrack = new CloudTrack(run.info.cloud, run.cloud, run.jet);
+    this.scratch.jet = emptyProfile(this.cloudTrack.stations);
     this.cloud.setTrack(this.cloudTrack);
     placeOnSurface(this.cloud.group, launch.lat, launch.lon, launch.alt);
     this.ground.push(pad);
@@ -511,7 +513,7 @@ export class World {
       nozzles: 0,
       level: 0,
       altitude: 0,
-      reach: 0,
+      jet: null,
       seen,
       sunlight: plumeSun,
       skylight: plumeSky,
@@ -529,7 +531,8 @@ export class World {
       air.skylightAt(b.centre, plumeSky);
       input.altitude = b.altitude;
       // The simulator follows the stack's exhaust down to the ground or the column.
-      input.reach = b === this.bodies[0] ? (this.cloudTrack?.jetAt(time) ?? 0) : 0;
+      const jet = this.scratch.jet;
+      input.jet = b === this.bodies[0] && this.cloudTrack?.jetProfile(time, jet) ? jet : null;
       for (const slot of b.model.plumes) {
         const nozzles = b.engines * slot.chambers;
         if (slot.source === 'strapOn') {

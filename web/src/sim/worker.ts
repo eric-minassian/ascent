@@ -29,6 +29,7 @@ export type WorkerResponse =
       tracks: Float64Array[];
       walls: Float32Array[];
       cloud: Float32Array;
+      jet: Float32Array;
       elapsedMs: number;
     }
   | { id: number; type: 'sky'; sky: SkyTablesMessage }
@@ -60,7 +61,8 @@ function sky(weather: Sounding | null): SkyTablesMessage {
 }
 
 function transfers(response: WorkerResponse): Transferable[] {
-  if (response.type === 'simulate') return [...response.tracks, ...response.walls, response.cloud].map((t) => t.buffer);
+  if (response.type === 'simulate')
+    return [...response.tracks, ...response.walls, response.cloud, response.jet].map((t) => t.buffer);
   if (response.type === 'sky') {
     const s = response.sky;
     return [s.transmittance, s.multipleScattering, s.irradiance, s.density, s.pressure, s.blackbody].map(
@@ -95,6 +97,7 @@ function run(request: WorkerRequest): WorkerResponse {
       tracks,
       walls,
       cloud: result.cloud(),
+      jet: result.jet(),
       elapsedMs: performance.now() - started,
     };
   } finally {

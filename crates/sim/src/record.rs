@@ -333,6 +333,8 @@ pub struct SimResult {
     pub walls: Vec<Vec<f32>>,
     /// The ground cloud, sample by sample, lump by lump (see `cloud::CLOUD_FIELDS`).
     pub cloud: Vec<f32>,
+    /// The stack's jet, firing by firing and station by station (see `cloud::JET_FIELDS`).
+    pub jet: Vec<f32>,
     pub events: Vec<Event>,
     pub summary: Summary,
 }

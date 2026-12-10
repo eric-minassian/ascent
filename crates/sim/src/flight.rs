@@ -20,7 +20,7 @@ use crate::record::{
 };
 use crate::skirt::{self, Wall};
 use crate::time::Epoch;
-use crate::vehicle::{DragCurve, FairingSpec, PayloadShape, PayloadSpec, Propellant};
+use crate::vehicle::{DragCurve, FairingSpec, PayloadShape, PayloadSpec};
 use glam::DVec3;
 use std::cell::Cell;
 use std::f64::consts::PI;
@@ -42,8 +42,8 @@ const GUIDANCE_CYCLE: f64 = 2.0;
 const GUIDANCE_FREEZE: f64 = 12.0;
 /// Upper stage and debris below this height are taken to break up on re-entry, m.
 const REENTRY_ALT: f64 = 80_000.0;
-/// The exhaust column is followed to `cloud::COLUMN_TOP`, or this long after liftoff for a vehicle
-/// that never gets there, s.
+/// The exhaust jet is followed to `cloud::JET_TOP` or the first stage's cutoff, or this long after
+/// liftoff for a vehicle that never gets there, s.
 const CLOUD_SOURCE_END: f64 = 300.0;
 
 pub fn simulate(m: &MissionSpec) -> Result<SimResult, String> {
@@ -1752,9 +1752,10 @@ impl<'m> Plan<'m> {
         self.finish(out, self.m.vehicle.flight_profile.hold_down)
     }
 
-    /// What the first stage and strap-ons burn while the exhaust could still reach the ground:
-    /// `hold_down` s held on the pad, then the stack's track until it's well clear.
-    fn firings(&self, track: &Track, hold_down: f64) -> Vec<cloud::Firing> {
+    /// What the first stage and strap-ons burn while their jet is followed: `hold_down` s held on
+    /// the pad, then the stack's track until it's out of the air that mixes into the jet, or the
+    /// first stage is spent at `until` s.
+    fn firings(&self, track: &Track, hold_down: f64, until: f64) -> Vec<cloud::Firing> {
         let v = &self.m.vehicle;
         let s1 = &v.stages[0];
         let sb = v.side_boosters.as_ref();
@@ -1766,14 +1767,20 @@ impl<'m> Plan<'m> {
         });
         let firing = |t: f64, at: [DVec3; 3], engines: f64, throttle: f64, strap: f64, thrust: f64| {
             let mut flows = Vec::new();
+            let mut heat = 0.0;
             if engines > 0.0 && throttle > 0.0 {
-                flows.push((s1.engine.propellant, engines * throttle * s1.engine.mass_flow()));
+                let flow = engines * throttle * s1.engine.mass_flow();
+                flows.push((s1.engine.propellant, flow));
+                heat += flow * s1.engine.nozzle.chamber_temperature;
             }
             let lit = sb.filter(|_| strap > 0.0);
             if let Some(b) = lit {
-                flows.push((b.engine.propellant, b.count as f64 * strap * b.engine.mass_flow()));
+                let flow = b.count as f64 * strap * b.engine.mass_flow();
+                flows.push((b.engine.propellant, flow));
+                heat += flow * b.engine.nozzle.chamber_temperature;
             }
             let side = lit.map_or(0.0, |b| b.count as f64 * side_exit * side_exit);
+            let total: f64 = flows.iter().map(|f| f.1).sum();
             let [position, axis, velocity] = at;
             cloud::Firing {
                 t,
@@ -1783,6 +1790,11 @@ impl<'m> Plan<'m> {
                 flows,
                 thrust,
                 exit_diameter: (engines * core_exit * core_exit + side).sqrt(),
+                chamber_temperature: if total > 0.0 {
+                    heat / total
+                } else {
+                    s1.engine.nozzle.chamber_temperature
+                },
             }
         };
         let mut out = Vec::new();
@@ -1817,7 +1829,7 @@ impl<'m> Plan<'m> {
         for i in 0..track.len() {
             let up = track.get(i, falt) - site.alt;
             let t = track.get(i, ft);
-            if up > cloud::COLUMN_TOP || t > CLOUD_SOURCE_END {
+            if up > cloud::JET_TOP || t > until.min(CLOUD_SOURCE_END) {
                 break;
             }
             let (lat, lon) = (track.get(i, flat), track.get(i, flon));
@@ -1845,24 +1857,6 @@ impl<'m> Plan<'m> {
             ));
         }
         out
-    }
-
-    /// Share of the exhaust's heat the plume radiates away before it mixes: what solid motors'
-    /// glowing alumina loses against the gas alone (see `cloud::RADIATED`).
-    fn radiated(&self, firings: &[cloud::Firing]) -> f64 {
-        let (mut solid, mut all) = (0.0, 0.0);
-        for f in firings {
-            for &(p, flow) in &f.flows {
-                all += flow;
-                if p == Propellant::Solid {
-                    solid += flow;
-                }
-            }
-        }
-        if all <= 0.0 {
-            return cloud::RADIATED_GAS;
-        }
-        cloud::RADIATED_GAS + (cloud::RADIATED_SOLID - cloud::RADIATED_GAS) * solid / all
     }
 
     fn finish(&self, mut out: Output, hold_down: f64) -> SimResult {
@@ -1954,15 +1948,9 @@ impl<'m> Plan<'m> {
             .map(|s| &s.engine)
             .chain(v.side_boosters.iter().map(|b| &b.engine));
         let skirts: Vec<_> = engines.map(Wall::new).collect();
-        let firings = self.firings(&out.tracks[0], hold_down);
-        let radiated = self.radiated(&firings);
-        let ground_cloud = cloud::simulate(
-            &self.env.atmosphere,
-            &self.m.site.pad,
-            self.m.site.alt,
-            &firings,
-            radiated,
-        );
+        let meco = out.summary.meco.as_ref().map_or(f64::INFINITY, |m| m.t);
+        let firings = self.firings(&out.tracks[0], hold_down, meco);
+        let ground_cloud = cloud::simulate(&self.env.atmosphere, &self.m.site.pad, self.m.site.alt, &firings);
         let walls = out
             .bodies
             .iter()
@@ -1996,6 +1984,7 @@ impl<'m> Plan<'m> {
             tracks: out.tracks.into_iter().map(|t| t.data).collect(),
             walls,
             cloud: ground_cloud.data,
+            jet: ground_cloud.jet,
             events: out.events,
             summary: out.summary,
         }

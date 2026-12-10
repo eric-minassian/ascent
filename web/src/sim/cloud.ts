@@ -17,8 +17,13 @@ export const CLOUD_FIELDS = [
   'soot',
   'temperature',
   'column',
+  'flat',
 ] as const;
 const STRIDE = CLOUD_FIELDS.length;
+
+/** Fields of each station along the jet, in order; the simulator's must match. */
+export const JET_FIELDS = ['x', 'radius', 'speed', 'share', 'temperature', 'condensate'] as const;
+export const JET_STRIDE = JET_FIELDS.length;
 
 /** Every lump in the air at one moment, in the order they were released. */
 export interface CloudFrame {
@@ -28,7 +33,9 @@ export interface CloudFrame {
   /** Capsule ends, east, north and up from the pad, m, three to a lump. */
   head: Float32Array;
   tail: Float32Array;
+  /** Its radius across, m, and how many times wider than tall it's squashed. */
   radius: Float32Array;
+  flat: Float32Array;
   /** Extinction cross-sections of the condensate and the deluge's drops, m². */
   condensate: Float32Array;
   spray: Float32Array;
@@ -49,6 +56,7 @@ export function emptyFrame(lumps: number): CloudFrame {
     head: new Float32Array(lumps * 3),
     tail: new Float32Array(lumps * 3),
     radius: new Float32Array(lumps),
+    flat: new Float32Array(lumps),
     condensate: new Float32Array(lumps),
     spray: new Float32Array(lumps),
     alumina: new Float32Array(lumps),
@@ -59,6 +67,37 @@ export function emptyFrame(lumps: number): CloudFrame {
   };
 }
 
+/** The stack's jet at one moment. */
+export interface JetProfile {
+  /** m behind the exits it runs, and where it ends, east, north and up from the pad, m. */
+  reach: number;
+  end: number[];
+  /** Whether it gives out in the air and feeds the column there. */
+  column: boolean;
+  /** Exhaust, kg/s; its alumina's and soot's shares; the air's speed past the vehicle along the jet, m/s. */
+  flow: number;
+  alumina: number;
+  soot: number;
+  coflow: number;
+  /** Stations from the exits out to `reach`, evenly spaced in log x, `JET_FIELDS` each; none when 0. */
+  count: number;
+  stations: Float32Array;
+}
+
+export function emptyProfile(stations: number): JetProfile {
+  return {
+    reach: 0,
+    end: [0, 0, 0],
+    column: false,
+    flow: 0,
+    alumina: 0,
+    soot: 0,
+    coflow: 0,
+    count: 0,
+    stations: new Float32Array(stations * JET_STRIDE),
+  };
+}
+
 export class CloudTrack {
   readonly lumps: number;
   /** Each lump's place among the column's slices in the order they were released; −1 for the ground cloud's. */
@@ -66,15 +105,24 @@ export class CloudTrack {
   private readonly times: number[];
   private readonly data: Float32Array;
   private readonly jet: JetSample[];
+  /** Stations along each firing's jet. */
+  readonly stations: number;
+  private readonly profiles: Float32Array;
 
-  constructor(info: CloudInfo, data: Float32Array) {
+  constructor(info: CloudInfo, data: Float32Array, jet: Float32Array) {
     if (info.fields.length !== STRIDE || info.fields.some((f, i) => f !== CLOUD_FIELDS[i]))
       throw new Error(`Unexpected cloud fields: ${info.fields.join(', ')}`);
     if (data.length !== info.lumps * info.times.length * STRIDE) throw new Error('The cloud record is the wrong size');
+    if (info.jetFields.length !== JET_STRIDE || info.jetFields.some((f, i) => f !== JET_FIELDS[i]))
+      throw new Error(`Unexpected jet fields: ${info.jetFields.join(', ')}`);
+    if (jet.length !== info.jet.length * info.stations * JET_STRIDE)
+      throw new Error('The jet record is the wrong size');
     this.lumps = info.lumps;
     this.times = info.times;
     this.data = data;
     this.jet = info.jet;
+    this.stations = info.stations;
+    this.profiles = jet;
     this.slices = new Int32Array(info.lumps).fill(-1);
     let slices = 0;
     for (let i = 0; i < info.lumps; i++) {
@@ -96,13 +144,44 @@ export class CloudTrack {
   }
 
   /**
-   * How far behind the stack's engines its exhaust is still a jet at `t`, m, between firings; 0
-   * outside the record. `end` gets where it ends, east, north and up from the pad.
+   * The stack's jet at `t`, between firings, into `out`; false outside the record. Each firing's
+   * stations run from its exits to its end evenly in log x, so the n-th of one blends with the
+   * n-th of the next.
    */
-  jetAt(t: number, end?: number[]): number {
+  jetProfile(t: number, out: JetProfile): boolean {
+    const at = this.firings(t);
+    if (!at) return false;
+    const [a, b, f, i, j] = at;
+    const mix = (p: number, q: number) => p + (q - p) * f;
+    out.reach = mix(a.reach, b.reach);
+    for (let k = 0; k < 3; k++) out.end[k] = mix(a.end[k] ?? 0, b.end[k] ?? 0);
+    const nearer = f < 0.5 ? a : b;
+    out.column = nearer.column;
+    out.flow = mix(a.flow, b.flow);
+    out.alumina = mix(a.alumina, b.alumina);
+    out.soot = mix(a.soot, b.soot);
+    out.coflow = mix(a.coflow, b.coflow);
+    const n = this.stations * JET_STRIDE;
+    const p = this.profiles;
+    if (a.reach > 0 && b.reach > 0) {
+      for (let k = 0; k < n; k++) out.stations[k] = mix(p[i * n + k] ?? 0, p[j * n + k] ?? 0);
+      out.count = this.stations;
+    } else if (nearer.reach > 0) {
+      // Where it starts or stops being followed, the nearer firing's whole.
+      out.stations.set(p.subarray((nearer === a ? i : j) * n, (nearer === a ? i : j) * n + n));
+      out.reach = nearer.reach;
+      out.count = this.stations;
+    } else {
+      out.count = 0;
+    }
+    return true;
+  }
+
+  /** The firings either side of `t` and how far between them it is, with their places in the record. */
+  private firings(t: number): [JetSample, JetSample, number, number, number] | null {
     const jet = this.jet;
     const last = jet.length - 1;
-    if (last < 0 || t < (jet[0]?.t ?? 0) || t > (jet[last]?.t ?? 0)) return 0;
+    if (last < 0 || t < (jet[0]?.t ?? 0) || t > (jet[last]?.t ?? 0)) return null;
     let lo = 0;
     let hi = last;
     while (hi - lo > 1) {
@@ -112,10 +191,8 @@ export class CloudTrack {
     }
     const a = jet[lo];
     const b = jet[hi];
-    if (!a || !b) return 0;
-    const f = b.t > a.t ? (t - a.t) / (b.t - a.t) : 0;
-    if (end) for (let j = 0; j < 3; j++) end[j] = (a.end[j] ?? 0) + ((b.end[j] ?? 0) - (a.end[j] ?? 0)) * f;
-    return a.reach + (b.reach - a.reach) * f;
+    if (!a || !b) return null;
+    return [a, b, b.t > a.t ? (t - a.t) / (b.t - a.t) : 0, lo, hi];
   }
 
   /**
@@ -164,6 +241,7 @@ export class CloudTrack {
         out.tail[c * 3 + j] = lerp(3 + j);
       }
       out.radius[c] = lerp(6) * grow;
+      out.flat[c] = lerp(13);
       out.condensate[c] = lerp(7) * grow;
       out.spray[c] = lerp(8) * grow;
       out.alumina[c] = lerp(9) * grow;
