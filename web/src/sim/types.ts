@@ -348,16 +348,26 @@ export interface CloudInfo {
   times: number[];
   /** The stack's exhaust jet at each firing. */
   jet: JetSample[];
+  /** Stations along each firing's jet, and their fields (the stations are `SimRun.jet`). */
+  stations: number;
+  jetFields: string[];
 }
 
 /** How far behind the engines' exits the exhaust is still a jet: to where the column begins, or to the ground while it reaches it. */
 export interface JetSample {
   /** s from liftoff. */
   t: number;
-  /** m behind the exits; 0 once it no longer feeds the column. */
+  /** m behind the exits; 0 when nothing fires or it isn't followed. */
   reach: number;
   /** Where it ends, east, north and up from the pad, m. */
   end: number[];
+  /** Whether it gives out in the air and feeds the column there. */
+  column: boolean;
+  /** Exhaust, kg/s; its alumina's and soot's shares; and the air's speed past the vehicle along the jet, m/s. */
+  flow: number;
+  alumina: number;
+  soot: number;
+  coflow: number;
 }
 
 export type PartKind = 'stage' | 'fairing' | 'payload' | 'sideBoosters' | 'fairingHalf' | 'satellite' | 'capsule';
@@ -514,6 +524,8 @@ export interface SimRun {
   walls: Float32Array[];
   /** The exhaust cloud, sample by sample and lump by lump (see `RunInfo.cloud`). */
   cloud: Float32Array;
+  /** The stack's jet at each firing, station by station (see `RunInfo.cloud`). */
+  jet: Float32Array;
   events: SimEvent[];
   summary: Summary;
   /** Wall-clock time the simulation took, ms. */

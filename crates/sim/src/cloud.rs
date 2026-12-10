@@ -30,6 +30,9 @@ use glam::DVec3;
 use serde::Serialize;
 use std::f64::consts::PI;
 
+mod jet;
+use jet::{Jet, State};
+
 // Gas constants and specific heats, J/(kg K).
 const R_AIR: f64 = 287.05;
 const R_VAPOUR: f64 = 461.52;
@@ -56,8 +59,6 @@ const JET_ENTRAINMENT: f64 = 0.32;
 /// 0.285 in the laboratory; Titan IV ground clouds grew by 0.33 per metre climbed (ACTA's fit to
 /// launch imagery). Turbulent thermals carry next to no added mass (Ruggaber), so none is given.
 const ALPHA: f64 = 0.3;
-/// How far a buoyant jet fired against its buoyancy gets, in Morton lengths M^¾/B^½ (Turner 1966).
-const PENETRATION: f64 = 2.46;
 
 /// What burning a kilogram of one kind of propellant completely, with the air's oxygen for what its
 /// own oxidiser leaves unburnt, leaves behind: kg, and J.
@@ -359,6 +360,23 @@ impl Parcel {
         solve(balance, 150.0, th.temperature.max(150.0), hint, 1e-3)
     }
 
+    /// `k` times as much of it.
+    fn scaled(&self, k: f64) -> Parcel {
+        Parcel {
+            air: self.air * k,
+            gas: self.gas * k,
+            gas_r: self.gas_r * k,
+            gas_cp: self.gas_cp * k,
+            water: self.water * k,
+            spray: self.spray * k,
+            drops: self.drops * k,
+            alumina: self.alumina * k,
+            soot: self.soot * k,
+            nuclei: self.nuclei * k,
+            enthalpy: self.enthalpy * k,
+        }
+    }
+
     fn absorb(&mut self, o: &Parcel) {
         self.air += o.air;
         self.gas += o.gas;
@@ -415,7 +433,7 @@ struct Air {
 }
 
 const AIR_STEP: f64 = 5.0;
-const AIR_TOP: f64 = COLUMN_TOP + 10_000.0;
+const AIR_TOP: f64 = JET_TOP;
 
 impl Air {
     fn new(atmosphere: &Atmosphere, pad_alt: f64) -> Self {
@@ -453,6 +471,19 @@ impl Air {
             humidity: lerp(a.humidity, b.humidity),
             wind: a.wind.lerp(b.wind, f),
         }
+    }
+
+    /// Virtual potential temperature at a height, K.
+    fn theta_v(&self, height: f64) -> f64 {
+        let a = self.at(height);
+        a.temperature * (1.0 + 0.608 * a.humidity) * (100_000.0 / a.pressure).powf(R_AIR / CP_AIR)
+    }
+
+    /// The air's buoyancy frequency squared between two heights, s⁻².
+    fn stability(&self, lo: f64, hi: f64) -> f64 {
+        let lo = lo.max(0.0);
+        let hi = hi.max(lo + AIR_STEP);
+        G0 * (self.theta_v(hi) / self.theta_v(lo)).ln() / (hi - lo)
     }
 }
 
@@ -543,6 +574,8 @@ struct Body {
     born: f64,
     thermo: Thermo,
     radius: f64,
+    /// How much wider than tall a thermal is: an oblate spheroid, round until it spreads.
+    flat: f64,
     /// The step it can take next, s, and the deluge's drops' last temperature, K.
     dt: f64,
     wet: f64,
@@ -559,6 +592,7 @@ impl Body {
             born,
             thermo: parcel.thermo(a.pressure, 1_000.0),
             radius: 0.0,
+            flat: 1.0,
             dt: 1e-3,
             wet: a.temperature,
         };
@@ -576,13 +610,41 @@ impl Body {
         }
     }
 
-    /// The surface it takes air in through: what of the sphere is above the ground, or the
+    /// Its horizontal and vertical semi-axes, m: a thermal's spheroid of its volume, or the slice's
+    /// radius.
+    fn axes(&self) -> (f64, f64) {
+        match self.kind {
+            Kind::Ground => (self.radius * self.flat.cbrt(), self.radius / self.flat.powf(2.0 / 3.0)),
+            Kind::Column { .. } => (self.radius, self.radius),
+        }
+    }
+
+    /// How far into the thermal a point is, in its semi-axes: under 1 inside.
+    fn depth(&self, p: DVec3) -> f64 {
+        let (a, c) = self.axes();
+        let d = p - self.position;
+        (d.truncate() / a).extend(d.z / c).length()
+    }
+
+    /// The surface it takes air in through: what of the spheroid is above the ground, or the
     /// slice's side.
     fn surface(&self) -> f64 {
         let r = self.radius;
         match self.kind {
-            Kind::Ground => 4.0 * PI * r * r * ((r + self.position.z) / (2.0 * r)).clamp(0.0, 1.0),
+            Kind::Ground => {
+                let (a, c) = self.axes();
+                spheroid_surface(a, c) * ((c + self.position.z) / (2.0 * c)).clamp(0.0, 1.0)
+            }
             Kind::Column { length, .. } => 2.0 * PI * r * length,
+        }
+    }
+
+    /// How far it reaches up and down from its centre, m: a slice's ends stick out along the
+    /// column.
+    fn reach(&self) -> f64 {
+        match self.kind {
+            Kind::Ground => self.axes().1,
+            Kind::Column { along, length } => self.radius + 0.5 * length * along.z.abs(),
         }
     }
 
@@ -594,21 +656,52 @@ impl Body {
     }
 }
 
+/// Surface area of an oblate spheroid of semi-axes `a` ≥ `c`, m².
+fn spheroid_surface(a: f64, c: f64) -> f64 {
+    let e2 = 1.0 - (c / a).powi(2);
+    if e2 < 1e-6 {
+        return 4.0 * PI * a * a;
+    }
+    let e = e2.sqrt();
+    2.0 * PI * a * a * (1.0 + (1.0 - e2) / e * e.atanh())
+}
+
 /// One drawn piece of the cloud: a capsule from `tail` to `head` (offsets from its body's centre,
-/// in that body's radii when they were taken) of radius `radius` (likewise), carried by the body
-/// it belongs to and scaled with it.
+/// across and up in that body's semi-axes when they were taken) of radius `radius` across and
+/// `height` up (likewise), carried by the body it belongs to and stretched with it.
 #[derive(Clone, Copy, Debug)]
 struct Lump {
     body: usize,
     head: DVec3,
     tail: DVec3,
     radius: f64,
+    height: f64,
     /// Until it merges, a lump is its parcel.
     own: bool,
 }
 
+/// Where a lump is: its capsule's head and tail (m from the pad), its radius across (m), and how
+/// many times wider than tall it's squashed.
+#[derive(Clone, Copy, Debug)]
+struct Placed {
+    head: DVec3,
+    tail: DVec3,
+    radius: f64,
+    flat: f64,
+}
+
+impl Placed {
+    /// The capsule's volume, m³: squashed upright by `flat`.
+    fn volume(&self) -> f64 {
+        // Stretched upright by `flat` it's a round capsule.
+        let along = ((self.head - self.tail) * DVec3::new(1.0, 1.0, self.flat)).length();
+        let r = self.radius;
+        PI * r * r * (along + 4.0 / 3.0 * r) / self.flat
+    }
+}
+
 /// Fields of each lump in a sample of the record.
-pub const CLOUD_FIELDS: [&str; 13] = [
+pub const CLOUD_FIELDS: [&str; 14] = [
     "headX",
     "headY",
     "headZ",
@@ -622,6 +715,7 @@ pub const CLOUD_FIELDS: [&str; 13] = [
     "soot",
     "temperature",
     "column",
+    "flat",
 ];
 const STRIDE: usize = CLOUD_FIELDS.len();
 
@@ -629,33 +723,52 @@ const STRIDE: usize = CLOUD_FIELDS.len();
 /// what the lump holds of its parcel, shared among the parcel's lumps by their volumes: the
 /// extinction cross-sections of the condensate and of the deluge's drops (m², extinction
 /// coefficient times volume), and alumina and soot (kg); the parcel's temperature, K; 1 while the
-/// parcel is a slice of the column, else 0. A lump not yet released has radius 0.
+/// parcel is a slice of the column, else 0; and how many times wider than tall it's squashed. A
+/// lump not yet released has radius 0.
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudInfo {
     pub lumps: usize,
     pub fields: Vec<&'static str>,
     pub times: Vec<f64>,
-    /// The stack's exhaust jet at each firing.
+    /// The stack's exhaust jet at each firing, and the fields of the stations along it.
     pub jet: Vec<JetSample>,
+    pub stations: usize,
+    pub jet_fields: Vec<&'static str>,
 }
 
-/// How far behind the engines' exits the exhaust is still a jet: to where it gives out and the
+/// The stack's exhaust jet at one firing, as far as it is still a jet: to where it gives out and the
 /// column begins, or to the ground while it reaches it.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct JetSample {
     /// s from liftoff.
     pub t: f64,
-    /// m behind the exits; 0 once it no longer feeds the column.
+    /// m behind the exits; 0 when nothing fires or it isn't followed.
     pub reach: f64,
     /// Where it ends, east, north and up from the pad, m.
     pub end: [f64; 3],
+    /// Whether it gives out in the air and feeds the column there.
+    pub column: bool,
+    /// Exhaust, kg/s; its alumina's and soot's shares; and the air's speed past the vehicle along
+    /// the jet, m/s.
+    pub flow: f64,
+    pub alumina: f64,
+    pub soot: f64,
+    pub coflow: f64,
 }
+
+/// Fields of each station along a firing's jet (see `CloudRecord::jet`): m behind the exits,
+/// top-hat radius (m), speed past the vehicle (m/s), the exhaust's share of the mass, temperature
+/// (K), and the extinction cross-section of what has condensed per kilogram of exhaust (m²/kg).
+pub const JET_FIELDS: [&str; 6] = ["x", "radius", "speed", "share", "temperature", "condensate"];
 
 #[derive(Clone, Debug, Default)]
 pub struct CloudRecord {
     pub info: CloudInfo,
     pub data: Vec<f32>,
+    /// Each firing's jet, `CloudInfo::stations` stations from the exits to its reach (all 0 where
+    /// it has none), each `JET_FIELDS`.
+    pub jet: Vec<f32>,
 }
 
 /// What the stack burns at one moment, from the flight.
@@ -672,6 +785,8 @@ pub struct Firing {
     pub thrust: f64,
     /// Across the engines' exits taken together (area-equivalent), m.
     pub exit_diameter: f64,
+    /// Chamber temperature, K, averaged over the flow.
+    pub chamber_temperature: f64,
 }
 
 /// Seconds between parcels released low down; above `SPARSE` m they come half as often, and above
@@ -679,10 +794,16 @@ pub struct Firing {
 pub const RELEASE: f64 = 0.5;
 const SPARSE: f64 = 3_000.0;
 pub const COLUMN_TOP: f64 = 20_000.0;
+/// The jet is followed for the plume up to this height, m: above it the air is too thin to mix
+/// into it much.
+pub const JET_TOP: f64 = 50_000.0;
+/// Exhaust that gives out having dropped more than 1/NEAR_GROUND of the way to the ground still
+/// spreads over it, more of it the nearer it comes.
+const NEAR_GROUND: f64 = 1.2;
 /// Share of the exhaust's heat its plume radiates away before mixing: for gas alone, and for a
 /// solid motor's alumina-laden plume, up to a quarter (Goldford et al. 1977, NASA CR-2923).
-pub const RADIATED_GAS: f64 = 0.1;
-pub const RADIATED_SOLID: f64 = 0.25;
+const RADIATED_GAS: f64 = 0.1;
+const RADIATED_SOLID: f64 = 0.25;
 /// Directions a jet hitting the open deck spreads along.
 const RADIAL: usize = 5;
 /// Share of the jet's momentum kept through a turn onto the ground or the deflector.
@@ -695,6 +816,9 @@ const SPRAYED: f64 = 0.5e-3;
 /// Dissipation rate of the air's own turbulence, m²/s³: what keeps a stalled cloud growing, at
 /// the speed (ε·R)^⅓ eddies its own size stir it with.
 const TURBULENCE: f64 = 1e-3;
+/// A thermal that has stopped climbing in stable air collapses into an intrusion at its level, its
+/// rim running out at Fr·N·h/2, h its thickness (Ungarish 2006; Johnson et al. 2015).
+const INTRUSION_FROUDE: f64 = 1.19;
 /// Record samples: every quarter second to 30 s, every second to 3 min, every 5 s after.
 const SAMPLES: [(f64, f64); 3] = [(30.0, 0.25), (180.0, 1.0), (f64::INFINITY, 5.0)];
 /// The cloud is followed this long after liftoff, s.
@@ -703,11 +827,6 @@ pub const CLOUD_END: f64 = 1_200.0;
 const MAX_STEP: f64 = 2.0;
 /// Mixtures sampled across a parcel for what condenses in it.
 const MIXTURES: usize = 8;
-
-/// The jet's momentum diameter: the round jet of air density carrying this mass flow and thrust.
-fn momentum_diameter(flow: f64, thrust: f64, density: f64) -> f64 {
-    2.0 * flow / (PI * thrust * density).sqrt()
-}
 
 /// Exhaust per kilogram burnt, averaged over what's burning.
 fn mixed_products(flows: &[(Propellant, f64)]) -> (f64, Products) {
@@ -740,141 +859,130 @@ fn mixed_products(flows: &[(Propellant, f64)]) -> (f64, Products) {
     (total, out)
 }
 
-/// The exhaust of `burnt` kg after it has burnt out in `air` kg of ambient air, with heat `heat`
-/// (J) still in it, and `deluge` kg of water in drops of radius `drop`.
-fn exhaust_parcel(q: &Products, burnt: f64, a: &Ambient, air: f64, heat: f64, deluge: f64, drop: f64) -> Parcel {
-    let mut p = air_parcel(a, air);
-    // The oxygen it burns comes out of the air.
-    p.air -= q.oxygen * burnt;
-    p.enthalpy -= q.oxygen * burnt * CP_AIR * a.temperature;
-    p.gas += q.gas * burnt;
-    p.gas_r += q.gas_r * burnt;
-    p.gas_cp += q.gas_cp * burnt;
-    p.water += q.water * burnt;
-    p.alumina += q.alumina * burnt;
-    p.soot += q.soot * burnt;
-    p.nuclei += (q.alumina * ALUMINA_NUCLEI + q.soot * SOOT_NUCLEI) * burnt;
-    if deluge > 0.0 {
-        p.spray = deluge;
-        p.drops = deluge / (4.0 / 3.0 * PI * drop.powi(3) * WATER_DENSITY);
+/// Share of the heat of what `flows` burn that their plume radiates away before it mixes.
+fn radiated(flows: &[(Propellant, f64)]) -> f64 {
+    let all: f64 = flows.iter().map(|f| f.1).sum();
+    if all <= 0.0 {
+        return RADIATED_GAS;
     }
-    let products = (q.gas_cp + q.alumina * C_ALUMINA + q.soot * C_SOOT) * T_REF + q.water * (CP_VAPOUR * T_REF + L0);
-    p.enthalpy += burnt * products + heat + deluge * C_LIQUID * a.temperature;
-    p
+    let solid: f64 = flows.iter().filter(|f| f.0 == Propellant::Solid).map(|f| f.1).sum();
+    RADIATED_GAS + (RADIATED_SOLID - RADIATED_GAS) * solid / all
 }
 
-/// The Morton length M^¾/B^½ of a jet: how far its momentum carries it before its buoyancy takes
-/// over, m. M and B per unit density: thrust over the air's density, and g times the heat flux
-/// over the air's heat capacity.
-fn morton_length(thrust: f64, buoyancy: f64, density: f64) -> f64 {
-    if buoyancy <= 0.0 {
-        return f64::INFINITY;
-    }
-    (thrust / density).powf(0.75) / buoyancy.sqrt()
+/// What becomes of one firing's exhaust: the jet the plume draws, and where it goes.
+struct Fate {
+    sample: JetSample,
+    profile: Vec<[f32; 6]>,
+    /// Share of it that reaches the ground, and the jet where it does (or where it gives out, if
+    /// that's a little short of it).
+    grounded: f64,
+    at_ground: Option<State>,
+    /// The jet where what leaves now gives out in the air.
+    end: Option<State>,
 }
 
-/// What the source needs to know about the pad and the air, per firing.
+/// Seconds release times are rounded up to, so parcels arriving close together start together.
+const ARRIVAL: f64 = 0.25;
+
+/// What the source needs to know about the pad and the air.
 struct Source<'a> {
     air: &'a Air,
     pad: &'a Pad,
-    /// Heat the plume radiates away before it mixes, as a share.
-    radiated: f64,
 }
 
 impl Source<'_> {
-    /// How far the jet goes against its buoyancy in the air at this height, m.
-    fn penetration(&self, flow: f64, q: &Products, thrust: f64, height: f64) -> f64 {
-        let a = self.air.at(height);
-        let heat = flow * q.heat * (1.0 - self.radiated);
-        let buoyancy = G0 * heat / (a.density * CP_AIR * a.temperature);
-        PENETRATION * morton_length(thrust, buoyancy, a.density)
-    }
-
-    /// How far behind the exits the exhaust of `f` is still a jet, m: to where it stops
-    /// penetrating, as `release` leaves the column there, or to the ground before that.
-    fn reach(&self, f: &Firing) -> f64 {
+    /// Follows the jet of `f` to the ground or to where it gives out.
+    fn fate(&self, f: &Firing) -> Fate {
         let (flow, q) = mixed_products(&f.flows);
+        let mut fate = Fate {
+            sample: JetSample {
+                t: f.t,
+                end: f.position.to_array(),
+                flow,
+                alumina: q.alumina,
+                soot: q.soot,
+                ..JetSample::default()
+            },
+            profile: Vec::new(),
+            grounded: 0.0,
+            at_ground: None,
+            end: None,
+        };
         let height = f.position.z.max(0.0);
-        if flow <= 0.0 || f.thrust <= 0.0 || height >= COLUMN_TOP {
-            return 0.0;
-        }
         let ground = if f.axis.z > 1e-3 {
             height / f.axis.z
         } else {
             f64::INFINITY
         };
-        self.penetration(flow, &q, f.thrust, height).min(ground)
+        if height >= JET_TOP {
+            return fate;
+        }
+        let Some(jet) = Jet::follow(self.air, f, ground) else {
+            return fate;
+        };
+        // What leaves now reaches the ground if it drops that far before it gives out; the jet drawn
+        // now runs to the ground while what left a little earlier is landing.
+        let (length, descent) = (jet.length(), jet.descent());
+        let grounded = if ground.is_finite() {
+            1.0 - smoothstep(1.0, NEAR_GROUND, ground / descent.max(1e-9))
+        } else {
+            0.0
+        };
+        let reach = length.min(ground);
+        fate.grounded = grounded;
+        fate.at_ground = (grounded > 0.0).then(|| jet.burnt(self.air, jet.where_dropped(ground.min(descent))));
+        fate.end = (grounded < 1.0).then(|| jet.burnt(self.air, length));
+        let s = &mut fate.sample;
+        s.reach = reach;
+        s.end = (f.position - f.axis * reach).to_array();
+        s.column = length < ground && height < COLUMN_TOP;
+        s.coflow = jet.coflow;
+        fate.profile = jet.stations(self.air, reach, f.exit_diameter);
+        fate
     }
 
-    /// The bodies the exhaust of `f` over `dt` seconds makes, with the deluge water `trench` and
-    /// `deck` (kg/s) it runs into, released at `t`.
-    fn release(&self, f: &Firing, dt: f64, trench: f64, deck: f64, t: f64) -> Vec<Body> {
-        let (flow, q) = mixed_products(&f.flows);
-        if flow <= 0.0 || f.thrust <= 0.0 {
-            return Vec::new();
-        }
-        let height = f.position.z.max(0.0);
-        let reach = self.penetration(flow, &q, f.thrust, 0.0);
-        let grounded = 1.0 - smoothstep(0.75 * reach, 1.25 * reach, height);
-        let heat = flow * q.heat * (1.0 - self.radiated);
+    /// The bodies `fate`'s exhaust over the `dt` seconds from `t` makes, each with when it lands
+    /// or gives out: it drifts with the wind meanwhile.
+    fn release(&self, f: &Firing, fate: &Fate, dt: f64, t: f64) -> Vec<(f64, Body)> {
         let mut out = Vec::new();
-        if grounded > 0.0 {
-            self.ground(
-                f,
-                flow,
-                &q,
-                heat * grounded * dt,
-                grounded * dt,
-                trench,
-                deck,
-                t,
-                &mut out,
-            );
+        let when = |age: f64| ((t + age) / ARRIVAL).ceil() * ARRIVAL;
+        if let Some(g) = &fate.at_ground {
+            let at = when(g.age);
+            let under = f.position - f.axis * g.descent + self.air.at(0.0).wind * (at - t);
+            self.ground(f, g, under, fate.grounded * dt, at, &mut out);
         }
-        if grounded < 1.0 && height < COLUMN_TOP {
-            // The jet gives out where it stops penetrating, behind the vehicle; what it took in on
-            // the way is in it, and it's left with the wind's speed.
-            let depth = self.penetration(flow, &q, f.thrust, height);
-            let at = f.position - f.axis * depth;
-            let a = self.air.at(at.z);
-            let d_s = momentum_diameter(flow, f.thrust, a.density);
-            let burnt = flow * (1.0 - grounded) * dt;
-            let taken = burnt * (JET_ENTRAINMENT * depth / d_s).max(1.0);
-            let air = (taken - burnt).max(q.oxygen * burnt / AIR_OXYGEN);
-            let parcel = exhaust_parcel(&q, burnt, &a, air, heat * (1.0 - grounded) * dt, 0.0, SPRAYED);
-            // Its slice of the column is as long as the vehicle climbed meanwhile.
+        if let Some(e) = fate.end.as_ref().filter(|_| f.position.z < COLUMN_TOP) {
+            // What passed where the jet gives out, with all it took in on the way; it's left with
+            // the wind's speed. Its slice of the column is as long as the vehicle climbed.
+            let at = when(e.age);
+            let mut place = f.position - f.axis * e.descent;
+            place += self.air.at(place.z).wind * (at - t);
+            let parcel = e.parcel.scaled((1.0 - fate.grounded) * dt);
             let path = f.velocity * dt;
             let kind = Kind::Column {
                 along: path.normalize_or(DVec3::Z),
                 length: path.length().max(1.0),
             };
-            out.push(Body::new(parcel, kind, at, None, t, &a));
+            out.push((at, Body::new(parcel, kind, place, None, at, &self.air.at(place.z))));
         }
         out
     }
 
-    /// The parcels of what reaches the ground: `heat` J and `seconds` of the firing's flow, which
-    /// runs into `trench` and `deck` kg/s of water.
-    #[allow(clippy::too_many_arguments)]
-    fn ground(
-        &self,
-        f: &Firing,
-        flow: f64,
-        q: &Products,
-        heat: f64,
-        seconds: f64,
-        trench: f64,
-        deck: f64,
-        t: f64,
-        out: &mut Vec<Body>,
-    ) {
-        let height = f.position.z.max(0.0);
+    /// The parcels of what reaches the ground, at `under` at `t`: `seconds` of the jet as it gets
+    /// there, `g`, which then runs into the deluge's water.
+    fn ground(&self, f: &Firing, g: &State, under: DVec3, seconds: f64, t: f64, out: &mut Vec<(f64, Body)>) {
+        if seconds <= 0.0 {
+            return;
+        }
+        let (trench, deck) = self.pad.water_at(t);
         let a = self.air.at(0.0);
-        let d_s = momentum_diameter(flow, f.thrust, a.density);
+        // Turned along the ground it is a jet in still air, taking in Ricou & Spalding's 0.32 of
+        // its exhaust per momentum diameter: 0.16·√(πρJ) a metre for momentum flux J.
+        let rate = 0.5 * JET_ENTRAINMENT * (PI * a.density * g.excess.max(0.0)).sqrt();
         // The trench takes what of the jet falls within its opening; the rest spreads over the
         // deck. Each part carries off the water it runs into in proportion: the trench's, and the
         // deck's sprayed onto the jet above it.
-        let jet_radius = 0.5 * f.exit_diameter + 0.2 * height;
+        let jet_radius = g.radius.max(0.5 * f.exit_diameter);
         let into_trench = match self.pad.opening {
             Some(w) if !self.pad.exits.is_empty() => ((0.5 * w / jet_radius).powi(2)).min(1.0),
             _ => 0.0,
@@ -883,28 +991,37 @@ impl Source<'_> {
             if share <= 0.0 {
                 return;
             }
-            let burnt = flow * share * seconds;
-            // Air taken in along the way down and out, and at least what the exhaust burns.
-            let taken = burnt * (JET_ENTRAINMENT * path / d_s).max(1.0);
-            let air = (taken - burnt).max(q.oxygen * burnt / AIR_OXYGEN);
-            let parcel = exhaust_parcel(q, burnt, &a, air, heat * share, water * share * seconds, drop);
-            let mut b = Body::new(parcel, Kind::Ground, at, Some(JET_ENTRAINMENT * burnt / d_s), t, &a);
+            let k = share * seconds;
+            let mut parcel = g.parcel.scaled(k);
+            parcel.absorb(&air_parcel(&a, rate * path * k));
+            if water > 0.0 {
+                parcel.spray += water * k;
+                parcel.drops += water * k / (4.0 / 3.0 * PI * drop.powi(3) * WATER_DENSITY);
+                parcel.enthalpy += water * k * C_LIQUID * a.temperature;
+            }
+            let mut b = Body::new(parcel, Kind::Ground, at, Some(rate * k), t, &a);
             b.position.z = b.radius;
-            b.velocity = direction * TURNED * f.thrust * share * seconds / b.thermo.mass;
-            out.push(b);
+            b.velocity = direction * TURNED * g.excess.max(0.0) * k / b.thermo.mass;
+            out.push((t, b));
         };
         let total_share: f64 = self.pad.exits.iter().map(|e| e.share).sum::<f64>().max(1e-9);
         for e in &self.pad.exits {
             let s = e.share / total_share;
             let dir = azimuth(e.azimuth_deg);
-            let path = height + self.pad.depth + e.distance;
-            put(into_trench * s, path, dir, dir * e.distance, trench + deck, ATOMISED);
+            put(
+                into_trench * s,
+                self.pad.depth + e.distance,
+                dir,
+                dir * e.distance,
+                trench + deck,
+                ATOMISED,
+            );
         }
         for i in 0..RADIAL {
             let dir = azimuth(360.0 * (i as f64 + 0.5) / RADIAL as f64);
-            let at = DVec3::new(f.position.x, f.position.y, 0.0) + dir * jet_radius;
+            let at = DVec3::new(under.x, under.y, 0.0) + dir * jet_radius;
             let share = (1.0 - into_trench) / RADIAL as f64;
-            put(share, height + jet_radius, dir, at, deck, SPRAYED);
+            put(share, jet_radius, dir, at, deck, SPRAYED);
         }
     }
 }
@@ -925,64 +1042,57 @@ fn radius(volume: f64) -> f64 {
 }
 
 /// Exhaust from `firings` (in time order, `RELEASE` s apart or closer) turned into the cloud.
-/// `heat_lost` is the share of the exhaust's heat radiated by the plume before it mixes.
-pub fn simulate(atmosphere: &Atmosphere, pad: &Pad, pad_alt: f64, firings: &[Firing], heat_lost: f64) -> CloudRecord {
-    run(atmosphere, pad, pad_alt, firings, heat_lost, &mut |_, _, _| {})
+pub fn simulate(atmosphere: &Atmosphere, pad: &Pad, pad_alt: f64, firings: &[Firing]) -> CloudRecord {
+    run(atmosphere, pad, pad_alt, firings, &mut |_, _, _| {})
 }
 
-/// Sees the parcels and the air at every sample.
-type Watch<'a> = &'a mut dyn FnMut(f64, &[Option<Body>], &Air);
+/// Sees the parcels and the lumps drawn of them at every sample.
+type Watch<'a> = &'a mut dyn FnMut(f64, &[Option<Body>], &[Lump]);
 
-/// The cloud's record; `watch` sees the parcels and the air at every sample.
-fn run(
-    atmosphere: &Atmosphere,
-    pad: &Pad,
-    pad_alt: f64,
-    firings: &[Firing],
-    heat_lost: f64,
-    watch: Watch,
-) -> CloudRecord {
+/// The cloud's record; `watch` sees the parcels and their lumps at every sample.
+fn run(atmosphere: &Atmosphere, pad: &Pad, pad_alt: f64, firings: &[Firing], watch: Watch) -> CloudRecord {
     let (Some(first), Some(last)) = (firings.first(), firings.last()) else {
         return CloudRecord::default();
     };
     let air = Air::new(atmosphere, pad_alt);
-    let source = Source {
-        air: &air,
-        pad,
-        radiated: heat_lost,
-    };
+    let source = Source { air: &air, pad };
+    let fates: Vec<Fate> = firings.iter().map(|f| source.fate(f)).collect();
+    // Every parcel the exhaust makes, in the order they land or give out.
+    let mut released = Vec::new();
+    let (mut at, mut fi) = (first.t, 0);
+    while at <= last.t + 1e-9 {
+        while fi + 1 < firings.len() && firings[fi + 1].t <= at + 1e-9 {
+            fi += 1;
+        }
+        let f = &firings[fi];
+        let interval = if f.position.z > SPARSE { 2.0 * RELEASE } else { RELEASE };
+        released.extend(source.release(f, &fates[fi], interval, at));
+        at += interval;
+    }
+    released.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut released = released.into_iter().peekable();
     let mut bodies: Vec<Option<Body>> = Vec::new();
     let mut lumps: Vec<Lump> = Vec::new();
     let mut times = Vec::new();
     let mut data: Vec<Vec<[f32; STRIDE]>> = Vec::new();
     let mut t = first.t;
-    let mut next_release = first.t;
     let mut next_sample = first.t;
-    let mut fi = 0;
     loop {
-        while next_release <= t + 1e-9 && next_release <= last.t {
-            while fi + 1 < firings.len() && firings[fi + 1].t <= next_release + 1e-9 {
-                fi += 1;
-            }
-            let f = &firings[fi];
-            let interval = if f.position.z > SPARSE { 2.0 * RELEASE } else { RELEASE };
-            let (trench, deck) = pad.water_at(next_release);
-            for b in source.release(f, interval, trench, deck, next_release) {
-                lumps.push(Lump {
-                    body: bodies.len(),
-                    head: DVec3::ZERO,
-                    tail: DVec3::ZERO,
-                    radius: 1.0,
-                    own: true,
-                });
-                bodies.push(Some(b));
-            }
-            next_release += interval;
+        while let Some((_, b)) = released.next_if(|r| r.0 <= t + 1e-9) {
+            lumps.push(Lump {
+                body: bodies.len(),
+                head: DVec3::ZERO,
+                tail: DVec3::ZERO,
+                radius: 1.0,
+                height: 1.0,
+                own: true,
+            });
+            bodies.push(Some(b));
         }
         if t >= next_sample - 1e-9 {
             times.push(t);
             data.push(sample(&air, &bodies, &lumps, t));
-            watch(t, &bodies, &air);
+            watch(t, &bodies, &lumps);
             next_sample = t + SAMPLES.iter().find(|s| t < s.0).map_or(5.0, |s| s.1);
         }
         if t >= CLOUD_END {
@@ -991,8 +1101,8 @@ fn run(
         // Parcels step on their own between releases and samples, each as finely as it needs;
         // they meet only here.
         let mut next = next_sample.min(t + MAX_STEP);
-        if next_release <= last.t {
-            next = next.min(next_release);
+        if let Some(r) = released.peek() {
+            next = next.min(r.0);
         }
         for b in bodies.iter_mut().flatten() {
             advance(b, &air, next - t);
@@ -1012,19 +1122,15 @@ fn run(
             lumps: n,
             fields: CLOUD_FIELDS.to_vec(),
             times,
-            jet: firings
-                .iter()
-                .map(|f| {
-                    let reach = source.reach(f);
-                    JetSample {
-                        t: f.t,
-                        reach,
-                        end: (f.position - f.axis * reach).to_array(),
-                    }
-                })
-                .collect(),
+            jet: fates.iter().map(|f| f.sample.clone()).collect(),
+            stations: jet::STATIONS,
+            jet_fields: JET_FIELDS.to_vec(),
         },
         data: flat,
+        jet: fates
+            .iter()
+            .flat_map(|f| (0..jet::STATIONS).flat_map(|i| f.profile.get(i).copied().unwrap_or_default()))
+            .collect(),
     }
 }
 
@@ -1074,6 +1180,15 @@ fn step(b: &mut Body, air: &Air, dt: f64) {
     let spray_time = spray(b, &a, dt);
     b.thermo = b.parcel.thermo(a.pressure, th.temperature);
     b.radius = b.size();
+    let spreading = if b.kind == Kind::Ground && b.jet.is_none() {
+        spreading(b, air)
+    } else {
+        0.0
+    };
+    if spreading > 0.0 {
+        let a = b.axes().0 + spreading * dt;
+        b.flat = (a / b.radius).powi(3);
+    }
     // A jet becomes a thermal once its buoyancy could carry it as fast as its momentum still does,
     // or already carries it faster.
     if b.jet.is_some() {
@@ -1088,7 +1203,25 @@ fn step(b: &mut Body, air: &Air, dt: f64) {
     let rel = (b.velocity - a.wind).length() + 1e-6;
     let mut next = (0.1 * b.radius / rel).min(0.05 * b.thermo.mass / entrainment(b, &a).max(1e-9));
     next = next.min(0.2 * spray_time).min(MAX_STEP);
+    if spreading > 0.0 {
+        next = next.min(0.05 * b.axes().0 / spreading);
+    }
     b.dt = next.max(1e-4);
+}
+
+/// How fast a thermal's rim runs out, m/s. Once it climbs slower than its rim would run out as an
+/// intrusion it spreads at its level as one, the stratification across its height pressing its top
+/// down and its bottom up; climbing faster it holds its shape, growing as it takes in air.
+fn spreading(b: &Body, air: &Air) -> f64 {
+    let c = b.axes().1;
+    let z = b.position.z;
+    let n = air.stability(z - c, z + c).max(0.0).sqrt();
+    // The spheroid's mean thickness, its volume over its footprint.
+    let front = INTRUSION_FROUDE * n * (4.0 / 3.0 * c) / 2.0;
+    if front <= 0.0 {
+        return 0.0;
+    }
+    front * (1.0 - b.velocity.z.abs() / front).max(0.0)
 }
 
 /// The deluge's drops evaporate, at the rate vapour diffuses off them at the wet-bulb temperature,
@@ -1102,6 +1235,7 @@ fn spray(b: &mut Body, a: &Ambient, dt: f64) -> f64 {
     let th = b.thermo;
     let r = b.spray_radius();
     let fall = fall_speed(r, a.density);
+    let height = b.axes().1;
     let p = &mut b.parcel;
     let wet = p.wet_bulb(&th, a.pressure, b.wet);
     b.wet = wet;
@@ -1124,12 +1258,12 @@ fn spray(b: &mut Body, a: &Ambient, dt: f64) -> f64 {
             p.drops = 0.0;
         }
     }
-    let out = (0.75 * fall / b.radius * dt).min(1.0);
+    let out = (0.75 * fall / height * dt).min(1.0);
     let lost = p.spray * out;
     p.enthalpy -= lost * C_LIQUID * th.temperature;
     p.spray -= lost;
     p.drops -= p.drops * out;
-    lifetime.min(b.radius / fall)
+    lifetime.min(height / fall)
 }
 
 /// Thermals that have run into each other become one: what they hold and their momentum add up.
@@ -1146,13 +1280,18 @@ fn merge(bodies: &mut [Option<Body>], lumps: &mut [Lump], air: &Air, t: f64) {
             if a.jet.is_some() || b.jet.is_some() {
                 continue;
             }
-            let apart = a.position.distance(b.position);
+            // A column's slice joins once all of it is inside, as far as its ends reach.
             let engulfs = |cloud: &Body, column: &Body| match column.kind {
-                Kind::Column { length, .. } => apart + column.radius + 0.5 * length < cloud.radius,
+                Kind::Column { length, .. } => {
+                    cloud.depth(column.position) + (column.radius + 0.5 * length) / cloud.axes().1 < 1.0
+                }
                 Kind::Ground => false,
             };
             let joins = match (a.kind, b.kind) {
-                (Kind::Ground, Kind::Ground) => apart < a.radius.max(b.radius),
+                (Kind::Ground, Kind::Ground) => {
+                    let (big, small) = if a.radius >= b.radius { (a, b) } else { (b, a) };
+                    big.depth(small.position) < 1.0
+                }
                 (Kind::Ground, Kind::Column { .. }) => engulfs(a, b),
                 (Kind::Column { .. }, Kind::Ground) => engulfs(b, a),
                 _ => false,
@@ -1177,17 +1316,25 @@ fn merge(bodies: &mut [Option<Body>], lumps: &mut [Lump], air: &Air, t: f64) {
                 born: a.born.min(b.born),
                 thermo,
                 radius: 0.0,
+                flat: 1.0,
                 dt: a.dt.min(b.dt),
                 wet: a.wet.min(b.wet),
             };
             merged.radius = merged.size();
-            // Every lump either carried keeps its place and size, now carried by the merged one.
+            // As thick as the two were between them, and as wide as that leaves room for.
+            let top = (a.position.z + a.reach()).max(b.position.z + b.reach());
+            let base = (a.position.z - a.reach()).min(b.position.z - b.reach());
+            merged.flat = (2.0 * merged.radius / (top - base)).powf(1.5).max(1.0);
+            let (across, up) = merged.axes();
+            let scale = DVec3::new(across, across, up);
+            // Every lump either carried keeps its place and shape, now carried by the merged one.
             for l in lumps.iter_mut().filter(|l| l.body == i || l.body == j) {
                 let owner = if l.body == i { &a } else { &b };
-                let (head, tail, r) = place(l, owner, t);
-                l.head = (head - merged.position) / merged.radius;
-                l.tail = (tail - merged.position) / merged.radius;
-                l.radius = r / merged.radius;
+                let p = place(l, owner, t);
+                l.head = (p.head - merged.position) / scale;
+                l.tail = (p.tail - merged.position) / scale;
+                l.radius = p.radius / across;
+                l.height = p.radius / p.flat / up;
                 l.body = i;
                 l.own = false;
             }
@@ -1197,27 +1344,34 @@ fn merge(bodies: &mut [Option<Body>], lumps: &mut [Lump], air: &Air, t: f64) {
     }
 }
 
-/// Where a lump is now: its capsule's head and tail (m from the pad) and radius (m).
-fn place(l: &Lump, b: &Body, t: f64) -> (DVec3, DVec3, f64) {
+/// Where a lump is now.
+fn place(l: &Lump, b: &Body, t: f64) -> Placed {
+    let (across, up) = b.axes();
     if l.own {
-        return match b.kind {
+        let (head, tail) = match b.kind {
             // Streaked back along its path over the time between releases, as the stream it's part
             // of, but no further back than where it was released.
-            Kind::Ground => {
-                let tail = b.position - b.velocity * RELEASE.min(t - b.born).max(0.0);
-                (b.position, tail, b.radius)
-            }
+            Kind::Ground => (b.position, b.position - b.velocity * RELEASE.min(t - b.born).max(0.0)),
             Kind::Column { along, length } => {
                 let half = along * 0.5 * length;
-                (b.position + half, b.position - half, b.radius)
+                (b.position + half, b.position - half)
             }
         };
+        return Placed {
+            head,
+            tail,
+            radius: across,
+            flat: across / up,
+        };
     }
-    (
-        b.position + l.head * b.radius,
-        b.position + l.tail * b.radius,
-        l.radius * b.radius,
-    )
+    let scale = DVec3::new(across, across, up);
+    let radius = l.radius * across;
+    Placed {
+        head: b.position + l.head * scale,
+        tail: b.position + l.tail * scale,
+        radius,
+        flat: radius / (l.height * up),
+    }
 }
 
 /// Extinction coefficient of what's condensed in a parcel, m⁻¹. The parcel is no more mixed than
@@ -1225,14 +1379,14 @@ fn place(l: &Lump, b: &Body, t: f64) -> (DVec3, DVec3, f64) {
 /// from that air (or as far as its makeup allows), evenly, so its moister, cooler fringes may fog
 /// where its mean would be clear, as a breath does. In each, the condensate shares itself among the
 /// nuclei there.
-fn condensate_extinction(b: &Body, a: &Ambient) -> f64 {
+fn condensate_extinction(parcel: &Parcel, thermo: &Thermo, a: &Ambient) -> f64 {
     let around = air_parcel(a, 1.0);
     let mut sum = 0.0;
     let mut count = 0;
-    let mut hint = b.thermo.temperature;
+    let mut hint = thermo.temperature;
     for k in 0..MIXTURES {
         let g = 2.0 * (k as f64 + 0.5) / MIXTURES as f64;
-        let Some(mix) = b.parcel.diluted(&around, g, b.thermo.temperature) else {
+        let Some(mix) = parcel.diluted(&around, g, thermo.temperature) else {
             continue;
         };
         let th = mix.thermo(a.pressure, hint);
@@ -1253,15 +1407,15 @@ fn condensate_extinction(b: &Body, a: &Ambient) -> f64 {
 }
 
 fn sample(air: &Air, bodies: &[Option<Body>], lumps: &[Lump], t: f64) -> Vec<[f32; STRIDE]> {
-    let placed: Vec<Option<(DVec3, DVec3, f64)>> = lumps
+    let placed: Vec<Option<Placed>> = lumps
         .iter()
         .map(|l| bodies[l.body].as_ref().map(|b| place(l, b, t)))
         .collect();
     // The volume each parcel's lumps fill between them, to share out what it holds.
     let mut filled = vec![0.0; bodies.len()];
     for (l, p) in lumps.iter().zip(&placed) {
-        if let Some((head, tail, r)) = p {
-            filled[l.body] += capsule_volume(*head, *tail, *r);
+        if let Some(p) = p {
+            filled[l.body] += p.volume();
         }
     }
     let state: Vec<Option<(f64, f64)>> = bodies
@@ -1275,7 +1429,7 @@ fn sample(air: &Air, bodies: &[Option<Body>], lumps: &[Lump], t: f64) -> Vec<[f3
                 } else {
                     0.0
                 };
-                (condensate_extinction(&b, &a) * b.thermo.volume, spray)
+                (condensate_extinction(&b.parcel, &b.thermo, &a) * b.thermo.volume, spray)
             })
         })
         .collect();
@@ -1283,19 +1437,18 @@ fn sample(air: &Air, bodies: &[Option<Body>], lumps: &[Lump], t: f64) -> Vec<[f3
         .iter()
         .zip(&placed)
         .map(|(l, p)| {
-            let (Some(b), Some((condensate, spray)), Some((head, tail, r))) = (bodies[l.body], state[l.body], *p)
-            else {
+            let (Some(b), Some((condensate, spray)), Some(p)) = (bodies[l.body], state[l.body], *p) else {
                 return [0.0; STRIDE];
             };
-            let share = capsule_volume(head, tail, r) / filled[l.body];
+            let share = p.volume() / filled[l.body];
             [
-                head.x as f32,
-                head.y as f32,
-                head.z as f32,
-                tail.x as f32,
-                tail.y as f32,
-                tail.z as f32,
-                r as f32,
+                p.head.x as f32,
+                p.head.y as f32,
+                p.head.z as f32,
+                p.tail.x as f32,
+                p.tail.y as f32,
+                p.tail.z as f32,
+                p.radius as f32,
                 (condensate * share) as f32,
                 (spray * share) as f32,
                 (b.parcel.alumina * share) as f32,
@@ -1306,13 +1459,10 @@ fn sample(air: &Air, bodies: &[Option<Body>], lumps: &[Lump], t: f64) -> Vec<[f3
                 } else {
                     0.0
                 },
+                p.flat as f32,
             ]
         })
         .collect()
-}
-
-fn capsule_volume(head: DVec3, tail: DVec3, r: f64) -> f64 {
-    PI * r * r * (head.distance(tail) + 4.0 / 3.0 * r)
 }
 
 #[cfg(test)]
@@ -1320,11 +1470,14 @@ mod tests {
     use super::*;
     use crate::mission::{TrenchExit, Water, WaterInto};
 
-    /// Virtual potential temperature at a height, K.
-    fn theta_v(air: &Air, z: f64) -> f64 {
-        let a = air.at(z);
-        let mixing = a.humidity / (1.0 - a.humidity);
-        a.temperature * (1.0 + 0.608 * mixing / (1.0 + mixing)) * (100_000.0 / a.pressure).powf(R_AIR / CP_AIR)
+    impl Placed {
+        fn top(&self) -> f64 {
+            self.head.z.max(self.tail.z) + self.radius / self.flat
+        }
+
+        fn base(&self) -> f64 {
+            self.head.z.min(self.tail.z) - self.radius / self.flat
+        }
     }
 
     #[test]
@@ -1340,7 +1493,7 @@ mod tests {
         let mut b = Body::new(parcel, Kind::Ground, DVec3::new(0.0, 0.0, z0), None, 0.0, &a);
         let buoyancy = G0 * (a.density * b.thermo.volume - b.thermo.mass);
         let (lo, hi) = (z0, z0 + 1_500.0);
-        let n2 = G0 / theta_v(&air, 0.5 * (lo + hi)) * (theta_v(&air, hi) - theta_v(&air, lo)) / (hi - lo);
+        let n2 = G0 * (air.theta_v(hi) / air.theta_v(lo)).ln() / (hi - lo);
         let theory = (8.0 * buoyancy / (4.0 / 3.0 * PI) / (ALPHA.powi(3) * n2)).powf(0.25);
         let mut top: f64 = 0.0;
         for _ in 0..1_200 {
@@ -1355,9 +1508,51 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_cloud_that_stops_climbing_in_stable_air_spreads_at_its_level() {
+        // A cloud as dense as the air around it, at rest. Above the mixed layer the stratification
+        // spreads it as an intrusion whose rim runs out at Fr·N·h/2, h its mean thickness V/(πa²):
+        // however much air it takes in, how much wider than tall it is, (a/r)³, grows at 2·Fr·N.
+        let air = Air::new(&florida_afternoon(), 0.0);
+        let cloud = |z: f64| {
+            let a = air.at(z);
+            let mass = a.density * 4.0 / 3.0 * PI * 200.0_f64.powi(3);
+            Body::new(
+                air_parcel(&a, mass),
+                Kind::Ground,
+                DVec3::new(0.0, 0.0, z),
+                None,
+                0.0,
+                &a,
+            )
+        };
+        let mut b = cloud(2_500.0);
+        let mut theory = 1.0;
+        for _ in 0..600 {
+            let c = b.axes().1;
+            let before = air.stability(b.position.z - c, b.position.z + c).sqrt();
+            advance(&mut b, &air, 1.0);
+            let c = b.axes().1;
+            let after = air.stability(b.position.z - c, b.position.z + c).sqrt();
+            theory += INTRUSION_FROUDE * (before + after);
+        }
+        assert!(
+            (b.flat / theory - 1.0).abs() < 0.01,
+            "{:.2} times wider than tall, theory {theory:.2}",
+            b.flat
+        );
+        let (a, c) = b.axes();
+        assert!(a > 8.0 * c, "{a:.0} m across, {c:.0} m up");
+        assert!((b.position.z - 2_500.0).abs() < 1.0, "drifted to {:.0} m", b.position.z);
+        // In the mixed layer, where the air is neutral, nothing presses it flat.
+        let mut b = cloud(500.0);
+        advance(&mut b, &air, 600.0);
+        assert_eq!(b.flat, 1.0);
+    }
+
     /// A Shuttle at LC-39A, as it flew: three RS-25s lit 6.6 s before the two solid boosters,
     /// climbing at 5.3 m/s², and the pad's 57 m³/s of water at its peak.
-    fn shuttle() -> (Pad, Vec<Firing>, f64) {
+    fn shuttle() -> (Pad, Vec<Firing>) {
         let exit = |azimuth_deg| TrenchExit {
             azimuth_deg,
             distance: 60.0,
@@ -1405,10 +1600,12 @@ mod tests {
                 flows,
                 thrust,
                 exit_diameter: if t >= 0.0 { 6.69 } else { 3.98 },
+                // The main engines' 3,600 K and the boosters' 3,450 K, by flow.
+                chamber_temperature: if t >= 0.0 { 3_470.0 } else { 3_600.0 },
             });
             t += RELEASE;
         }
-        (pad, firings, RADIATED_GAS + (RADIATED_SOLID - RADIATED_GAS) * 0.86)
+        (pad, firings)
     }
 
     /// A Florida afternoon: the ground heated to 302 K, the air mixed dry-adiabatically to 1 km
@@ -1454,30 +1651,33 @@ mod tests {
 
     #[test]
     fn a_shuttle_ground_cloud_settles_where_measured_ones_did() {
-        let (pad, firings, radiated) = shuttle();
-        // The biggest of the ground cloud's thermals, sample by sample.
+        let (pad, firings) = shuttle();
+        // The biggest of the ground cloud's thermals, sample by sample: its centre, and the top and
+        // base of the lumps it's drawn as, which keep their places as thermals merge side by side
+        // where the sphere of its volume would reach far lower.
         let mut track = Vec::new();
-        run(
-            &florida_afternoon(),
-            &pad,
-            0.0,
-            &firings,
-            radiated,
-            &mut |t, bodies, _| {
-                let ground = bodies.iter().flatten().filter(|b| b.kind == Kind::Ground);
-                if let Some(b) = ground.max_by(|a, b| a.thermo.mass.total_cmp(&b.thermo.mass)) {
-                    track.push((t, b.position.z, b.radius));
+        run(&florida_afternoon(), &pad, 0.0, &firings, &mut |t, bodies, lumps| {
+            let ground = bodies
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| b.filter(|b| b.kind == Kind::Ground).map(|b| (i, b)));
+            if let Some((i, b)) = ground.max_by(|a, b| a.1.thermo.mass.total_cmp(&b.1.thermo.mass)) {
+                let (mut top, mut base) = (f64::NEG_INFINITY, f64::INFINITY);
+                for l in lumps.iter().filter(|l| l.body == i) {
+                    let p = place(l, &b, t);
+                    top = top.max(p.top());
+                    base = base.min(p.base());
                 }
-            },
-        );
+                track.push((t, b.position.z, top, base));
+            }
+        });
         // Measured Shuttle clouds topped out at 1.3–3.5 km with their bases at 0.6–1 km within
         // 4–6 minutes (NASA TM-74044, TP-2258); Titan IV clouds' centres settled at 1.0–1.9 km.
-        let &(_, centre, radius) = track
+        let &(_, centre, top, base) = track
             .iter()
             .filter(|x| x.0 < 600.0)
             .max_by(|a, b| a.1.total_cmp(&b.1))
             .expect("a ground cloud");
-        let (top, base) = (centre + radius, centre - radius);
         let settled = track.iter().find(|x| x.1 >= 0.9 * centre).expect("rises").0;
         let report = format!("centre {centre:.0} m, top {top:.0} m, base {base:.0} m, 90% up at {settled:.0} s");
         assert!((900.0..2_000.0).contains(&centre), "{report}");
@@ -1488,8 +1688,8 @@ mod tests {
 
     #[test]
     fn the_jet_runs_into_the_ground_then_gives_out_in_the_air() {
-        let (pad, firings, radiated) = shuttle();
-        let record = run(&florida_afternoon(), &pad, 0.0, &firings, radiated, &mut |_, _, _| {});
+        let (pad, firings) = shuttle();
+        let record = run(&florida_afternoon(), &pad, 0.0, &firings, &mut |_, _, _| {});
         let jet = &record.info.jet;
         assert_eq!(jet.len(), firings.len());
         // On the pad the exhaust runs into the ground just below the exits.
@@ -1498,6 +1698,7 @@ mod tests {
         let j = &jet[on_pad];
         assert!((j.reach - height).abs() < 1e-9, "{} m from {height} m up", j.reach);
         assert!(j.end[2].abs() < 1e-9, "ends {} m up", j.end[2]);
+        assert!(!j.column);
         // At the top it gives out in the air, where the column starts.
         let (j, f) = (&jet[firings.len() - 1], &firings[firings.len() - 1]);
         let ground = f.position.z / f.axis.z;
@@ -1507,12 +1708,21 @@ mod tests {
             j.reach
         );
         assert!((f.position.z - j.end[2] - j.reach * f.axis.z).abs() < 1e-6);
+        assert!(j.column);
+        // Its profile runs from the exits out to where it ends.
+        let fields = JET_FIELDS.len();
+        assert_eq!(record.jet.len(), firings.len() * jet::STATIONS * fields);
+        let last = &record.jet[(firings.len() - 1) * jet::STATIONS * fields..];
+        let xs: Vec<f32> = last.chunks(fields).map(|s| s[0]).collect();
+        assert!(xs.windows(2).all(|w| w[0] < w[1]), "{xs:?}");
+        assert!(((xs[jet::STATIONS - 1] as f64) / j.reach - 1.0).abs() < 1e-5);
+        assert!((xs[0] as f64) < 0.25 * f.exit_diameter + 1e-6);
     }
 
     #[test]
     fn the_cloud_keeps_all_the_exhaust_it_was_given() {
         // The Shuttle's first half minute, all of it below where releases thin out.
-        let (pad, mut firings, radiated) = shuttle();
+        let (pad, mut firings) = shuttle();
         firings.retain(|f| f.t <= 30.0);
         assert!(firings.iter().all(|f| f.position.z < SPARSE));
         let (mut gas, mut alumina) = (0.0, 0.0);
@@ -1522,19 +1732,12 @@ mod tests {
             alumina += q.alumina * flow * RELEASE;
         }
         let mut held = (0.0, 0.0);
-        run(
-            &florida_afternoon(),
-            &pad,
-            0.0,
-            &firings,
-            radiated,
-            &mut |_, bodies, _| {
-                held = bodies
-                    .iter()
-                    .flatten()
-                    .fold((0.0, 0.0), |s, b| (s.0 + b.parcel.gas, s.1 + b.parcel.alumina));
-            },
-        );
+        run(&florida_afternoon(), &pad, 0.0, &firings, &mut |_, bodies, _| {
+            held = bodies
+                .iter()
+                .flatten()
+                .fold((0.0, 0.0), |s, b| (s.0 + b.parcel.gas, s.1 + b.parcel.alumina));
+        });
         assert!((held.0 / gas - 1.0).abs() < 1e-9, "gas {} of {gas}", held.0);
         assert!((held.1 / alumina - 1.0).abs() < 1e-9, "alumina {} of {alumina}", held.1);
     }

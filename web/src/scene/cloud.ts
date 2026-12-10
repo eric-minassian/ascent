@@ -12,7 +12,14 @@
 // kilometres long, is drawn slice by slice in closed form: a Gaussian tube's optical depth along a
 // ray and toward the Sun.
 import * as THREE from 'three';
-import { type CloudFrame, type CloudTrack, emptyFrame } from '../sim/cloud.ts';
+import {
+  type CloudFrame,
+  type CloudTrack,
+  emptyFrame,
+  emptyProfile,
+  JET_STRIDE,
+  type JetProfile,
+} from '../sim/cloud.ts';
 import {
   ALUMINA_ALBEDO,
   BLACKBODY_GLSL,
@@ -154,6 +161,7 @@ attribute vec3 iSeed;
 flat varying vec3 vHead;
 flat varying vec3 vTail;
 flat varying float vRadius;
+flat varying float vFlat;
 flat varying vec4 vMatter;
 flat varying vec3 vSeed;
 
@@ -161,10 +169,12 @@ void main() {
   vHead = iHead.xyz;
   vTail = iTail.xyz;
   vRadius = iHead.w;
+  vFlat = iTail.w;
   vMatter = iMatter;
   vSeed = iSeed;
-  vec3 lo = min(iHead.xyz, iTail.xyz) - iHead.w;
-  vec3 hi = max(iHead.xyz, iTail.xyz) + iHead.w;
+  vec3 extent = vec3(iHead.w, iHead.w / iTail.w, iHead.w);
+  vec3 lo = min(iHead.xyz, iTail.xyz) - extent;
+  vec3 hi = max(iHead.xyz, iTail.xyz) + extent;
   // Only lumps that reach this layer draw into it, over their footprint.
   if (layerY < lo.y - halfVoxel || layerY > hi.y + halfVoxel) {
     gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
@@ -183,6 +193,7 @@ uniform float layerY;
 flat varying vec3 vHead;
 flat varying vec3 vTail;
 flat varying float vRadius;
+flat varying float vFlat;
 flat varying vec4 vMatter;
 flat varying vec3 vSeed;
 layout(location = 0) out vec4 matter;
@@ -194,16 +205,19 @@ void main() {
     layerY,
     boxMin.z + gl_FragCoord.y / gridSize.y * boxSize.z
   );
-  vec3 ab = vTail - vHead;
+  // A lump squashed upright by vFlat is a round capsule stretched back by it.
+  vec3 squash = vec3(1.0, vFlat, 1.0);
+  vec3 d = (p - vHead) * squash;
+  vec3 ab = (vTail - vHead) * squash;
   float l2 = dot(ab, ab);
-  float h = l2 > 0.0 ? clamp(dot(p - vHead, ab) / l2, 0.0, 1.0) : 0.0;
-  float x = length(p - vHead - ab * h) / vRadius;
+  float h = l2 > 0.0 ? clamp(dot(d, ab) / l2, 0.0, 1.0) : 0.0;
+  float x = length(d - ab * h) / vRadius;
   if (x >= 1.0) discard;
   float f = (1.0 - x * x) * (1.0 - x * x);
   // Scattering, grey absorption, soot's absorption and soot's absorption times its temperature.
   matter = vec4(vMatter.xyz, vMatter.z * vMatter.w) * f;
   // Where in its own lump each point is, in its radii, for the billows to ride with it.
-  vec3 q = (p - 0.5 * (vHead + vTail)) / vRadius + vSeed;
+  vec3 q = (p - 0.5 * (vHead + vTail)) * squash / vRadius + vSeed;
   shape = vec4(q * f, f);
 }`;
 
@@ -619,6 +633,23 @@ function crossSections(frame: CloudFrame, i: number, out: [number, number, numbe
   return out;
 }
 
+/**
+ * The column's first slice where the jet gives out: a Gaussian tube of the jet's top-hat radius
+ * there has the jet's own profile, and holds per metre what passes in a second over the metres it
+ * moves past the vehicle in that second. Fills `out` as a slice's carried values; its radius, m.
+ */
+function jetEnd(jet: JetProfile, out: [number, number, number, number]): number {
+  const last = (jet.count - 1) * JET_STRIDE;
+  const at = (k: number) => jet.stations[last + k] ?? 0;
+  const perMetre = jet.flow / Math.max(at(2), 1);
+  const alumina = perMetre * jet.alumina * ALUMINA_EXTINCTION;
+  out[0] = perMetre * at(5) + alumina * ALUMINA_ALBEDO;
+  out[1] = alumina * (1 - ALUMINA_ALBEDO);
+  out[2] = perMetre * jet.soot * SOOT_ABSORPTION;
+  out[3] = at(4);
+  return at(1);
+}
+
 /** The pad's east-north-up metres as the cloud group's x east, y up, z south. */
 function local(v: Float32Array, i: number, out: THREE.Vector3): THREE.Vector3 {
   return out.set(v[i * 3] ?? 0, v[i * 3 + 2] ?? 0, -(v[i * 3 + 1] ?? 0));
@@ -668,7 +699,8 @@ export class ExhaustCloud {
     inverse: new THREE.Quaternion(),
     sections: [0, 0, 0] as [number, number, number],
     color: new THREE.Color(),
-    jetEnd: [0, 0, 0],
+    extent: new THREE.Vector3(),
+    jet: emptyProfile(0),
     box: new THREE.Box3(),
     sphere: new THREE.Sphere(),
     frustum: new THREE.Frustum(),
@@ -835,6 +867,7 @@ export class ExhaustCloud {
     this.splatted = Number.NaN;
     const lumps = track?.lumps ?? 0;
     this.frame = emptyFrame(lumps);
+    this.scratch.jet = emptyProfile(track?.stations ?? 0);
     const splat = splatInstances(this.quad, lumps);
     this.splat.geometry.dispose();
     this.splat.geometry = splat.geometry;
@@ -926,8 +959,9 @@ export class ExhaustCloud {
       chosen.push(i);
       local(frame.head, i, a);
       local(frame.tail, i, b);
-      lo.min(s.c.copy(a).min(b).subScalar(r));
-      hi.max(s.c.copy(a).max(b).addScalar(r));
+      const extent = s.extent.set(r, r / (frame.flat[i] ?? 1), r);
+      lo.min(s.c.copy(a).min(b).sub(extent));
+      hi.max(s.c.copy(a).max(b).add(extent));
     }
     if (chosen.length === 0) return false;
     const size = hi.sub(lo);
@@ -952,12 +986,16 @@ export class ExhaustCloud {
       chosen.forEach((i, k) => {
         local(frame.head, i, a);
         local(frame.tail, i, b);
-        // Lumps under a voxel across are spread over a voxel or so, holding what they did.
-        const r = Math.max(frame.radius[i] ?? 0, 0.75 * coarse);
-        const spread = Math.PI * r * r * (a.distanceTo(b) * PROFILE_DISC + r * PROFILE_BALL);
+        // Lumps under a voxel across or up are spread over a voxel or so, holding what they did.
+        const across = frame.radius[i] ?? 0;
+        const r = Math.max(across, 0.75 * coarse);
+        const squash = r / Math.max(across / (frame.flat[i] ?? 1), 0.75 * voxel.y);
+        // Its profile's volume: a round capsule's, stretched back upright, over the squash.
+        const along = Math.hypot(b.x - a.x, (b.y - a.y) * squash, b.z - a.z);
+        const spread = (Math.PI * r * r * (along * PROFILE_DISC + r * PROFILE_BALL)) / squash;
         const [sc, ab, so] = crossSections(frame, i, s.sections);
         head.set([a.x, a.y, a.z, r], k * 4);
-        tail.set([b.x, b.y, b.z, 0], k * 4);
+        tail.set([b.x, b.y, b.z, squash], k * 4);
         matter.set([sc / spread, ab / spread, so / spread, frame.temperature[i] ?? 0], k * 4);
         // Each lump's billows are its own.
         const n = frame.index[i] ?? 0;
@@ -1008,7 +1046,8 @@ export class ExhaustCloud {
     // released since the last sample would only be growing in there, so the newest grown one
     // stretches to meet the jet instead.
     const grown = slices.filter((i) => (frame.grown[i] ?? 1) >= 1);
-    const bridged = grown.length > 0 && (this.track?.jetAt(input.time, s.jetEnd) ?? 0) > 0;
+    const jet = s.jet;
+    const bridged = grown.length > 0 && !!this.track?.jetProfile(input.time, jet) && jet.column && jet.count > 0;
     const chain = bridged ? grown : slices;
     const n = chain.length;
     if (n === 0) return false;
@@ -1022,9 +1061,11 @@ export class ExhaustCloud {
     const points: THREE.Vector3[] = [local(frame.tail, chain[0] ?? 0, new THREE.Vector3())];
     for (const i of chain) points.push(middle(i, new THREE.Vector3()));
     points.push(local(frame.head, chain[n - 1] ?? 0, new THREE.Vector3()));
-    const [east, north, up] = s.jetEnd;
+    const [east, north, up] = jet.end;
     if (bridged) points.push(new THREE.Vector3(east, up, -(north ?? 0)));
-    let widest = 0;
+    const tip: [number, number, number, number] = [0, 0, 0, 0];
+    const tipRadius = bridged ? jetEnd(jet, tip) : 0;
+    let widest = tipRadius;
     for (const i of chain) widest = Math.max(widest, frame.radius[i] ?? 0);
     s.lo.setScalar(Infinity);
     s.hi.setScalar(-Infinity);
@@ -1042,6 +1083,10 @@ export class ExhaustCloud {
       return [sc / spacing, ab / spacing, so / spacing, frame.temperature[i] ?? 0] as const;
     });
     const end = (k: number) => Math.min(Math.max(k - 1, 0), n - 1);
+    // Each point's width and what it carries: its slice's, or at the jet's end, the jet's.
+    const isTip = (k: number) => bridged && k === points.length - 1;
+    const radiusAt = (k: number) => (isTip(k) ? tipRadius : (frame.radius[chain[end(k)] ?? 0] ?? 1));
+    const carriedAt = (k: number) => (isTip(k) ? tip : carried[end(k)]);
     const ordinals = this.track?.slices;
     // The billows' place along the chain, in slices; on along the stretch to the jet as though
     // the slices to come were already there.
@@ -1051,8 +1096,8 @@ export class ExhaustCloud {
       return bridged && k === points.length - 1 ? own + 0.5 + stretch : own;
     };
     const faint = (k: number) => {
-      const c = carried[end(k)];
-      const r = frame.radius[chain[end(k)] ?? 0] ?? 1;
+      const c = carriedAt(k);
+      const r = radiusAt(k);
       // Optical depth through the middle of a Gaussian tube: λ√(2π)/(πr).
       return !c || ((c[0] + c[1] + c[2]) * Math.sqrt(2 * Math.PI)) / (Math.PI * r) < FAINTEST;
     };
@@ -1073,16 +1118,16 @@ export class ExhaustCloud {
     const sphere = this.column.geometry.boundingSphere ?? new THREE.Sphere();
     sphere.makeEmpty();
     order.forEach(({ k }, slot) => {
-      for (const [attribute, point, at] of [
-        [c.a, points[k], end(k)],
-        [c.b, points[k + 1], end(k + 1)],
+      for (const [attribute, at] of [
+        [c.a, k],
+        [c.b, k + 1],
       ] as const) {
-        const i = chain[at] ?? 0;
-        attribute.data.set([point?.x ?? 0, point?.y ?? 0, point?.z ?? 0, frame.radius[i] ?? 1], slot * 4);
+        const point = points[at];
+        attribute.data.set([point?.x ?? 0, point?.y ?? 0, point?.z ?? 0, radiusAt(at)], slot * 4);
         if (point) sphere.expandByPoint(point);
       }
-      c.carriedA.data.set(carried[end(k)] ?? [0, 0, 0, 0], slot * 4);
-      c.carriedB.data.set(carried[end(k + 1)] ?? [0, 0, 0, 0], slot * 4);
+      c.carriedA.data.set(carriedAt(k) ?? [0, 0, 0, 0], slot * 4);
+      c.carriedB.data.set(carriedAt(k + 1) ?? [0, 0, 0, 0], slot * 4);
       c.labels.data.set([label(k), label(k + 1)], slot * 2);
       const mid = s.b
         .copy(points[k] ?? s.a)

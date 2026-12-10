@@ -76,6 +76,7 @@ export class SimClient {
       tracks: response.tracks,
       walls: response.walls,
       cloud: response.cloud,
+      jet: response.jet,
       elapsedMs: response.elapsedMs,
     };
   }

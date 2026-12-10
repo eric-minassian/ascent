@@ -51,14 +51,25 @@ const isExhaust = (v: unknown): v is Exhaust =>
   (v.skirt === null || isSkirtView(v.skirt));
 
 const isJetSample = (v: unknown): v is JetSample =>
-  isRecord(v) && isNumber(v.t) && isNumber(v.reach) && arrayOf(isNumber)(v.end) && v.end.length === 3;
+  isRecord(v) &&
+  isNumber(v.t) &&
+  isNumber(v.reach) &&
+  arrayOf(isNumber)(v.end) &&
+  v.end.length === 3 &&
+  typeof v.column === 'boolean' &&
+  isNumber(v.flow) &&
+  isNumber(v.alumina) &&
+  isNumber(v.soot) &&
+  isNumber(v.coflow);
 
 const isCloudInfo = (v: unknown): v is CloudInfo =>
   isRecord(v) &&
   isNumber(v.lumps) &&
   arrayOf(isString)(v.fields) &&
   arrayOf(isNumber)(v.times) &&
-  arrayOf(isJetSample)(v.jet);
+  arrayOf(isJetSample)(v.jet) &&
+  isNumber(v.stations) &&
+  arrayOf(isString)(v.jetFields);
 
 const isRunInfo = (v: unknown): v is RunInfo =>
   isRecord(v) &&
