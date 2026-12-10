@@ -631,6 +631,8 @@ export class ExhaustCloud {
   private readonly renderer: THREE.WebGLRenderer;
   private track: CloudTrack | null = null;
   private frame: CloudFrame = emptyFrame(0);
+  /** The moment the grid holds the ground cloud at, so a still frame isn't splatted again. */
+  private splatted = Number.NaN;
   private readonly noise: THREE.WebGL3DRenderTarget;
   private readonly grid: THREE.WebGL3DRenderTarget;
   /** Quad corners for splatting and the unit box a column slice is drawn on. */
@@ -667,6 +669,10 @@ export class ExhaustCloud {
     sections: [0, 0, 0] as [number, number, number],
     color: new THREE.Color(),
     jetEnd: [0, 0, 0],
+    box: new THREE.Box3(),
+    sphere: new THREE.Sphere(),
+    frustum: new THREE.Frustum(),
+    projection: new THREE.Matrix4(),
   };
 
   constructor(renderer: THREE.WebGLRenderer, depth: DepthUniforms) {
@@ -826,6 +832,7 @@ export class ExhaustCloud {
   /** The run's cloud, or none. */
   setTrack(track: CloudTrack | null): void {
     this.track = track;
+    this.splatted = Number.NaN;
     const lumps = track?.lumps ?? 0;
     this.frame = emptyFrame(lumps);
     const splat = splatInstances(this.quad, lumps);
@@ -873,6 +880,20 @@ export class ExhaustCloud {
     return ground || column;
   }
 
+  /** Whether a box in the group's frame is in view, and over a pixel or so across. */
+  private inView(lo: THREE.Vector3, hi: THREE.Vector3, camera: THREE.Camera): boolean {
+    const s = this.scratch;
+    s.box.set(lo, hi).applyMatrix4(this.group.matrixWorld);
+    s.frustum.setFromProjectionMatrix(
+      s.projection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse),
+    );
+    if (!s.frustum.intersectsBox(s.box)) return false;
+    s.box.getBoundingSphere(s.sphere);
+    const distance = Math.max(s.sphere.center.distanceTo(camera.position) - s.sphere.radius, 1e-3);
+    const fov = camera instanceof THREE.PerspectiveCamera ? THREE.MathUtils.degToRad(camera.getEffectiveFOV()) : 1;
+    return s.sphere.radius / distance > fov / 2_000;
+  }
+
   /** Sunlight, skylight and ground light at a point in the group's frame, and how it's seen. */
   private lightAt(point: THREE.Vector3, input: CloudInput) {
     const s = this.scratch;
@@ -916,44 +937,49 @@ export class ExhaustCloud {
     const below = Math.max(-5 - lo.y, 0);
     lo.y += below;
     size.y -= below;
+    if (!this.inView(lo, s.c.copy(lo).add(size), input.camera)) return false;
     const voxel = this.marchUniforms.voxel.value.set(size.x / GRID.x, size.y / GRID.y, size.z / GRID.z);
     const coarse = Math.max(voxel.x, voxel.y, voxel.z);
 
-    const channels = this.splatChannels;
-    const head = channels.head.data;
-    const tail = channels.tail.data;
-    const matter = channels.matter.data;
-    const seed = channels.seed.data;
-    chosen.forEach((i, k) => {
-      local(frame.head, i, a);
-      local(frame.tail, i, b);
-      // Lumps under a voxel across are spread over a voxel or so, holding what they did.
-      const r = Math.max(frame.radius[i] ?? 0, 0.75 * coarse);
-      const spread = Math.PI * r * r * (a.distanceTo(b) * PROFILE_DISC + r * PROFILE_BALL);
-      const [sc, ab, so] = crossSections(frame, i, s.sections);
-      head.set([a.x, a.y, a.z, r], k * 4);
-      tail.set([b.x, b.y, b.z, 0], k * 4);
-      matter.set([sc / spread, ab / spread, so / spread, frame.temperature[i] ?? 0], k * 4);
-      // Each lump's billows are its own.
-      const n = frame.index[i] ?? 0;
-      seed.set([fract(n * 0.618_034) * 7, fract(n * 0.414_214) * 7, fract(n * 0.732_051) * 7], k * 3);
-    });
-    for (const c of Object.values(channels)) c.attribute.needsUpdate = true;
-    this.splat.geometry.instanceCount = chosen.length;
-    const su = this.splatUniforms;
-    su.boxMin.value.copy(lo);
-    su.boxSize.value.copy(size);
-    su.halfVoxel.value = 0.5 * voxel.y;
-    this.offscreen(() => {
-      const r = this.renderer;
-      r.setClearColor(0x000000, 0);
-      for (let layer = 0; layer < GRID.y; layer++) {
-        su.layerY.value = lo.y + ((layer + 0.5) / GRID.y) * size.y;
-        r.setRenderTarget(this.grid, layer);
-        r.clear(true, false, false);
-        r.render(this.splatScene, this.splatCamera);
-      }
-    });
+    // The grid holds the cloud at a moment: splat it again only when the moment changes.
+    if (this.splatted !== input.time) {
+      this.splatted = input.time;
+      const channels = this.splatChannels;
+      const head = channels.head.data;
+      const tail = channels.tail.data;
+      const matter = channels.matter.data;
+      const seed = channels.seed.data;
+      chosen.forEach((i, k) => {
+        local(frame.head, i, a);
+        local(frame.tail, i, b);
+        // Lumps under a voxel across are spread over a voxel or so, holding what they did.
+        const r = Math.max(frame.radius[i] ?? 0, 0.75 * coarse);
+        const spread = Math.PI * r * r * (a.distanceTo(b) * PROFILE_DISC + r * PROFILE_BALL);
+        const [sc, ab, so] = crossSections(frame, i, s.sections);
+        head.set([a.x, a.y, a.z, r], k * 4);
+        tail.set([b.x, b.y, b.z, 0], k * 4);
+        matter.set([sc / spread, ab / spread, so / spread, frame.temperature[i] ?? 0], k * 4);
+        // Each lump's billows are its own.
+        const n = frame.index[i] ?? 0;
+        seed.set([fract(n * 0.618_034) * 7, fract(n * 0.414_214) * 7, fract(n * 0.732_051) * 7], k * 3);
+      });
+      for (const c of Object.values(channels)) c.attribute.needsUpdate = true;
+      this.splat.geometry.instanceCount = chosen.length;
+      const su = this.splatUniforms;
+      su.boxMin.value.copy(lo);
+      su.boxSize.value.copy(size);
+      su.halfVoxel.value = 0.5 * voxel.y;
+      this.offscreen(() => {
+        const r = this.renderer;
+        r.setClearColor(0x000000, 0);
+        for (let layer = 0; layer < GRID.y; layer++) {
+          su.layerY.value = lo.y + ((layer + 0.5) / GRID.y) * size.y;
+          r.setRenderTarget(this.grid, layer);
+          r.clear(true, false, false);
+          r.render(this.splatScene, this.splatCamera);
+        }
+      });
+    }
 
     const u = this.marchUniforms;
     u.boxMin.value.copy(lo);
@@ -998,6 +1024,15 @@ export class ExhaustCloud {
     points.push(local(frame.head, chain[n - 1] ?? 0, new THREE.Vector3()));
     const [east, north, up] = s.jetEnd;
     if (bridged) points.push(new THREE.Vector3(east, up, -(north ?? 0)));
+    let widest = 0;
+    for (const i of chain) widest = Math.max(widest, frame.radius[i] ?? 0);
+    s.lo.setScalar(Infinity);
+    s.hi.setScalar(-Infinity);
+    for (const p of points) {
+      s.lo.min(p);
+      s.hi.max(p);
+    }
+    if (!this.inView(s.lo.subScalar(1.6 * widest), s.hi.addScalar(1.6 * widest), input.camera)) return false;
     const carried = chain.map((i, k) => {
       const own = length(i);
       const before = k > 0 ? (points[k + 1]?.distanceTo(points[k] ?? s.a) ?? own) : 0.5 * own;
