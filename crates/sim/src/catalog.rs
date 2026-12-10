@@ -5,14 +5,15 @@
 
 use crate::atmosphere::Sounding;
 use crate::mission::{
-    BoosterRecovery, BurnGoal, BurnPlan, BurnTrigger, EntryBurn, GroundPoint, LandingIgnition, LandingTarget,
-    LaunchSite, MissionSpec, Pad, PublishedTimeline, TargetOrbit, TrenchExit, Water, WaterInto,
+    BoosterRecovery, BurnGoal, BurnPlan, BurnTrigger, EntryBurn, GroundPoint, LandingIgnition, LandingStep,
+    LandingTarget, LaunchSite, MissionSpec, Pad, PublishedTimeline, TargetOrbit, TrenchExit, UpperRecovery, Water,
+    WaterInto,
 };
 use crate::nozzle::Nozzle;
 use crate::skirt::{Film, Skirt, SkirtMaterial};
 use crate::vehicle::{
-    DragCurve, ElectricPropulsion, EngineSpec, FairingSpec, FlightProfile, PayloadShape, PayloadSpec, Propellant,
-    SideBoosterSpec, StageSpec, VehicleSpec,
+    DragCurve, ElectricPropulsion, EngineGroup, EngineSpec, FairingSpec, Finish, FlightProfile, PayloadShape,
+    PayloadSpec, Propellant, SideBoosterSpec, StageLook, StageSpec, VehicleSpec,
 };
 use serde::Serialize;
 
@@ -106,6 +107,8 @@ pub fn falcon9() -> VehicleSpec {
                 engine_count: 9,
                 diameter: 3.66,
                 length: 47.7,
+                vacuum_engines: None,
+                look: StageLook::default(),
             },
             StageSpec {
                 name: "Falcon 9 second stage".into(),
@@ -115,6 +118,8 @@ pub fn falcon9() -> VehicleSpec {
                 engine_count: 1,
                 diameter: 3.66,
                 length: 13.8,
+                vacuum_engines: None,
+                look: StageLook::default(),
             },
         ],
         side_boosters: None,
@@ -159,6 +164,8 @@ pub fn falcon9() -> VehicleSpec {
             ],
         }),
         booster_lift_to_drag: 0.2,
+        upper_descent_drag: None,
+        upper_lift_to_drag: [0.0, 0.0],
         flight_profile: FlightProfile {
             pitch_kick_time: 11.0,
             pitch_kick_duration: 8.0,
@@ -182,6 +189,7 @@ pub fn falcon9() -> VehicleSpec {
             fairing_heating_limit: 1_135.0,
             fairing_after_ignition: None,
             separation_dv: 1.5,
+            hot_staging_engines: 0,
             // Merlin ignition at T−3 s, liftoff at T−0 (SpaceX countdowns).
             hold_down: 3.0,
         },
@@ -267,6 +275,8 @@ pub fn falcon_heavy() -> VehicleSpec {
         ascent_drag: f9.ascent_drag,
         booster_descent_drag: None,
         booster_lift_to_drag: 0.0,
+        upper_descent_drag: None,
+        upper_lift_to_drag: [0.0, 0.0],
         flight_profile: FlightProfile {
             // Fitted to the 2018 demo flight's webcast telemetry (github.com/shahar603/
             // Telemetry-Data), whose side boosters cut off at 1,756 m/s and 54.8 km at T+145 and
@@ -289,6 +299,162 @@ pub fn falcon_heavy() -> VehicleSpec {
             // trajectories that differ by tens of seconds in when heating allows it.
             fairing_after_ignition: Some(15.0),
             ..f9.flight_profile
+        },
+    }
+}
+
+pub fn raptor_3() -> EngineSpec {
+    EngineSpec {
+        name: "Raptor 3".into(),
+        propellant: Propellant::Methalox,
+        // Wikipedia, citing SpaceX: a 1.3 m exit at 34.34:1 and an O/F of 3.6. The thrust through
+        // that throat puts the chamber at 36 MPa.
+        nozzle: Nozzle {
+            expansion: 34.34,
+            gamma: 1.2,
+            chamber_pressure: 36.0e6,
+            chamber_temperature: 3_600.0,
+            chambers: 1,
+        },
+        // Wikipedia, citing SpaceX: 2,452 kN at sea level, 350 s in vacuum against 330 s there,
+        // which scales the thrust to vacuum.
+        thrust_vac: 2_600_600.0,
+        thrust_sl: Some(2_452_000.0),
+        isp_vac: 350.0,
+        // Unpublished: taken as 40%.
+        throttle_min: 0.4,
+        throttle_max: 1.0,
+        throttle_min_sl: None,
+        skirt: None,
+    }
+}
+
+pub fn raptor_3_vacuum() -> EngineSpec {
+    EngineSpec {
+        name: "Raptor 3 Vacuum".into(),
+        propellant: Propellant::Methalox,
+        // Raptor Vacuum's bell is about 90:1. Its chamber is taken at the sea-level engine's,
+        // scaled by the smaller mass flow its thrust and Isp give.
+        nozzle: Nozzle {
+            expansion: 90.0,
+            gamma: 1.2,
+            chamber_pressure: 34.0e6,
+            chamber_temperature: 3_600.0,
+            chambers: 1,
+        },
+        // Wikipedia, citing SpaceX: 2,697 kN; 380 s is SpaceX's figure for Raptor Vacuum.
+        thrust_vac: 2_697_000.0,
+        thrust_sl: None,
+        isp_vac: 380.0,
+        throttle_min: 0.4,
+        throttle_max: 1.0,
+        throttle_min_sl: None,
+        skirt: None,
+    }
+}
+
+/// Block 3 Starship: Super Heavy and the ship, both of bare stainless steel and both built to be
+/// caught by the launch tower's arms.
+pub fn starship() -> VehicleSpec {
+    let stainless = |look: StageLook| StageLook {
+        finish: Finish::Stainless,
+        ..look
+    };
+    VehicleSpec {
+        id: "starship".into(),
+        name: "Starship".into(),
+        provider: "SpaceX".into(),
+        description: "Block 3: 33 Raptors on Super Heavy, six on the ship; both come back".into(),
+        stages: vec![
+            // Wikipedia, citing SpaceX: 72.3 m, 3,650 t of propellant. SpaceX gives no Block 3 dry
+            // mass; Block 2's 275 t is used.
+            StageSpec {
+                name: "Super Heavy".into(),
+                dry_mass: 275_000.0,
+                propellant: 3_650_000.0,
+                engine: raptor_3(),
+                engine_count: 33,
+                diameter: 9.0,
+                length: 72.3,
+                vacuum_engines: None,
+                look: stainless(StageLook {
+                    grid_fins: Some(3),
+                    legs: Some(0),
+                    ..StageLook::default()
+                }),
+            },
+            // 52.1 m and 1,600 t (Wikipedia, citing SpaceX), three sea-level Raptors that steer
+            // and land it and three Raptor Vacuums that only burn to orbit. The dry mass is
+            // unpublished: with the payload dispenser and what can't be drained, this much brings
+            // Flight 15's cutoff to SpaceX's T+8:09.
+            StageSpec {
+                name: "Starship".into(),
+                dry_mass: 160_000.0,
+                propellant: 1_600_000.0,
+                engine: raptor_3(),
+                engine_count: 3,
+                diameter: 9.0,
+                length: 52.1,
+                vacuum_engines: Some(EngineGroup {
+                    engine: raptor_3_vacuum(),
+                    count: 3,
+                }),
+                look: stainless(StageLook {
+                    nose: true,
+                    flaps: true,
+                    ..StageLook::default()
+                }),
+            },
+        ],
+        side_boosters: None,
+        fairing: None,
+        ascent_drag: falcon9().ascent_drag,
+        booster_descent_drag: falcon9().booster_descent_drag,
+        booster_lift_to_drag: 0.2,
+        // Belly first, on its planform. Hypersonic, the air presses only on the side it faces:
+        // Newtonian flow over a long cylinder at the 63° an L/D of 0.5 trims to, with the
+        // stagnation pressure coefficient of 1.84 behind a strong shock, gives 0.8, the flaps
+        // adding some. Falling broadside below that, nothing is published; this much takes
+        // Flight 15 the two minutes SpaceX's timeline gives from subsonic to the landing burn.
+        upper_descent_drag: Some(DragCurve {
+            points: vec![
+                [0.0, 1.1],
+                [0.8, 1.25],
+                [1.1, 1.5],
+                [1.5, 1.4],
+                [3.0, 1.0],
+                [25.0, 0.85],
+            ],
+        }),
+        upper_lift_to_drag: [0.5, 0.15],
+        flight_profile: FlightProfile {
+            pitch_kick_time: 12.0,
+            pitch_kick_duration: 8.0,
+            pitch_kick_deg: None,
+            booster_guidance_after: None,
+            // SpaceX: throttle down for max-Q at T+58. How far is unpublished; this deep is what
+            // leaves Super Heavy, cut off at T+2:19, the propellant its boostback on 32 engines
+            // and its landing burn take.
+            throttle_schedule: vec![[0.0, 1.0], [58.0, 0.65], [85.0, 1.0]],
+            core_throttle_with_strap_ons: Vec::new(),
+            strap_on_throttle_schedule: Vec::new(),
+            strap_on_separation_delay: 0.0,
+            max_accel_g: 6.0,
+            max_accel_g_with_fairing: None,
+            max_q_kpa: None,
+            // Unpublished: with the dry mass above, what brings cutoff to T+8:09.
+            upper_max_accel_g: 3.4,
+            meco_altitude_km: 62.0,
+            // SpaceX: MECO at T+2:19, hot staging at T+2:21, the ship's engines lighting as it
+            // separates while the booster's inner five burn on.
+            separation_delay: 2.0,
+            ignition_delay: 0.0,
+            fairing_heating_limit: 1_135.0,
+            fairing_after_ignition: None,
+            separation_dv: 0.0,
+            hot_staging_engines: 5,
+            // Raptor ignition at T−3 s.
+            hold_down: 3.0,
         },
     }
 }
@@ -446,6 +612,8 @@ pub fn atlas_v_551() -> VehicleSpec {
                 engine_count: 1,
                 diameter: 3.81,
                 length: 32.46,
+                vacuum_engines: None,
+                look: StageLook::default(),
             },
             StageSpec {
                 name: "Centaur III".into(),
@@ -456,6 +624,8 @@ pub fn atlas_v_551() -> VehicleSpec {
                 engine_count: 1,
                 diameter: 3.05,
                 length: 12.68,
+                vacuum_engines: None,
+                look: StageLook::default(),
             },
         ],
         side_boosters: Some(gem63(5)),
@@ -472,6 +642,8 @@ pub fn atlas_v_551() -> VehicleSpec {
         ascent_drag: falcon9().ascent_drag,
         booster_descent_drag: None,
         booster_lift_to_drag: 0.0,
+        upper_descent_drag: None,
+        upper_lift_to_drag: [0.0, 0.0],
         // ULA doesn't publish the 551's pitch program or RD-180 throttle profile. These are
         // solved together so Amazon Leo 7, carrying ULA's payload figure, separates its fairing
         // at T+3:05, cuts off the booster at T+4:22 and the Centaur at T+18:21, with dynamic
@@ -505,6 +677,7 @@ pub fn atlas_v_551() -> VehicleSpec {
             fairing_heating_limit: 1_135.0,
             fairing_after_ignition: None,
             separation_dv: 1.0,
+            hot_staging_engines: 0,
             // RD-180 ignition at T−2.7 s (ULA countdowns), liftoff once the solids lit at T−0 lift it.
             hold_down: 2.7 + gem63(5).lit_before_liftoff,
         },
@@ -694,6 +867,8 @@ pub fn vulcan(solids: u32, centaur: CentaurV, long_fairing: bool) -> VehicleSpec
                 engine_count: 2,
                 diameter: 5.4,
                 length: 33.3,
+                vacuum_engines: None,
+                look: StageLook::default(),
             },
             StageSpec {
                 name: upper_name.into(),
@@ -703,6 +878,8 @@ pub fn vulcan(solids: u32, centaur: CentaurV, long_fairing: bool) -> VehicleSpec
                 engine_count: 2,
                 diameter: 5.4,
                 length: upper_length,
+                vacuum_engines: None,
+                look: StageLook::default(),
             },
         ],
         side_boosters: (solids > 0).then(|| gem63xl(solids)),
@@ -716,6 +893,8 @@ pub fn vulcan(solids: u32, centaur: CentaurV, long_fairing: bool) -> VehicleSpec
         ascent_drag: falcon9().ascent_drag,
         booster_descent_drag: None,
         booster_lift_to_drag: 0.0,
+        upper_descent_drag: None,
+        upper_lift_to_drag: [0.0, 0.0],
         flight_profile: FlightProfile {
             // ULA's timelines (Cert-1, USSF-106 and LV-01), less where liftoff falls on its
             // clock: the pitch-over starts sooner the more solids there are.
@@ -758,6 +937,7 @@ pub fn vulcan(solids: u32, centaur: CentaurV, long_fairing: bool) -> VehicleSpec
             // ULA's timelines: 8 s after Centaur ignition on every flight.
             fairing_after_ignition: Some(8.0),
             separation_dv: 1.0,
+            hot_staging_engines: 0,
             // BE-4 start at T−5 s (ULA countdowns), liftoff once the solids lit at T−0 lift it.
             hold_down: 5.0 + gem63xl(solids).lit_before_liftoff,
         },
@@ -807,6 +987,27 @@ pub fn amazon_leo() -> PayloadSpec {
         // Krypton Hall thrusters, specifications unpublished.
         propulsion: None,
         operational_altitude_km: Some(630.0),
+        shape: PayloadShape::Satellite,
+    }
+}
+
+/// Starlink V3, launched only on Starship. SpaceX's Flight 13 manifest gave 20 at about 34,100 kg;
+/// its size and propulsion are unpublished, and the bus here fills the slot it leaves the
+/// payload bay through.
+pub fn starlink_v3() -> PayloadSpec {
+    PayloadSpec {
+        id: "starlink-v3".into(),
+        name: "Starlink V3".into(),
+        operator: "SpaceX".into(),
+        mass: 1_705.0,
+        count: 26,
+        adapter_mass: 0.0,
+        size: [6.5, 2.9, 0.5],
+        drag_area: 25.0,
+        drag_cd: 2.2,
+        separation_speed: 0.3,
+        propulsion: None,
+        operational_altitude_km: None,
         shape: PayloadShape::Satellite,
     }
 }
@@ -989,6 +1190,31 @@ pub fn tnsc_lp2() -> LaunchSite {
     }
 }
 
+pub fn starbase_olp2() -> LaunchSite {
+    LaunchSite {
+        id: "starbase-olp-2".into(),
+        name: "OLP-2, Starbase".into(),
+        // Launch Library 2.
+        lat: 25.996_77,
+        lon: -97.157_99,
+        alt: 0.0,
+        pad: Pad {
+            // Pad 2 sits low over a flame trench instead of the first pad's open-sided mount: a
+            // water-cooled steel diverter under the engines turns the exhaust both ways along it.
+            // SpaceX publishes none of its dimensions; these are estimates from imagery.
+            opening: Some(12.0),
+            depth: 14.0,
+            exits: vec![exit(45.0, 40.0, 20.0, 12.0, 0.5), exit(225.0, 40.0, 20.0, 12.0, 0.5)],
+            // Unpublished: the mount's deluge ring and the diverter's cooling, scaled from the
+            // Falcon pads' for nine times the thrust, from ignition until the vehicle is clear.
+            water: vec![
+                water(WaterInto::Deck, 25_000.0, -5.0, 15.0),
+                water(WaterInto::Trench, 30_000.0, -5.0, 15.0),
+            ],
+        },
+    }
+}
+
 fn exit(azimuth_deg: f64, distance: f64, width: f64, height: f64, share: f64) -> TrenchExit {
     TrenchExit {
         azimuth_deg,
@@ -1004,7 +1230,16 @@ fn water(into: WaterInto, rate: f64, start: f64, end: f64) -> Water {
 }
 
 pub fn sites() -> Vec<LaunchSite> {
-    vec![slc40(), lc39a(), slc41(), lc36(), slc4e(), ela4(), tnsc_lp2()]
+    vec![
+        slc40(),
+        lc39a(),
+        slc41(),
+        lc36(),
+        slc4e(),
+        ela4(),
+        tnsc_lp2(),
+        starbase_olp2(),
+    ]
 }
 
 /// Vulcan as flown: VC2S on its certification flights, VC4S for the Space Force and VC6L with the
@@ -1121,6 +1356,8 @@ pub fn new_glenn(block: NewGlenn) -> VehicleSpec {
                 engine_count: 7,
                 diameter: 7.0,
                 length: 57.4,
+                vacuum_engines: None,
+                look: StageLook::default(),
             },
             // At the BE-3Us' mass flow the burn times fix the stage: SES-2's length to its goal
             // (NG-2's 104 s to C3 -0.20 km²/s², NG-3's planned 68 s turning 13° of plane) sets
@@ -1137,6 +1374,8 @@ pub fn new_glenn(block: NewGlenn) -> VehicleSpec {
                 diameter: 7.0,
                 // What shows between the booster and the fairing of the 98 m stack.
                 length: 18.7,
+                vacuum_engines: None,
+                look: StageLook::default(),
             },
         ],
         side_boosters: None,
@@ -1152,6 +1391,8 @@ pub fn new_glenn(block: NewGlenn) -> VehicleSpec {
         // burn than flown; 25% less drag would fit it but light NG-2's landing burn 22 s early.
         booster_descent_drag: falcon9().booster_descent_drag,
         booster_lift_to_drag: 0.2,
+        upper_descent_drag: None,
+        upper_lift_to_drag: [0.0, 0.0],
         flight_profile: FlightProfile {
             pitch_kick_time: 12.0,
             pitch_kick_duration: 8.0,
@@ -1182,6 +1423,7 @@ pub fn new_glenn(block: NewGlenn) -> VehicleSpec {
             fairing_heating_limit: 1_009.0,
             fairing_after_ignition: None,
             separation_dv: 1.0,
+            hot_staging_engines: 0,
             // BE-4 ignition at T−5.6 s, liftoff at T−0 (NASA's ESCAPADE timeline).
             hold_down: 5.6,
         },
@@ -1369,6 +1611,8 @@ pub fn ariane64() -> VehicleSpec {
                 engine_count: 1,
                 diameter: 5.4,
                 length: 32.0,
+                vacuum_engines: None,
+                look: StageLook::default(),
             },
             StageSpec {
                 name: "Ariane 6 upper stage".into(),
@@ -1379,6 +1623,8 @@ pub fn ariane64() -> VehicleSpec {
                 engine_count: 1,
                 diameter: 5.4,
                 length: 9.0,
+                vacuum_engines: None,
+                look: StageLook::default(),
             },
         ],
         side_boosters: Some(p120c(4)),
@@ -1393,6 +1639,8 @@ pub fn ariane64() -> VehicleSpec {
         ascent_drag: falcon9().ascent_drag,
         booster_descent_drag: None,
         booster_lift_to_drag: 0.0,
+        upper_descent_drag: None,
+        upper_lift_to_drag: [0.0, 0.0],
         flight_profile: FlightProfile {
             pitch_kick_time: 7.0,
             pitch_kick_duration: 8.0,
@@ -1417,6 +1665,7 @@ pub fn ariane64() -> VehicleSpec {
             fairing_heating_limit: 1_135.0,
             fairing_after_ignition: None,
             separation_dv: 1.0,
+            hot_staging_engines: 0,
             // Vulcain 2.1 ignition 7 s before the boosters light and lift it (CNES).
             hold_down: 7.0,
         },
@@ -1580,6 +1829,8 @@ pub fn h3(solids: u32, fairing: H3Fairing) -> VehicleSpec {
                 engine_count: 2,
                 diameter: 5.2,
                 length: 37.0,
+                vacuum_engines: None,
+                look: StageLook::default(),
             },
             StageSpec {
                 name: "H3 second stage".into(),
@@ -1594,6 +1845,8 @@ pub fn h3(solids: u32, fairing: H3Fairing) -> VehicleSpec {
                 engine_count: 1,
                 diameter: 5.2,
                 length: 12.0,
+                vacuum_engines: None,
+                look: StageLook::default(),
             },
         ],
         side_boosters: (solids > 0).then(|| srb3(solids)),
@@ -1618,6 +1871,8 @@ pub fn h3(solids: u32, fairing: H3Fairing) -> VehicleSpec {
         ascent_drag: falcon9().ascent_drag,
         booster_descent_drag: None,
         booster_lift_to_drag: 0.0,
+        upper_descent_drag: None,
+        upper_lift_to_drag: [0.0, 0.0],
         flight_profile: FlightProfile {
             pitch_kick_time: 8.0,
             pitch_kick_duration: 8.0,
@@ -1648,6 +1903,7 @@ pub fn h3(solids: u32, fairing: H3Fairing) -> VehicleSpec {
             fairing_heating_limit: 85.0,
             fairing_after_ignition: None,
             separation_dv: 1.0,
+            hot_staging_engines: 0,
             // LE-9 ignition at X−6.3 s, liftoff at X−0 (JAXA).
             hold_down: 6.3,
         },
@@ -1677,13 +1933,15 @@ pub fn vehicles() -> Vec<VehicleSpec> {
         ariane64(),
         h3_22s(),
         h3_24w(),
+        starship(),
     ]
 }
 
 /// Every engine the catalog's vehicles fly, once each, for building vehicles from.
 pub fn engines() -> Vec<EngineSpec> {
     let mut out: Vec<EngineSpec> = Vec::new();
-    for e in vehicles().into_iter().flat_map(|v| v.stages).map(|s| s.engine) {
+    let stage_engines = |s: StageSpec| std::iter::once(s.engine).chain(s.vacuum_engines.map(|g| g.engine));
+    for e in vehicles().into_iter().flat_map(|v| v.stages).flat_map(stage_engines) {
         if !out.contains(&e) {
             out.push(e);
         }
@@ -1718,6 +1976,7 @@ pub fn payloads() -> Vec<PayloadSpec> {
         htv_x1(),
         viasat3(),
         roman(),
+        starlink_v3(),
     ]
 }
 
@@ -1810,6 +2069,7 @@ impl Starlink {
                 northbound: self.northbound,
             },
             recovery: Some(falcon9_recovery(self.ship, self.ship_downrange_km)),
+            upper_recovery: None,
             side_recovery: Vec::new(),
             burns: vec![BurnPlan {
                 name: "SES-2".into(),
@@ -1818,6 +2078,7 @@ impl Starlink {
                     km: self.deploy_perigee_km,
                 },
                 throttle: 1.0,
+                engines: None,
             }],
             deploy_time: Some(self.deploy_time),
             // The stack goes all at once.
@@ -1827,6 +2088,7 @@ impl Starlink {
                 trigger: BurnTrigger::At { t: self.deorbit_time },
                 goal: BurnGoal::LowerPerigee { km: -50.0 },
                 throttle: 1.0,
+                engines: None,
             }),
             duration: 3.0 * 3600.0,
             weather: weather(self.id),
@@ -1870,6 +2132,7 @@ impl AtlasLeo {
                 northbound: true,
             },
             recovery: None,
+            upper_recovery: None,
             side_recovery: Vec::new(),
             burns: Vec::new(),
             // ULA's plan for these flights: deployment from T+21:10 to T+37:41, the Centaur's
@@ -1882,6 +2145,7 @@ impl AtlasLeo {
                 trigger: BurnTrigger::At { t: ula(3_292.6) },
                 goal: BurnGoal::LowerPerigee { km: -140.0 },
                 throttle: 1.0,
+                engines: None,
             }),
             duration: 2.5 * 3600.0,
             weather: weather(self.id),
@@ -1943,12 +2207,14 @@ impl FalconLeo {
             },
             // The drone ship waited where the booster came down; its position isn't published.
             recovery: Some(falcon9_recovery("A Shortfall of Gravitas", None)),
+            upper_recovery: None,
             side_recovery: Vec::new(),
             burns: vec![BurnPlan {
                 name: "SES-2".into(),
                 trigger: BurnTrigger::Apogee,
                 goal: BurnGoal::RaisePerigee { km: perigee_km },
                 throttle: 1.0,
+                engines: None,
             }],
             deploy_time: Some(self.deploy.0),
             deploy_duration: self.deploy.1 - self.deploy.0,
@@ -1957,6 +2223,7 @@ impl FalconLeo {
                 trigger: BurnTrigger::At { t: self.deorbit_time },
                 goal: BurnGoal::LowerPerigee { km: -50.0 },
                 throttle: 1.0,
+                engines: None,
             }),
             duration: self.deorbit_time + 3_600.0,
             weather: weather(self.id),
@@ -2008,12 +2275,14 @@ impl ArianeLeo {
                 northbound: true,
             },
             recovery: None,
+            upper_recovery: None,
             side_recovery: Vec::new(),
             burns: vec![BurnPlan {
                 name: "Vinci 2nd burn".into(),
                 trigger: BurnTrigger::Apogee,
                 goal: BurnGoal::RaisePerigee { km: perigee_km },
                 throttle: 1.0,
+                engines: None,
             }],
             // The launch kits: separations from H0+1:29 to H0+1:54, the third burn at H0+2:42.
             deploy_time: Some(5_340.0),
@@ -2025,6 +2294,7 @@ impl ArianeLeo {
                 trigger: BurnTrigger::At { t: 9_720.0 },
                 goal: BurnGoal::LowerPerigee { km: -300.0 },
                 throttle: 1.0,
+                engines: None,
             }),
             duration: 4.0 * 3600.0,
             weather: weather(self.id),
@@ -2077,6 +2347,7 @@ impl FalconGto {
                 northbound: true,
             },
             recovery: Some(falcon9_recovery("A Shortfall of Gravitas", None)),
+            upper_recovery: None,
             side_recovery: Vec::new(),
             burns: vec![BurnPlan {
                 name: "SES-2".into(),
@@ -2087,6 +2358,7 @@ impl FalconGto {
                     inclination_deg,
                 },
                 throttle: 1.0,
+                engines: None,
             }],
             deploy_time: Some(self.deploy),
             deploy_duration: 0.0,
@@ -2099,6 +2371,7 @@ impl FalconGto {
                 trigger: BurnTrigger::Apogee,
                 goal: BurnGoal::LowerPerigee { km: -50.0 },
                 throttle: 1.0,
+                engines: None,
             }),
             duration: 9.0 * 3600.0,
             weather: weather(self.id),
@@ -2343,6 +2616,7 @@ fn falcon_heavy_rtls(
             engines: 3,
             throttle: 0.6,
             handover_speed: 60.0,
+            then: None,
         }),
     }
 }
@@ -2422,6 +2696,7 @@ fn viasat3_f3() -> MissionSpec {
             northbound: true,
         },
         recovery: None,
+        upper_recovery: None,
         // B1072 to LZ-2 and B1075 to LZ-40 (Launch Library 2). About 6.6 t is left at touchdown.
         side_recovery: vec![
             falcon_heavy_rtls(lz2(), 66_000.0, 13.5, 775.0),
@@ -2438,6 +2713,7 @@ fn viasat3_f3() -> MissionSpec {
                     inclination_deg: 27.0,
                 },
                 throttle: 1.0,
+                engines: None,
             },
             // The orbit McDowell catalogues for the satellite.
             BurnPlan {
@@ -2449,6 +2725,7 @@ fn viasat3_f3() -> MissionSpec {
                     inclination_deg: 2.7,
                 },
                 throttle: 1.0,
+                engines: None,
             },
         ],
         // ViaSat-3 away at T+4:57:31. The stage stays in the same orbit with no disposal burn.
@@ -2497,6 +2774,7 @@ fn roman_mission() -> MissionSpec {
             northbound: true,
         },
         recovery: None,
+        upper_recovery: None,
         // B1072 to LZ-2 and B1104 to LZ-40 (SpaceX, Launch Library 2). Cut off 3 s later than
         // ViaSat-3 F3's with less held back; about 5.6 t is left at touchdown.
         side_recovery: vec![
@@ -2510,6 +2788,7 @@ fn roman_mission() -> MissionSpec {
             trigger: BurnTrigger::At { t: 1_473.0 },
             goal: BurnGoal::RaiseEnergy { c3: -0.663 },
             throttle: 1.0,
+            engines: None,
         }],
         // Roman away at T+31:31. The stage followed it out and left Earth for good.
         deploy_time: Some(1_891.0),
@@ -2548,6 +2827,7 @@ fn cygnus_ng24() -> MissionSpec {
             northbound: true,
         },
         recovery: Some(falcon9_rtls()),
+        upper_recovery: None,
         side_recovery: Vec::new(),
         burns: Vec::new(),
         // Cygnus away at T+14:44 (SpaceX's timeline).
@@ -2558,6 +2838,7 @@ fn cygnus_ng24() -> MissionSpec {
             trigger: BurnTrigger::At { t: deorbit_time },
             goal: BurnGoal::LowerPerigee { km: -50.0 },
             throttle: 1.0,
+            engines: None,
         }),
         duration: deorbit_time + 3_600.0,
         weather: weather("cygnus-ng-24"),
@@ -2607,6 +2888,7 @@ fn alos4_mission() -> MissionSpec {
             northbound: false,
         },
         recovery: None,
+        upper_recovery: None,
         side_recovery: Vec::new(),
         burns: Vec::new(),
         // JAXA: ALOS-4 away at T+16:34.
@@ -2621,6 +2903,7 @@ fn alos4_mission() -> MissionSpec {
                 inclination_deg: 99.6,
             },
             throttle: 1.0,
+            engines: None,
         }),
         duration: deorbit_time + 3_600.0,
         weather: weather("alos-4"),
@@ -2662,6 +2945,7 @@ fn htv_x1_mission() -> MissionSpec {
             northbound: false,
         },
         recovery: None,
+        upper_recovery: None,
         side_recovery: Vec::new(),
         burns: Vec::new(),
         // JAXA: HTV-X1 away at T+14:04.
@@ -2672,6 +2956,7 @@ fn htv_x1_mission() -> MissionSpec {
             trigger: BurnTrigger::At { t: deorbit_time },
             goal: BurnGoal::LowerPerigee { km: -50.0 },
             throttle: 1.0,
+            engines: None,
         }),
         duration: deorbit_time + 3_600.0,
         weather: weather("htv-x1"),
@@ -2707,6 +2992,7 @@ fn crew_12() -> MissionSpec {
         },
         // What cuts the engines at T+2:24. About 3.2 t is left at touchdown.
         recovery: Some(dragon_rtls(50_000.0)),
+        upper_recovery: None,
         side_recovery: Vec::new(),
         burns: Vec::new(),
         // Dragon away at T+9:37 (SpaceX's timeline).
@@ -2717,6 +3003,7 @@ fn crew_12() -> MissionSpec {
             trigger: BurnTrigger::At { t: deorbit_time },
             goal: BurnGoal::LowerPerigee { km: -50.0 },
             throttle: 1.0,
+            engines: None,
         }),
         duration: deorbit_time + 3_600.0,
         weather: weather("crew-12"),
@@ -2753,6 +3040,7 @@ fn crs_34() -> MissionSpec {
         // What cuts the engines at T+2:15, two seconds before the published T+2:17: the
         // boostback, entry and landing then come on time. About 4.8 t is left at touchdown.
         recovery: Some(dragon_rtls(55_000.0)),
+        upper_recovery: None,
         side_recovery: Vec::new(),
         burns: Vec::new(),
         // Dragon away at T+9:22 (SpaceX's timeline).
@@ -2763,6 +3051,7 @@ fn crs_34() -> MissionSpec {
             trigger: BurnTrigger::At { t: deorbit_time },
             goal: BurnGoal::LowerPerigee { km: -50.0 },
             throttle: 1.0,
+            engines: None,
         }),
         duration: deorbit_time + 3_600.0,
         weather: weather("crs-34"),
@@ -2958,6 +3247,7 @@ pub fn missions() -> Vec<MissionSpec> {
         amazon_leo_lv01(),
         ng2(),
         ng3(),
+        starship_flight_15(),
     ])
     .collect()
 }
@@ -3017,6 +3307,7 @@ fn vulcan_cert1() -> MissionSpec {
             northbound: true,
         },
         recovery: None,
+        upper_recovery: None,
         side_recovery: Vec::new(),
         // ULA: MES-2 at T+43:35.7 for Peregrine's C3 of -2.01 km²/s², an apogee near the Moon's
         // distance.
@@ -3025,6 +3316,7 @@ fn vulcan_cert1() -> MissionSpec {
             trigger: BurnTrigger::At { t: ula(2_615.7) },
             goal: BurnGoal::RaiseEnergy { c3: -2.01 },
             throttle: 1.0,
+            engines: None,
         }],
         // Peregrine away at T+50:26.
         deploy_time: Some(ula(3_026.0)),
@@ -3036,6 +3328,7 @@ fn vulcan_cert1() -> MissionSpec {
             trigger: BurnTrigger::At { t: ula(4_703.9) },
             goal: BurnGoal::RaiseEnergy { c3: 4.3 },
             throttle: 1.0,
+            engines: None,
         }),
         duration: 4.5 * 3600.0,
         weather: weather("vulcan-cert-1"),
@@ -3078,6 +3371,7 @@ fn amazon_leo_lv01() -> MissionSpec {
             northbound: true,
         },
         recovery: None,
+        upper_recovery: None,
         side_recovery: Vec::new(),
         // ULA lights MES-2 at T+1:05:49.5, 2,931 s after MECO-1 and so longer than half this
         // orbit's period: its first burn ends short of perigee, on the way down from the lofted
@@ -3087,6 +3381,7 @@ fn amazon_leo_lv01() -> MissionSpec {
             trigger: BurnTrigger::Apogee,
             goal: BurnGoal::RaisePerigee { km: 423.2 },
             throttle: 1.0,
+            engines: None,
         }],
         // ULA: deployment from T+1:09:41.5 to T+1:35:21.5; MES-3 at T+1:55:04.3 for 8.5 s, which
         // takes the perigee about 160 km under the surface for a steep entry.
@@ -3097,6 +3392,7 @@ fn amazon_leo_lv01() -> MissionSpec {
             trigger: BurnTrigger::At { t: ula(6_904.3) },
             goal: BurnGoal::LowerPerigee { km: -160.0 },
             throttle: 1.0,
+            engines: None,
         }),
         duration: 2.5 * 3600.0,
         weather: weather("amazon-leo-lv-01"),
@@ -3148,6 +3444,7 @@ fn ng2() -> MissionSpec {
             first_stage_drop: None,
             northbound: false,
         },
+        upper_recovery: None,
         // Blue Origin: Jacklyn 375 miles downrange; a three-engine reentry burn from T+6:48 to
         // T+7:18, then a one-engine landing burn from T+8:27 to touchdown at T+9:09. Blue Origin
         // lists no boostback, but from the MECO that GS2's burn times require the booster coasts
@@ -3185,6 +3482,7 @@ fn ng2() -> MissionSpec {
             trigger: BurnTrigger::At { t: 1_500.0 },
             goal: BurnGoal::RaiseEnergy { c3: -0.20 },
             throttle: 1.0,
+            engines: None,
         }],
         // ESCAPADE Blue at T+33:18, Gold 30 s later.
         deploy_time: Some(1_998.0),
@@ -3197,6 +3495,7 @@ fn ng2() -> MissionSpec {
             trigger: BurnTrigger::At { t: 5_450.0 },
             goal: BurnGoal::RaiseEnergy { c3: 0.21 },
             throttle: 1.0,
+            engines: None,
         }),
         duration: 6_120.0,
         weather: weather("ng-2"),
@@ -3252,6 +3551,7 @@ fn ng3() -> MissionSpec {
             first_stage_drop: None,
             northbound: false,
         },
+        upper_recovery: None,
         // Blue Origin gives no position for Jacklyn this time and lists no boostback: the ship
         // waits where the booster comes down on its own. The landing burn lit three engines at
         // T+8:45, shut the outer two at T+9:03, and the last one hovered the booster down to
@@ -3283,6 +3583,7 @@ fn ng3() -> MissionSpec {
                 engines: 3,
                 throttle: 0.4,
                 handover_speed: 45.0,
+                then: None,
             }),
         }),
         // Blue Origin's timeline: SES-2 at T+1:09:41 for 68 s, onto 460 km circular at 49.4°.
@@ -3295,6 +3596,7 @@ fn ng3() -> MissionSpec {
                 inclination_deg: 49.4,
             },
             throttle: 1.0,
+            engines: None,
         }],
         // Spacecraft separation at T+1:15:44.
         deploy_time: Some(4_544.0),
@@ -3305,6 +3607,7 @@ fn ng3() -> MissionSpec {
             trigger: BurnTrigger::At { t: 10_152.0 },
             goal: BurnGoal::LowerPerigee { km: -940.0 },
             throttle: 1.0,
+            engines: None,
         }),
         duration: 11_400.0,
         weather: weather("ng-3"),
@@ -3314,6 +3617,126 @@ fn ng3() -> MissionSpec {
 
 /// The sounding released nearest each launch, from NOAA's IGRA2 archive (scripts/sounding.py).
 /// Cape Canaveral's own releases have a gap through April and May 2026; Tampa Bay's fill it.
+/// Where Starship comes home to: the arms of OLP-2's tower. The height is where the engines are
+/// when the arms close on it, an estimate.
+fn olp2_tower(height: f64) -> LandingTarget {
+    let site = starbase_olp2();
+    LandingTarget::Tower {
+        name: "OLP-2 tower".into(),
+        lat: site.lat,
+        lon: site.lon,
+        height,
+    }
+}
+
+/// Starship's fifteenth flight, the first orbital flight to bring the ship home: 26 Starlink V3
+/// satellites to a 276 x 278 km orbit at 30.5°, and the ship caught by the tower it left from
+/// the next day. Booster 22's catch was called off by its return checks, and it diverted to the
+/// Gulf.
+fn starship_flight_15() -> MissionSpec {
+    MissionSpec {
+        id: "starship-flight-15".into(),
+        name: "Starship Flight 15".into(),
+        description: "26 Starlink V3 to orbit, the ship caught at Starbase 22 hours later".into(),
+        vehicle: starship(),
+        payload: starlink_v3(),
+        site: starbase_olp2(),
+        // The Space Devs.
+        launch_time: "2026-11-13T22:47:36Z".into(),
+        // The ship cuts off just short of orbit, as every Starship flight has, and its insertion
+        // burn at apogee raises the perigee. A 20 s burn on one Raptor (SpaceX) to the catalogued
+        // 276 x 278 km leaves a -40 km perigee before it. Cutoff on the way up at this height puts
+        // the apogee at the burn.
+        orbit: TargetOrbit {
+            perigee_km: -40.0,
+            apogee_km: 278.0,
+            inclination_deg: 30.5,
+            insertion_km: Some(167.5),
+            insertion_before_perigee: false,
+            apogee_at: None,
+            raan_deg: None,
+            launch_azimuth_deg: None,
+            first_stage_drop: None,
+            northbound: false,
+        },
+        // SpaceX: 32 of 33 engines relit for a boostback from T+2:26 to T+3:02, and the landing
+        // burn from T+6:10 to T+6:35 was flown to the automatic offshore divert point, a few km
+        // off the beach (its position here is an estimate). Super Heavy lands on 13 engines,
+        // then five, then the centre three. The boostback runs at the engines' lowest throttle,
+        // pitched 12° below the horizon so the booster climbs only as high as comes down on time.
+        recovery: Some(BoosterRecovery {
+            target: LandingTarget::Splashdown {
+                name: "Offshore divert".into(),
+                lat: 25.99,
+                lon: -97.10,
+            },
+            reserve_kg: 400_000.0,
+            flip_time: 5.0,
+            boostback_engines: 32,
+            boostback_pitch_deg: -12.0,
+            boostback_throttle: 0.4,
+            entry_burn: None,
+            landing_engines: 3,
+            landing_throttle: 0.6,
+            landing_ignition: Some(LandingIgnition {
+                engines: 13,
+                throttle: 0.6,
+                handover_speed: 150.0,
+                then: Some(LandingStep {
+                    engines: 5,
+                    handover_speed: 40.0,
+                }),
+            }),
+        }),
+        // SpaceX: three engines light, two from 5 s in and one for the last second, which only
+        // settles the ship into the arms.
+        upper_recovery: Some(UpperRecovery {
+            target: olp2_tower(50.0),
+            landing_engines: 1,
+            landing_throttle: 0.7,
+            landing_ignition: Some(LandingIgnition {
+                engines: 3,
+                throttle: 0.7,
+                handover_speed: 60.0,
+                then: Some(LandingStep {
+                    engines: 2,
+                    handover_speed: 3.0,
+                }),
+            }),
+            // SpaceX: upright 2 s after the landing burn lights.
+            flip_rate_deg: 30.0,
+        }),
+        side_recovery: Vec::new(),
+        // The throttle of both burns in orbit is unpublished: this much takes the 20 s SpaceX
+        // gives the insertion, and the deorbit burn then lasts the 10 s it gives.
+        burns: vec![BurnPlan {
+            name: "Orbital insertion".into(),
+            trigger: BurnTrigger::Apogee,
+            goal: BurnGoal::Orbit {
+                perigee_km: 276.0,
+                apogee_km: 278.0,
+                inclination_deg: 30.5,
+            },
+            throttle: 0.57,
+            engines: Some(1),
+        }],
+        // SpaceX: the first at T+35:01, the last at T+1:17:40.
+        deploy_time: Some(2_101.0),
+        deploy_duration: 2_559.0,
+        // SpaceX: a 10 s burn from T+21:35:57, after three return checks over Hawaii and Chile.
+        disposal: Some(BurnPlan {
+            name: "Deorbit burn".into(),
+            trigger: BurnTrigger::At { t: 77_757.0 },
+            goal: BurnGoal::LowerPerigee { km: 80.0 },
+            throttle: 0.57,
+            engines: Some(1),
+        }),
+        duration: 81_300.0,
+        weather: weather("starship-flight-15"),
+        published: published("starship-flight-15"),
+    }
+}
+
 fn weather(id: &str) -> Option<Sounding> {
     let json = match id {
         "starlink-10-50" => include_str!("../data/weather/starlink-10-50.json"),
@@ -3341,6 +3764,7 @@ fn weather(id: &str) -> Option<Sounding> {
         "htv-x1" => include_str!("../data/weather/htv-x1.json"),
         "viasat-3-f3" => include_str!("../data/weather/viasat-3-f3.json"),
         "roman" => include_str!("../data/weather/roman.json"),
+        "starship-flight-15" => include_str!("../data/weather/starship-flight-15.json"),
         _ => return None,
     };
     Some(serde_json::from_str(json).expect("weather data is valid"))
@@ -3692,6 +4116,34 @@ fn published(id: &str) -> Option<PublishedTimeline> {
                 ("seco1", 508.0),
                 ("burn", 1_473.0),
                 ("burnEnd", 1_592.0),
+            ],
+        ),
+        "starship-flight-15" => (
+            "SpaceX",
+            &[
+                ("meco", 139.0),
+                ("stageSep", 141.0),
+                ("ses1", 141.0),
+                ("boostback", 146.0),
+                ("boostbackEnd", 182.0),
+                ("landingBurn", 370.0),
+                ("landing", 395.0),
+                ("seco1", 489.0),
+                ("burn", 1_570.0),
+                ("burnEnd", 1_590.0),
+                ("burn", 77_757.0),
+                ("burnEnd", 77_767.0),
+                ("entry", 79_846.0),
+                ("transonic", 80_974.0),
+                ("subsonic", 81_013.0),
+                ("landingBurn", 81_136.0),
+                ("landingFlip", 81_138.0),
+                // Super Heavy's two, untimed.
+                ("landingHandover", f64::NAN),
+                ("landingHandover", f64::NAN),
+                ("landingHandover", 81_141.0),
+                ("landingHandover", 81_147.0),
+                ("landing", 81_148.0),
             ],
         ),
         _ => return None,

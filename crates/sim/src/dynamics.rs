@@ -5,7 +5,7 @@ use crate::atmosphere::{Atmosphere, AtmosphereState};
 use crate::frames::{OMEGA_VEC, ecef_to_geodetic, enu_basis, relative_velocity};
 use crate::gravity::GravityModel;
 use crate::time::Epoch;
-use crate::vehicle::{BurnCurve, DragCurve, EngineSpec};
+use crate::vehicle::{BurnCurve, DragCurve, EngineGroup, EngineSpec};
 use glam::DVec3;
 
 /// The physical world bodies move in.
@@ -92,6 +92,8 @@ pub struct Command {
     pub aero_accel: DVec3,
     /// Throttle of liquid strap-ons, 0 once they've shut down; solids ignore it.
     pub strap_throttle: f64,
+    /// The stage's vacuum engines burn alongside, at the same throttle, where it has them.
+    pub vacuum: bool,
 }
 
 impl Command {
@@ -102,9 +104,12 @@ impl Command {
             steering,
             aero_accel: DVec3::ZERO,
             strap_throttle: 1.0,
+            vacuum: false,
         }
     }
 
+    /// A burn on `engines` of the main engines and, where the stage has them, all its vacuum
+    /// engines.
     pub fn burn(engines: u32, throttle: f64, steering: Steering) -> Self {
         Self {
             throttle,
@@ -112,7 +117,13 @@ impl Command {
             steering,
             aero_accel: DVec3::ZERO,
             strap_throttle: 1.0,
+            vacuum: true,
         }
+    }
+
+    /// The same burn on the main engines alone.
+    pub fn without_vacuum(self) -> Self {
+        Self { vacuum: false, ..self }
     }
 }
 
@@ -158,6 +169,8 @@ pub struct BodyConfig {
     /// Mass besides the burning propellant, kg.
     pub fixed_mass: f64,
     pub engine: Option<EngineSpec>,
+    /// Vacuum engines beside the main ones, lit by commands that ask for them.
+    pub vacuum_engines: Option<EngineGroup>,
     pub strap_ons: Option<StrapOns>,
     pub drag: DragCurve,
     pub ref_area: f64,
@@ -177,6 +190,7 @@ impl BodyConfig {
         Self {
             fixed_mass,
             engine: None,
+            vacuum_engines: None,
             strap_ons: None,
             drag,
             ref_area,
@@ -206,6 +220,7 @@ pub struct Diagnostics {
     pub thrust: f64,
     pub throttle: f64,
     pub engines: u32,
+    pub vacuum_engines: u32,
     /// Strap-on thrust level, a fraction of rated.
     pub strap_on: f64,
     pub mass: f64,
@@ -263,7 +278,7 @@ pub fn evaluate(env: &Environment, cfg: &BodyConfig, cmd: &Command, t: f64, s: &
     // Steering follows the path over the ground; the wind puts the air at an angle to it.
     let attitude = steering_direction(&cmd.steering, t, s.r, s.v);
 
-    let (mut thrust, mdot) = match (&cfg.engine, cmd.engines > 0 && cmd.throttle > 0.0 && s.prop > 0.0) {
+    let (mut thrust, mut mdot) = match (&cfg.engine, cmd.engines > 0 && cmd.throttle > 0.0 && s.prop > 0.0) {
         (Some(engine), true) => {
             let n = cmd.engines as f64;
             (
@@ -272,6 +287,14 @@ pub fn evaluate(env: &Environment, cfg: &BodyConfig, cmd: &Command, t: f64, s: &
             )
         }
         _ => (0.0, 0.0),
+    };
+    let vacuum_lit = match &cfg.vacuum_engines {
+        Some(g) if cmd.vacuum && mdot > 0.0 => {
+            thrust += g.engine.thrust(cmd.throttle, atm.pressure) * g.count as f64;
+            mdot += g.engine.mass_flow() * cmd.throttle * g.count as f64;
+            g.count
+        }
+        _ => 0,
     };
     let mut aux_flow = 0.0;
     let mut strap_on = 0.0;
@@ -308,6 +331,7 @@ pub fn evaluate(env: &Environment, cfg: &BodyConfig, cmd: &Command, t: f64, s: &
         thrust,
         throttle: if mdot > 0.0 { cmd.throttle } else { 0.0 },
         engines: if mdot > 0.0 { cmd.engines } else { 0 },
+        vacuum_engines: vacuum_lit,
         strap_on,
         mass,
         sensed,
@@ -320,7 +344,13 @@ pub fn evaluate(env: &Environment, cfg: &BodyConfig, cmd: &Command, t: f64, s: &
 /// Mass flow (kg/s) a command draws.
 pub fn mass_flow(cfg: &BodyConfig, cmd: &Command) -> f64 {
     match &cfg.engine {
-        Some(e) if cmd.engines > 0 && cmd.throttle > 0.0 => e.mass_flow() * cmd.throttle * cmd.engines as f64,
+        Some(e) if cmd.engines > 0 && cmd.throttle > 0.0 => {
+            let vacuum = match &cfg.vacuum_engines {
+                Some(g) if cmd.vacuum => g.engine.mass_flow() * g.count as f64,
+                _ => 0.0,
+            };
+            (e.mass_flow() * cmd.engines as f64 + vacuum) * cmd.throttle
+        }
         _ => 0.0,
     }
 }

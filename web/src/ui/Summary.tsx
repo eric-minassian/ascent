@@ -56,19 +56,30 @@ function Timeline({ comparison }: { comparison: Comparison }) {
   );
 }
 
-function LandingSection({ title, landing }: { title: string; landing: Landing }) {
+/** How a vehicle flown back ends: on legs, in the tower's arms, or at sea. */
+const ending = (l: Landing) =>
+  l.caught
+    ? { noun: 'catch', done: 'Caught' }
+    : l.splashdown
+      ? { noun: 'splashdown', done: 'Splashed down' }
+      : { noun: 'landing', done: 'Landed' };
+
+function LandingSection({ who, landing }: { who: string; landing: Landing }) {
+  const end = ending(landing);
   return (
-    <Section title={title}>
+    <Section title={`${who} ${end.noun}`}>
       <Item label="Result">
         <Badge variant={landing.success ? 'success' : 'error'} size="sm">
-          {landing.success ? 'Landed' : 'Lost'}
+          {landing.success ? end.done : 'Lost'}
         </Badge>
       </Item>
       <Item label="Target">{landing.target}</Item>
       <Item label="Time">{shortTime(landing.t)}</Item>
       <Item label="Downrange">{number(landing.downrangeKm)} km</Item>
       <Item label="Miss distance">{number(landing.missM, 1)} m</Item>
-      <Item label="Touchdown speed">
+      <Item
+        label={landing.splashdown ? 'Speed at the water' : landing.caught ? 'Speed when caught' : 'Touchdown speed'}
+      >
         {number(landing.verticalSpeed, 1)} m/s down, {number(landing.horizontalSpeed, 1)} m/s across
       </Item>
       <Item label="Propellant left">{mass(landing.propLeft)}</Item>
@@ -175,9 +186,10 @@ export function Summary() {
         </Section>
       )}
       {s.sideLandings.map((landing) => (
-        <LandingSection key={landing.booster} title={`${landing.booster} landing`} landing={landing} />
+        <LandingSection key={landing.booster} who={landing.booster} landing={landing} />
       ))}
-      {s.landing && <LandingSection title="Booster landing" landing={s.landing} />}
+      {s.landing && <LandingSection who="Booster" landing={s.landing} />}
+      {s.upperLanding && <LandingSection who={s.upperLanding.booster} landing={s.upperLanding} />}
       {s.published && <Timeline comparison={s.published} />}
     </div>
   );

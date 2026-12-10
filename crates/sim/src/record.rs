@@ -5,14 +5,16 @@ use crate::dynamics::{Diagnostics, Environment, State};
 use crate::frames::{Geodetic, surface_distance, wrap_pi};
 use crate::nozzle::Exhaust;
 use crate::orbit::Elements;
-use crate::vehicle::Propellant;
+use crate::vehicle::{Propellant, StageLook};
 use serde::Serialize;
 
 /// Columns of a track sample, in order. Positions and velocities are inertial (m, m/s);
 /// latitude and longitude are geodetic (deg); `speed` is relative to the ground, as launch
-/// webcasts show it; `accel` is what an accelerometer reads (m/s^2); `throttle` and `engines` are
-/// the core's, and `strapOn` is each strap-on's thrust level (a fraction of rated, 0 once out).
-pub const FIELDS: [&str; 26] = [
+/// webcasts show it; `accel` is what an accelerometer reads (m/s^2); `ax`..`az` is the direction
+/// the long axis points, nose first; `throttle` and `engines` are the core's, `vacuumEngines` how
+/// many of its vacuum engines burn beside them, and `strapOn` is each strap-on's thrust level (a
+/// fraction of rated, 0 once out).
+pub const FIELDS: [&str; 27] = [
     "t",
     "x",
     "y",
@@ -39,6 +41,7 @@ pub const FIELDS: [&str; 26] = [
     "downrange",
     "engines",
     "strapOn",
+    "vacuumEngines",
 ];
 
 pub const STRIDE: usize = FIELDS.len();
@@ -70,6 +73,10 @@ pub struct Part {
     pub propellant: Option<Propellant>,
     /// Which of the run's exhausts those engines make (an index into `RunInfo::exhausts`).
     pub exhaust: Option<usize>,
+    /// Vacuum engines among them, and their exhaust.
+    pub vacuum_engines: u32,
+    pub vacuum_exhaust: Option<usize>,
+    pub look: StageLook,
 }
 
 /// The parts a body is made of from time `from` on.
@@ -111,6 +118,8 @@ pub struct Track {
     pub interval: f64,
     next: f64,
     site: Geodetic,
+    /// The next sample at the last one's instant follows it rather than replacing it.
+    jump: bool,
 }
 
 impl Track {
@@ -120,7 +129,16 @@ impl Track {
             interval,
             next: f64::NEG_INFINITY,
             site,
+            jump: false,
         }
+    }
+
+    /// The body jumps at the last sample's instant: the next sample, taken then, keeps that one
+    /// beside it, so playback holds the old state up to the instant and the new one after it.
+    /// As a stage separates, the body that flew the whole stack goes on as the upper stage alone,
+    /// its track's point moving from the stack's base to its own.
+    pub fn jump(&mut self) {
+        self.jump = true;
     }
 
     pub fn due(&self, t: f64) -> bool {
@@ -133,7 +151,7 @@ impl Track {
 
     pub fn push(&mut self, env: &Environment, t: f64, s: &State, d: &Diagnostics) {
         if let Some(last) = self.last_t() {
-            if (t - last).abs() < 1e-6 {
+            if (t - last).abs() < 1e-6 && !self.jump {
                 // Same instant (an event right on a cadence sample): keep the later state.
                 self.data.truncate(self.data.len() - STRIDE);
             } else if t < last {
@@ -180,9 +198,11 @@ impl Track {
             surface_distance(self.site, here),
             d.engines as f64,
             d.strap_on,
+            d.vacuum_engines as f64,
         ];
         self.data.extend_from_slice(&row);
         self.next = t + self.interval;
+        self.jump = false;
     }
 
     pub fn len(&self) -> usize {
@@ -225,6 +245,10 @@ pub struct Landing {
     pub target: String,
     /// On a drone ship rather than a landing zone.
     pub ship: bool,
+    /// Caught by the launch tower's arms.
+    pub caught: bool,
+    /// Brought down at sea, where nothing recovers it.
+    pub splashdown: bool,
     pub lat: f64,
     pub lon: f64,
     pub downrange_km: f64,
@@ -266,6 +290,8 @@ pub struct Summary {
     pub landing: Option<Landing>,
     /// The strap-ons flown back, in order.
     pub side_landings: Vec<Landing>,
+    /// The upper stage's, for one that comes home.
+    pub upper_landing: Option<Landing>,
     pub upper_prop_at_seco: Option<f64>,
     /// The sounding flown through; none for the standard atmosphere.
     pub weather: Option<Weather>,

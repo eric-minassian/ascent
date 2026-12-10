@@ -5,6 +5,7 @@
 //! a satellite wider than its fairing stops, with a message, before it reaches the integrator.
 
 use crate::constants::{G0, P_SL};
+use crate::mission::{BoosterRecovery, MissionSpec};
 use crate::vehicle::{
     DragCurve, EngineSpec, FlightProfile, PayloadShape, PayloadSpec, SideBoosterSpec, StageSpec, VehicleSpec,
 };
@@ -98,6 +99,15 @@ fn check_stage(s: &StageSpec) -> Result<(), String> {
     count(n, "engines", s.engine_count, MOST_ENGINES)?;
     positive(n, "diameter", s.diameter)?;
     positive(n, "length", s.length)?;
+    for (what, k) in [("grid fins", s.look.grid_fins), ("landing legs", s.look.legs)] {
+        require(k.is_none_or(|k| k <= 8), || {
+            format!("{n}: it can have at most 8 {what}")
+        })?;
+    }
+    if let Some(g) = &s.vacuum_engines {
+        count(n, "vacuum engines", g.count, MOST_ENGINES)?;
+        check_engine(&g.engine)?;
+    }
     check_engine(&s.engine)
 }
 
@@ -198,11 +208,44 @@ pub fn check_vehicle(v: &VehicleSpec) -> Result<(), String> {
         positive(n, "fairing diameter", f.diameter)?;
         positive(n, "fairing length", f.length)?;
     }
+    let upper = v.stages.len() - 1;
+    require(v.stages[..upper].iter().all(|s| !s.look.nose), || {
+        format!("{n}: only the top stage can end in its own nose")
+    })?;
+    // The first stage's own flight never lights any: vacuum nozzles can't fire in thick air.
+    require(v.stages[..upper].iter().all(|s| s.vacuum_engines.is_none()), || {
+        format!("{n}: only the upper stage can carry vacuum engines")
+    })?;
+    for s in &v.stages {
+        require(
+            s.vacuum_engines
+                .as_ref()
+                .is_none_or(|g| g.engine.propellant == s.engine.propellant),
+            || {
+                format!(
+                    "{}: its vacuum engines must burn the same propellant as its main ones",
+                    s.name
+                )
+            },
+        )?;
+    }
+    require(!(v.stages[upper].look.nose && v.fairing.is_some()), || {
+        format!("{n}: a top stage with its own nose carries its payload inside, without a fairing")
+    })?;
+    require(v.flight_profile.hot_staging_engines <= v.stages[0].engine_count, || {
+        format!("{n}: hot staging can't keep more engines lit than the first stage has")
+    })?;
     check_drag(n, &v.ascent_drag)?;
     if let Some(d) = &v.booster_descent_drag {
         check_drag(n, d)?;
     }
     not_negative(n, "booster lift-to-drag ratio", v.booster_lift_to_drag)?;
+    if let Some(d) = &v.upper_descent_drag {
+        check_drag(n, d)?;
+    }
+    for ld in v.upper_lift_to_drag {
+        not_negative(n, "upper-stage lift-to-drag ratio", ld)?;
+    }
     check_profile(n, &v.flight_profile)
 }
 
@@ -229,8 +272,24 @@ pub fn check_payload(p: &PayloadSpec) -> Result<(), String> {
 }
 
 /// Whether the payload can ride on this vehicle: a satellite inside a fairing wide enough for it,
-/// a capsule alone on top of the upper stage.
+/// or in the bay of a top stage with its own nose; a capsule alone on top of the upper stage.
 pub fn check_fit(v: &VehicleSpec, p: &PayloadSpec) -> Result<(), String> {
+    if let Some(top) = v.stages.last().filter(|s| s.look.nose) {
+        return match p.shape {
+            PayloadShape::Capsule => Err(format!(
+                "{} ends in its own nose, with no room on top for {}",
+                v.name, p.name
+            )),
+            PayloadShape::Satellite if p.diameter() > top.diameter => Err(format!(
+                "{} is {:.1} m across and {}'s payload bay {:.1} m",
+                p.name,
+                p.diameter(),
+                v.name,
+                top.diameter
+            )),
+            PayloadShape::Satellite => Ok(()),
+        };
+    }
     match (&v.fairing, p.shape) {
         (Some(_), PayloadShape::Capsule) => Err(format!(
             "{} flies uncovered on top of the upper stage, and {} carries a payload fairing",
@@ -256,6 +315,67 @@ pub fn check(v: &VehicleSpec, p: &PayloadSpec) -> Result<(), String> {
     check_vehicle(v)?;
     check_payload(p)?;
     check_fit(v, p)
+}
+
+/// A recovery's burns on no more engines than the stage has, stepping down as it lands.
+fn check_landing(owner: &str, rec: &BoosterRecovery, engines: u32) -> Result<(), String> {
+    let fits = |n: u32| (1..=engines).contains(&n);
+    let mut counts = vec![rec.landing_engines];
+    if let Some(li) = &rec.landing_ignition {
+        counts.push(li.engines);
+        if let Some(step) = &li.then {
+            counts.push(step.engines);
+            require(li.engines > step.engines && step.engines > rec.landing_engines, || {
+                format!("{owner}: each step of the landing burn must leave fewer engines lit")
+            })?;
+        }
+    }
+    require(counts.into_iter().all(fits), || {
+        format!("{owner}: the landing burn can light from 1 to {engines} engines")
+    })
+}
+
+/// A mission's recoveries and burns, against the stages that fly them.
+pub fn check_mission(m: &MissionSpec) -> Result<(), String> {
+    let v = &m.vehicle;
+    let first = &v.stages[0];
+    let upper = &v.stages[v.stages.len() - 1];
+    if let Some(rec) = &m.recovery {
+        let n = &first.name;
+        check_landing(n, rec, first.engine_count)?;
+        require((1..=first.engine_count).contains(&rec.boostback_engines), || {
+            format!("{n}: the boostback can light from 1 to {} engines", first.engine_count)
+        })?;
+        if let Some(eb) = &rec.entry_burn {
+            require((1..=first.engine_count).contains(&eb.engines), || {
+                format!("{n}: the entry burn can light from 1 to {} engines", first.engine_count)
+            })?;
+        }
+    }
+    if let Some(b) = &v.side_boosters {
+        for rec in &m.side_recovery {
+            check_landing(&b.name, rec, b.engine_count)?;
+        }
+    }
+    if let Some(rec) = &m.upper_recovery {
+        let n = &upper.name;
+        require(v.stages.len() > 1, || {
+            format!("{n}: only an upper stage flies home from orbit")
+        })?;
+        check_landing(n, &rec.landing(), upper.engine_count)?;
+        positive(n, "flip rate", rec.flip_rate_deg)?;
+    }
+    for plan in m.burns.iter().chain(&m.disposal) {
+        if let Some(k) = plan.engines {
+            require((1..=upper.engine_count).contains(&k), || {
+                format!(
+                    "{}: {} can light from 1 to {} engines",
+                    upper.name, plan.name, upper.engine_count
+                )
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// The share of a solid's burn time it would take at full rated thrust: the area under its
@@ -298,10 +418,16 @@ pub struct Performance {
     pub delta_v: f64,
 }
 
-/// Full-throttle mass flow and vacuum exhaust velocity of a stage's engines.
+/// Full-throttle mass flow and vacuum exhaust velocity of a stage's engines, vacuum engines
+/// included.
 fn stage_flow(s: &StageSpec) -> (f64, f64) {
-    let e = &s.engine;
-    (e.mass_flow() * e.throttle_max * s.engine_count as f64, e.isp_vac * G0)
+    let groups =
+        std::iter::once((&s.engine, s.engine_count)).chain(s.vacuum_engines.as_ref().map(|g| (&g.engine, g.count)));
+    let (flow, thrust) = groups.fold((0.0, 0.0), |(flow, thrust), (e, n)| {
+        let f = e.mass_flow() * e.throttle_max * n as f64;
+        (flow + f, thrust + f * e.isp_vac * G0)
+    });
+    (flow, thrust / flow)
 }
 
 /// The rocket equation from `start` down to `end` kg; nothing if no mass goes.
@@ -419,6 +545,17 @@ mod tests {
         p.size = [9.0, 2.0, 0.3];
         let e = check(&m.vehicle, &p).unwrap_err();
         assert!(e.contains("9.0 m across"), "{e}");
+
+        let ship = catalog::mission("starship-flight-15").expect("preset");
+        let mut v = ship.vehicle.clone();
+        v.stages[0].vacuum_engines = v.stages[1].vacuum_engines.clone();
+        let e = check(&v, &ship.payload).unwrap_err();
+        assert!(e.contains("only the upper stage can carry vacuum engines"), "{e}");
+
+        let mut v = ship.vehicle.clone();
+        v.stages[1].vacuum_engines.as_mut().expect("Raptor Vacuums").engine = m.vehicle.stages[1].engine.clone();
+        let e = check(&v, &ship.payload).unwrap_err();
+        assert!(e.contains("same propellant"), "{e}");
     }
 
     #[test]

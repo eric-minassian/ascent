@@ -1,10 +1,11 @@
-// Ground objects: the launch pad with its tower, and the drone ship or landing zone.
+// Ground objects: the launch pad with its tower, and the drone ship or landing zone (Starbase's
+// pad and catch tower are in starbase.ts).
 import * as THREE from 'three';
 import { geodeticToEcef } from '../sim/geo.ts';
 import type { Vec3 } from '../sim/track.ts';
 import type { Pad } from '../sim/types.ts';
 
-const concrete = new THREE.MeshStandardMaterial({ color: 0x9a9890, roughness: 0.95 });
+export const concrete = new THREE.MeshStandardMaterial({ color: 0x9a9890, roughness: 0.95 });
 const steel = new THREE.MeshStandardMaterial({ color: 0x6b6f76, roughness: 0.6, metalness: 0.4 });
 const deck = new THREE.MeshStandardMaterial({ color: 0x4b4d50, roughness: 0.8, metalness: 0.3 });
 const hull = new THREE.MeshStandardMaterial({ color: 0x23252a, roughness: 0.7, metalness: 0.3 });
@@ -22,24 +23,25 @@ export function placeOnSurface(object: THREE.Object3D, latDeg: number, lonDeg: n
   object.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(east, up, south));
 }
 
+/** Azimuth (deg from north) to a point on a pad, x east and z south. */
+export function toward(deg: number, distance: number): THREE.Vector3 {
+  const a = THREE.MathUtils.degToRad(deg);
+  return new THREE.Vector3(Math.sin(a) * distance, 0, -Math.cos(a) * distance);
+}
+
 /**
- * A pad apron with its flame trench and a service tower beside the vehicle (which stands at the
- * origin): the opening under the engines and the trench from it to each exit, as `pad` lays them
- * out; a plain deck without one.
+ * A pad apron with its flame trench, the vehicle standing at the origin: the opening under the
+ * engines and the trench from it to each exit, as `pad` lays them out; a plain deck without one.
+ * `reach` is the least half-width of the apron, m.
  */
-export function createPad(vehicleRadius: number, vehicleLength: number, pad?: Pad): THREE.Group {
+export function apron(pad: Pad | undefined, reach = 70): THREE.Group {
   const g = new THREE.Group();
   const exits = pad?.exits ?? [];
-  const reach = Math.max(70, ...exits.map((e) => e.distance + e.width));
+  const half = Math.max(reach, ...exits.map((e) => e.distance + e.width));
   // Stands a little proud of the ground so the two surfaces don't fight over depth.
-  const apron = new THREE.Mesh(new THREE.BoxGeometry(2 * reach, 4, 2 * reach), concrete);
-  apron.position.y = -1.75;
-  g.add(apron);
-  // Azimuth (deg from north) to a point on the apron, x east and z south.
-  const toward = (deg: number, distance: number) => {
-    const a = THREE.MathUtils.degToRad(deg);
-    return new THREE.Vector3(Math.sin(a) * distance, 0, -Math.cos(a) * distance);
-  };
+  const slab = new THREE.Mesh(new THREE.BoxGeometry(2 * half, 4, 2 * half), concrete);
+  slab.position.y = -1.75;
+  g.add(slab);
   if (pad?.opening) {
     const opening = new THREE.Mesh(new THREE.BoxGeometry(pad.opening, 0.2, pad.opening), hull);
     opening.position.y = 0.3;
@@ -51,12 +53,24 @@ export function createPad(vehicleRadius: number, vehicleLength: number, pad?: Pa
       g.add(trench);
     }
   }
-  // The tower stands on whichever side is farthest from where the exhaust goes.
+  return g;
+}
+
+/** The side of the pad (deg from north) farthest from where its trench takes the exhaust, for a tower. */
+export function towerSide(pad: Pad | undefined): number {
+  const exits = pad?.exits ?? [];
   const clearance = (deg: number) =>
     Math.min(180, ...exits.map((e) => Math.abs(((deg - e.azimuthDeg + 540) % 360) - 180)));
-  const side = [0, 45, 90, 135, 180, 225, 270, 315].reduce((best, deg) =>
-    clearance(deg) > clearance(best) ? deg : best,
-  );
+  return [0, 45, 90, 135, 180, 225, 270, 315].reduce((best, deg) => (clearance(deg) > clearance(best) ? deg : best));
+}
+
+/**
+ * A pad apron with its flame trench (see `apron`) and a service tower beside the vehicle, which
+ * stands at the origin.
+ */
+export function createPad(vehicleRadius: number, vehicleLength: number, pad?: Pad): THREE.Group {
+  const g = apron(pad);
+  const side = towerSide(pad);
   const turn = Math.PI / 2 - THREE.MathUtils.degToRad(side);
   const towerHeight = vehicleLength * 1.1;
   const tower = new THREE.Mesh(new THREE.BoxGeometry(7, towerHeight, 7), steel);

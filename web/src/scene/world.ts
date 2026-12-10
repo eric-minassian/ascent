@@ -5,7 +5,15 @@ import * as THREE from 'three';
 import { CloudTrack, emptyProfile } from '../sim/cloud.ts';
 import { eciToEcef, R_EQ } from '../sim/geo.ts';
 import { Track, type Vec3 } from '../sim/track.ts';
-import { type BodyInfo, type BodyKind, PAD_ABORT, type SimRun, type SkyData } from '../sim/types.ts';
+import {
+  type BodyInfo,
+  type BodyKind,
+  type Landing,
+  type LandingTarget,
+  PAD_ABORT,
+  type SimRun,
+  type SkyData,
+} from '../sim/types.ts';
 import { WallRecord } from '../sim/wall.ts';
 import { activeBody, type CameraMode } from '../state/store.ts';
 import { CameraRig } from './camera.ts';
@@ -13,12 +21,15 @@ import { ExhaustCloud } from './cloud.ts';
 import { disposeGeometries, disposeMaterial } from './dispose.ts';
 import { DEFAULT_SEA_WIND, Earth } from './earth.ts';
 import type { PlumeInput } from './plume.ts';
+import { Bellies } from './roll.ts';
 import { createDroneShip, createLandingZone, createPad, placeOnSurface } from './sites.ts';
 import { Air, stretch } from './sky/air.ts';
 import { Environment } from './sky/environment.ts';
 import { Moon, moonlight } from './sky/moon.ts';
 import { LAYER_OVERLAY, LAYER_SKY, Pipeline } from './sky/pipeline.ts';
 import { Stars } from './sky/stars.ts';
+import { LaunchTower } from './starbase.ts';
+import { catchHeight } from './starship.ts';
 import { OrbitRing, Trail } from './trails.ts';
 import { buildModel, disposeModel, setLegs, shapeAt, type VehicleModel } from './vehicles.ts';
 
@@ -31,7 +42,11 @@ const KIND_COLORS: Record<BodyKind, number> = {
 };
 
 /** Bodies that stay where they ended rather than vanishing. */
-const RESTS = new Set(['Landed', 'Splashdown', PAD_ABORT]);
+const RESTS = new Set(['Landed', 'Caught', 'Splashed down', 'Splashdown', PAD_ABORT]);
+/** Starbase's second pad, where the stack stands at the foot of the tower that catches it. */
+const STARBASE = 'starbase-olp-2';
+/** A tower this close to where a stage comes home is the one that catches it, m. */
+const SAME_TOWER = 1_000;
 
 const J2000 = Date.UTC(2000, 0, 1, 12);
 const JULIAN_YEAR = 365.25 * 86_400_000;
@@ -52,6 +67,9 @@ interface BodyView {
   position: THREE.Vector3;
   /** Earth-fixed long axis this frame. */
   axis: THREE.Vector3;
+  /** Which way its belly faces over its flight (see roll.ts), and this frame (Earth-fixed). */
+  bellies: Bellies | null;
+  belly: THREE.Vector3;
   /** Middle of the model, which the camera looks at. */
   centre: THREE.Vector3;
   visible: boolean;
@@ -60,6 +78,7 @@ interface BodyView {
    * thrust level, and the altitude (m).
    */
   engines: number;
+  vacuumEngines: number;
   throttle: number;
   strapOn: number;
   altitude: number;
@@ -105,10 +124,27 @@ function toEarthFixed(v: THREE.Vector3, theta: number): THREE.Vector3 {
   return v.set(c * v.x + s * v.y, -s * v.x + c * v.y, v.z);
 }
 
+/** Great-circle distance between two places on the ground, m. */
+function groundDistance(a: { lat: number; lon: number }, b: { lat: number; lon: number }): number {
+  const [la, lb] = [THREE.MathUtils.degToRad(a.lat), THREE.MathUtils.degToRad(b.lat)];
+  const dLon = THREE.MathUtils.degToRad(b.lon - a.lon);
+  const c = Math.sin(la) * Math.sin(lb) + Math.cos(la) * Math.cos(lb) * Math.cos(dLon);
+  return R_EQ * Math.acos(Math.min(1, Math.max(-1, c)));
+}
+
 /** Years from J2000 to the run's launch. */
 function yearsSinceJ2000(run: SimRun): number {
   const years = (Date.parse(run.info.epoch) - J2000) / JULIAN_YEAR;
   return Number.isFinite(years) ? years : 0;
+}
+
+/** A stage the tower's arms catch: their height, and when they swing shut. */
+interface Catch {
+  tower: LaunchTower;
+  height: number;
+  /** When the stage's base passes down between the arms, and when they hold it. */
+  start: number;
+  end: number;
 }
 
 export interface WorldState {
@@ -143,7 +179,14 @@ export class World {
   private readonly ring = new OrbitRing(0x9cc8ff);
   private bodies: BodyView[] = [];
   private ground: THREE.Group[] = [];
+  /** Launch and catch towers, and where each stands. */
+  private towers: { tower: LaunchTower; lat: number; lon: number }[] = [];
+  private catches: Catch[] = [];
+  /** Which way a model's belly and side face this frame, and the turn that sets it. */
+  private readonly basis = { x: new THREE.Vector3(), m: new THREE.Matrix4() };
   private run: SimRun | null = null;
+  /** Whether the run's tracks record vacuum engines apart from the main ones. */
+  private vacuumColumn = false;
   private sky: SkyData | null = null;
   private air: Air | null = null;
   /** Wind over the sea, m/s, from the flight's sounding. */
@@ -159,6 +202,7 @@ export class World {
     r: [0, 0, 0] as Vec3,
     v: [0, 0, 0] as Vec3,
     a: [0, 0, 0] as Vec3,
+    belly: [0, 0, 1] as Vec3,
     sun: new THREE.Vector3(1, 0, 0),
     moon: new THREE.Vector3(),
     moonDir: new THREE.Vector3(),
@@ -232,6 +276,7 @@ export class World {
     this.setSky(sky);
     this.run = run;
     if (!run) return;
+    this.vacuumColumn = run.info.fields.includes('vacuumEngines');
     const years = yearsSinceJ2000(run);
     if (this.air) this.stars.setAir(this.air, years);
     const obliquity = THREE.MathUtils.degToRad(23.439_291 - 0.013_004_2 * (years / 100));
@@ -289,9 +334,12 @@ export class World {
         recoverable: flownBack.has(info.name) && (info.kind === 'booster' || info.kind === 'sideBooster'),
         position: new THREE.Vector3(),
         axis: new THREE.Vector3(0, 1, 0),
+        bellies: null,
+        belly: new THREE.Vector3(0, 0, 1),
         centre: new THREE.Vector3(),
         visible: false,
         engines: 0,
+        vacuumEngines: 0,
         throttle: 0,
         strapOn: 0,
         altitude: 0,
@@ -300,25 +348,49 @@ export class World {
       };
     });
 
-    // The pad, plus the drone ship or landing zone where the booster came down.
+    this.rollBodies(run);
+
+    // The pad (Starbase's mount and tower, or a pad with its service tower), the exhaust cloud
+    // over it, and whatever each stage flown back comes home to.
     const stack = run.bodies[0]?.shapes[0]?.parts ?? [];
     const stackLength = stack.filter((p) => p.kind !== 'sideBoosters').reduce((sum, p) => sum + p.length, 0);
     const coreRadius = (stack.find((p) => p.kind === 'stage')?.diameter ?? 3.7) / 2;
     const launch = run.mission.site;
-    const pad = createPad(coreRadius, stackLength, launch.pad);
-    placeOnSurface(pad, launch.lat, launch.lon, launch.alt);
+    const homes = this.homes(run);
+    const towerAtPad =
+      launch.id === STARBASE ||
+      homes.some(({ target }) => target?.kind === 'tower' && groundDistance(target, launch) < SAME_TOWER);
+    let pad: THREE.Group;
+    if (towerAtPad) {
+      const tower = new LaunchTower(launch.pad, true);
+      this.towers.push({ tower, lat: launch.lat, lon: launch.lon });
+      placeOnSurface(tower.group, launch.lat, launch.lon, launch.alt);
+      pad = tower.group;
+    } else {
+      pad = createPad(coreRadius, stackLength, launch.pad);
+      placeOnSurface(pad, launch.lat, launch.lon, launch.alt);
+    }
     this.cloudTrack = new CloudTrack(run.info.cloud, run.cloud, run.jet);
     this.scratch.jet = emptyProfile(this.cloudTrack.stations);
     this.cloud.setTrack(this.cloudTrack);
     placeOnSurface(this.cloud.group, launch.lat, launch.lon, launch.alt);
     this.ground.push(pad);
     this.earth.addPatch(run.mission.site.lat, run.mission.site.lon, 250_000);
-    for (const landing of [run.summary.landing, ...run.summary.sideLandings]) {
-      if (!landing) continue;
+    for (const { landing, target } of homes) {
+      this.earth.addPatch(landing.lat, landing.lon, 60_000);
+      if (landing.caught || target?.kind === 'tower') {
+        this.addCatch(run, landing);
+        continue;
+      }
+      // Coming down in the sea, a stage stands in nothing but water.
+      if (target?.kind === 'splashdown') continue;
       const site = landing.ship ? createDroneShip() : createLandingZone();
       placeOnSurface(site, landing.lat, landing.lon, 0);
       this.ground.push(site);
-      this.earth.addPatch(landing.lat, landing.lon, 60_000);
+    }
+    for (const { tower } of this.towers) {
+      const first = this.catches.find((c) => c.tower === tower);
+      if (first) tower.setArms(first.height, 0);
     }
     for (const g of this.ground) {
       g.traverse((o) => {
@@ -358,6 +430,90 @@ export class World {
     this.rig.observer.copy(p.position);
   }
 
+  /** Each stage flown back that came home, and where it was bound for. */
+  private homes(run: SimRun): { landing: Landing; target: LandingTarget | undefined }[] {
+    const { mission, summary } = run;
+    const all = [
+      { landing: summary.landing, target: mission.recovery?.target },
+      ...summary.sideLandings.map((landing, i) => ({ landing, target: mission.sideRecovery?.[i]?.target })),
+      { landing: summary.upperLanding, target: mission.upperRecovery?.target },
+    ];
+    return all.flatMap(({ landing, target }) => (landing ? [{ landing, target }] : []));
+  }
+
+  /**
+   * A stage caught by a tower's arms: the pad's, when it comes home to the one it left from, or
+   * one of its own where it lands. The arms wait open at the height its catch fittings come to
+   * rest at, and swing shut from when its base passes down between them until it's held.
+   */
+  private addCatch(run: SimRun, landing: Landing): void {
+    let tower = this.towers.find((t) => groundDistance(t, landing) < SAME_TOWER)?.tower;
+    if (!tower) {
+      tower = new LaunchTower(undefined, false);
+      placeOnSurface(tower.group, landing.lat, landing.lon, run.mission.site.alt);
+      this.towers.push({ tower, lat: landing.lat, lon: landing.lon });
+      this.ground.push(tower.group);
+    }
+    const view = this.bodies.find((b) => b.info.name === landing.booster);
+    if (!view) return;
+    const { info, track } = view;
+    const parts = info.shapes[shapeAt(info, info.end)]?.parts ?? [];
+    const ground = run.mission.site.alt;
+    const held = track.value('alt', info.end) - ground;
+    const height = held + catchHeight(parts, (run.mission.vehicle.flightProfile.hotStagingEngines ?? 0) > 0);
+    const end = run.events.find((e) => e.body === info.id && e.kind === 'landing')?.t ?? info.end;
+    // The last moment its base was still above the arms.
+    let start = end - 2;
+    for (let i = track.length - 1; i >= 0; i--) {
+      const t = track.at(i, 0);
+      if (t > end) continue;
+      if (track.at(i, track.column('alt')) - ground >= height) {
+        start = Math.min(t, end - 2);
+        break;
+      }
+    }
+    this.catches.push({ tower, height, start, end });
+  }
+
+  /**
+   * Each body's roll over its flight. The stack starts belly toward the way it'll pitch over (a
+   * stage with flaps comes home belly first, as it goes up), or as its model has always stood;
+   * a body that separates starts as its parent was.
+   */
+  private rollBodies(run: SimRun): void {
+    // Only a vehicle that steers home on flaps has a belly to keep into the flow; any other stands as
+    // it always has, turned the shortest way from upright onto its axis.
+    if (!run.mission.vehicle.stages.some((s) => s.look?.flaps)) return;
+    const { theta0, omega } = run.info;
+    const axis: Vec3 = [0, 0, 1];
+    const belly: Vec3 = [0, 0, 1];
+    for (const b of this.bodies) {
+      const { info, track } = b;
+      if (track.length === 0) continue;
+      const t = track.start;
+      track.attitude(t, axis);
+      const parent = info.parent === null ? undefined : this.bodies[info.parent];
+      if (parent?.bellies) parent.bellies.at(t, axis, belly);
+      else {
+        // On the pad, belly downrange: the side that turns into the flow when it comes home.
+        const { lat, lon } = run.mission.site;
+        const az = THREE.MathUtils.degToRad(run.summary.launchAzimuthDeg);
+        const [la, lo] = [THREE.MathUtils.degToRad(lat), THREE.MathUtils.degToRad(lon)];
+        const east = new THREE.Vector3(-Math.sin(lo), Math.cos(lo), 0);
+        const north = new THREE.Vector3(-Math.sin(la) * Math.cos(lo), -Math.sin(la) * Math.sin(lo), Math.cos(la));
+        const start = east.multiplyScalar(Math.sin(az)).addScaledVector(north, Math.cos(az));
+        // Earth-fixed to inertial.
+        const theta = theta0 + omega * t;
+        const [c, s] = [Math.cos(theta), Math.sin(theta)];
+        belly[0] = c * start.x - s * start.y;
+        belly[1] = s * start.x + c * start.y;
+        belly[2] = start.z;
+      }
+      const flapped = info.shapes.some((shape) => shape.parts.some((p) => p.look.flaps));
+      b.bellies = new Bellies(track, omega, flapped, belly);
+    }
+  }
+
   private clearRun(): void {
     for (const b of this.bodies) {
       if (b.model) disposeModel(b.model);
@@ -374,6 +530,8 @@ export class World {
       this.scene.remove(g);
     }
     this.ground = [];
+    this.towers = [];
+    this.catches = [];
     this.cloudTrack = null;
     this.cloud.setTrack(null);
     this.earth.clearPatches();
@@ -429,6 +587,7 @@ export class World {
     this.moon.update(s.moon, s.north, s.sun, air.sunIlluminance);
 
     for (const b of this.bodies) this.updateBody(b, time, theta0, omega, b.info.id === state.selected);
+    this.updateArms(time);
 
     // Camera on the active body (before a booster separates, that's the stack it rides on).
     const active = activeBody(run, state.selected, time);
@@ -522,7 +681,7 @@ export class World {
     let any = false;
     for (const b of this.bodies) {
       if (!b.model) continue;
-      if (!b.visible || (b.engines <= 0 && b.strapOn <= 0)) {
+      if (!b.visible || (b.engines <= 0 && b.vacuumEngines <= 0 && b.strapOn <= 0)) {
         for (const { plume } of b.model.plumes) plume.mesh.visible = false;
         continue;
       }
@@ -534,13 +693,13 @@ export class World {
       const jet = this.scratch.jet;
       input.jet = b === this.bodies[0] && this.cloudTrack?.jetProfile(time, jet) ? jet : null;
       for (const slot of b.model.plumes) {
-        const nozzles = b.engines * slot.chambers;
         if (slot.source === 'strapOn') {
           // A solid's one nozzle, or a liquid booster's whole cluster as one plume.
-          input.nozzles = b.strapOn > 0 ? (slot.index < 0 ? slot.engines * slot.chambers : 1) : 0;
+          input.nozzles = b.strapOn > 0 ? slot.nozzles(0) : 0;
           input.level = b.strapOn;
         } else {
-          input.nozzles = slot.index < 0 ? nozzles : slot.index < nozzles ? 1 : 0;
+          // The engines the track has burning, the middle ones first, or its vacuum engines.
+          input.nozzles = slot.nozzles(slot.source === 'vacuum' ? b.vacuumEngines : b.engines);
           input.level = b.throttle;
         }
         if (slot.plume.update(input, air, camera)) any = true;
@@ -595,30 +754,73 @@ export class World {
       }
       const parts = info.shapes[shape]?.parts ?? [];
       const exhausts = this.run?.info.exhausts ?? [];
-      const booster = info.kind === 'booster' || info.kind === 'sideBooster';
-      const strapOnsReturn = (this.run?.mission.sideRecovery?.length ?? 0) > 0;
-      b.model = buildModel(parts, exhausts, this.pipeline.depth, booster, b.recoverable, strapOnsReturn);
+      const run = this.run;
+      b.model = buildModel(parts, exhausts, this.pipeline.depth, {
+        booster: info.kind === 'booster' || info.kind === 'sideBooster',
+        recoverable: b.recoverable,
+        strapOnsReturn: (run?.mission.sideRecovery?.length ?? 0) > 0,
+        firstStageReturns: this.bodies.some((o) => o.info.kind === 'booster' && o.recoverable),
+        hotStage: (run?.mission.vehicle.flightProfile.hotStagingEngines ?? 0) > 0,
+      });
       b.root.add(b.model.group);
       b.shape = shape;
     }
     b.root.position.copy(b.position);
     b.dot.position.copy(b.position);
     track.attitude(tc, a);
+    const belly = b.bellies?.at(tc, a, this.scratch.belly);
     eciToEcef(a, th);
     b.axis.set(a[0], a[1], a[2]);
-    b.root.quaternion.setFromUnitVectors(THREE.Object3D.DEFAULT_UP, b.axis);
+    if (belly) {
+      eciToEcef(belly, th);
+      // The long axis up the model's y, its belly (heat shield) toward its z.
+      b.belly.set(belly[0], belly[1], belly[2]);
+      const { x, m } = this.basis;
+      x.crossVectors(b.axis, b.belly);
+      b.root.quaternion.setFromRotationMatrix(m.makeBasis(x, b.axis, b.belly));
+    } else {
+      b.root.quaternion.setFromUnitVectors(THREE.Object3D.DEFAULT_UP, b.axis);
+    }
     const model = b.model;
     if (!model) return;
     b.centre.copy(b.position).addScaledVector(b.axis, model.length / 2);
     const burning = t >= info.start && t <= info.end;
     b.engines = burning ? track.step('engines', tc) : 0;
+    b.vacuumEngines = burning && this.vacuumColumn ? track.step('vacuumEngines', tc) : 0;
     b.throttle = burning ? track.value('throttle', tc) : 0;
     b.strapOn = burning ? track.value('strapOn', tc) : 0;
     b.altitude = track.value('alt', tc);
+    if (model.frost.length > 0) this.updateFrost(b, model, tc);
     if (model.legs.length > 0) {
       // Legs swing out in the last seconds before touchdown.
       const deploy = info.endReason === 'Landed' ? (t - (info.end - 9)) / 2.5 : 0;
       setLegs(model, Math.min(1, Math.max(0, deploy)));
+    }
+  }
+
+  /** Each tower's arms: open at the height of the next stage they catch, then shut round it. */
+  private updateArms(t: number): void {
+    for (const { tower } of this.towers) {
+      const mine = this.catches.filter((c) => c.tower === tower);
+      const now = mine.findLast((c) => t >= c.start) ?? mine[0];
+      if (!now) continue;
+      const f = Math.min(Math.max((t - now.start) / (now.end - now.start), 0), 1);
+      tower.setArms(now.height, f * f * (3 - 2 * f));
+    }
+  }
+
+  /**
+   * Frost on each stage's tanks up to what's left in them: the track's propellant is the lowest
+   * stage's (the one burning), and any stage above it is still full.
+   */
+  private updateFrost(b: BodyView, model: VehicleModel, t: number): void {
+    const stages = this.run?.mission.vehicle.stages ?? [];
+    const parts = b.info.shapes[b.shape]?.parts ?? [];
+    const burning = parts.find((p) => p.kind === 'stage')?.label;
+    const prop = b.track.value('prop', t);
+    for (const slot of model.frost) {
+      const capacity = stages.find((s) => s.name === slot.stage)?.propellant ?? 0;
+      slot.set(slot.stage === burning && capacity > 0 ? prop / capacity : 1);
     }
   }
 

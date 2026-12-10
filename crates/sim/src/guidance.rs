@@ -17,7 +17,7 @@
 //! degrees of freedom chosen to leave the most propellant at cutoff.
 
 use crate::constants::MU_EARTH;
-use crate::dynamics::{BodyConfig, Command, Environment, State, Steering, rk4};
+use crate::dynamics::{BodyConfig, Command, Environment, State, Steering, mass_flow, rk4};
 use crate::frames::eci_to_ecef;
 use glam::DVec3;
 use std::f64::consts::TAU;
@@ -96,7 +96,12 @@ impl UpperStage {
     /// Throttle that respects the acceleration limit at the current mass (vacuum thrust).
     pub fn throttle(&self, s: &State) -> f64 {
         let Some(engine) = &self.cfg.engine else { return 0.0 };
-        let thrust = engine.thrust_vac * self.engines as f64;
+        let thrust = engine.thrust_vac * self.engines as f64
+            + self
+                .cfg
+                .vacuum_engines
+                .as_ref()
+                .map_or(0.0, |g| g.engine.thrust_vac * g.count as f64);
         let mass = self.cfg.mass(s);
         let limit = match (self.fairing, self.accel_limit_with_fairing) {
             (Some(_), Some(a)) => a.min(self.accel_limit),
@@ -493,11 +498,8 @@ fn solve_for(p: &Problem, vars: &[usize], mut x: Params, t0: f64, s0: State, ite
 /// A first solve from scratch: tries a spread of initial pitch programs and refines the best.
 pub fn initial_solve(p: &Problem, t0: f64, s0: State) -> Solution {
     let burn_time = |stage: &UpperStage, prop: f64| {
-        stage
-            .cfg
-            .engine
-            .as_ref()
-            .map_or(300.0, |e| prop / (e.mass_flow() * stage.engines as f64))
+        let flow = mass_flow(&stage.cfg, &Command::burn(stage.engines, 1.0, Steering::Prograde));
+        if flow > 0.0 { prop / flow } else { 300.0 }
     };
     let burn = match p.booster {
         Some(leg) => burn_time(&leg.stage, s0.prop) + leg.coast + burn_time(p.stage, leg.upper_prop),

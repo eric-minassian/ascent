@@ -17,6 +17,7 @@ STATIONS = {
     "USM00074794": "Cape Canaveral",
     "USM00072210": "Tampa Bay",
     "USM00072393": "Vandenberg",
+    "USM00072250": "Brownsville",
     "FGM00081405": "Cayenne",
     "JAM00047827": "Kagoshima",
 }

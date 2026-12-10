@@ -147,6 +147,26 @@ pub enum LandingTarget {
     /// A pad on land, typically back at the launch site.
     #[serde(rename_all = "camelCase")]
     LandingZone { name: String, lat: f64, lon: f64 },
+    /// The launch tower, whose arms close round the vehicle as it hovers over the launch mount,
+    /// with its base `height` (m) above the pad.
+    #[serde(rename_all = "camelCase")]
+    Tower {
+        name: String,
+        lat: f64,
+        lon: f64,
+        height: f64,
+    },
+    /// A point at sea, for a vehicle that comes down there at the end of its landing burn and
+    /// isn't recovered.
+    #[serde(rename_all = "camelCase")]
+    Splashdown { name: String, lat: f64, lon: f64 },
+}
+
+impl LandingTarget {
+    /// Ends in the tower's arms rather than on legs.
+    pub fn is_catch(&self) -> bool {
+        matches!(self, Self::Tower { .. })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -185,6 +205,18 @@ pub struct LandingIgnition {
     pub throttle: f64,
     /// Speed relative to the ground (m/s).
     pub handover_speed: f64,
+    /// A step on the way down: after the handover these engines fly on under guidance down to
+    /// their own handover speed, then `landing_engines` take over. Super Heavy steps down from
+    /// 13 to 5 to 3, Starship from 3 to 2 to 1.
+    #[serde(default)]
+    pub then: Option<LandingStep>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LandingStep {
+    pub engines: u32,
+    pub handover_speed: f64,
 }
 
 impl BoosterRecovery {
@@ -196,9 +228,63 @@ impl BoosterRecovery {
         }
     }
 
-    /// Whether a landing burn on `lit` engines, slowed to `speed`, drops to `landing_engines`.
-    pub fn hands_over(&self, lit: u32, speed: f64) -> bool {
-        matches!(&self.landing_ignition, Some(li) if lit > self.landing_engines && speed <= li.handover_speed)
+    /// Whether a landing burn on `lit` engines is still in its first part, braking at a fixed
+    /// throttle on more engines than it lands on.
+    pub fn braking(&self, lit: u32) -> Option<&LandingIgnition> {
+        self.landing_ignition
+            .as_ref()
+            .filter(|li| li.engines > self.landing_engines && lit == li.engines)
+    }
+
+    /// The engines a landing burn on `lit`, slowed to `speed`, steps down to, if it's time.
+    pub fn step_down(&self, lit: u32, speed: f64) -> Option<u32> {
+        let li = self.landing_ignition.as_ref()?;
+        if li.engines <= self.landing_engines {
+            return None;
+        }
+        if lit == li.engines && speed <= li.handover_speed {
+            return Some(li.then.as_ref().map_or(self.landing_engines, |step| step.engines));
+        }
+        match &li.then {
+            Some(step) if lit == step.engines && lit != self.landing_engines && speed <= step.handover_speed => {
+                Some(self.landing_engines)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// How an upper stage built to come back from orbit returns once its deorbit burn (the mission's
+/// disposal burn) is done, or a suborbital one on its own: belly first through entry on the lift
+/// its flaps trim to, then lit, turned upright and landed or caught.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpperRecovery {
+    pub target: LandingTarget,
+    pub landing_engines: u32,
+    /// Throttle the landing burn is planned at.
+    pub landing_throttle: f64,
+    #[serde(default)]
+    pub landing_ignition: Option<LandingIgnition>,
+    /// How fast the landing burn turns it from belly first to upright, deg/s.
+    pub flip_rate_deg: f64,
+}
+
+impl UpperRecovery {
+    /// Its landing burn in the terms a booster's is planned in.
+    pub fn landing(&self) -> BoosterRecovery {
+        BoosterRecovery {
+            target: self.target.clone(),
+            reserve_kg: 0.0,
+            flip_time: 0.0,
+            boostback_engines: 0,
+            boostback_pitch_deg: 0.0,
+            boostback_throttle: 0.0,
+            entry_burn: None,
+            landing_engines: self.landing_engines,
+            landing_throttle: self.landing_throttle,
+            landing_ignition: self.landing_ignition.clone(),
+        }
     }
 }
 
@@ -233,7 +319,7 @@ pub enum BurnTrigger {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum BurnGoal {
     /// Burn prograde until the perigee reaches this height, km.
     RaisePerigee { km: f64 },
@@ -248,8 +334,12 @@ pub enum BurnGoal {
     /// Steer onto an orbit with this perigee, apogee (km) and inclination (deg), plane change
     /// included: the plane turns about the burn's position, so the burn belongs at a node.
     Orbit {
+        // Missions saved before these were camelCase spelled them this way.
+        #[serde(alias = "perigee_km")]
         perigee_km: f64,
+        #[serde(alias = "apogee_km")]
         apogee_km: f64,
+        #[serde(alias = "inclination_deg")]
         inclination_deg: f64,
     },
 }
@@ -262,6 +352,10 @@ pub struct BurnPlan {
     pub goal: BurnGoal,
     #[serde(default = "full")]
     pub throttle: f64,
+    /// Burn on this many of the stage's main engines alone, rather than on all of them and any
+    /// vacuum engines: Starship makes its small burns in orbit on one sea-level Raptor.
+    #[serde(default)]
+    pub engines: Option<u32>,
 }
 
 fn full() -> f64 {
@@ -286,6 +380,9 @@ pub struct MissionSpec {
     /// How each liquid strap-on comes back, in order; any without one is expended.
     #[serde(default)]
     pub side_recovery: Vec<BoosterRecovery>,
+    /// How the upper stage comes home, for one built to.
+    #[serde(default)]
+    pub upper_recovery: Option<UpperRecovery>,
     /// Upper-stage burns after the first cutoff and before deployment, in order.
     #[serde(default)]
     pub burns: Vec<BurnPlan>,
@@ -335,7 +432,8 @@ pub struct PublishedEvent {
 
 impl PublishedTimeline {
     /// A timeline from (kind, time) pairs in any order; a kind given more than once counts its
-    /// occurrences in the order they're given.
+    /// occurrences in the order they're given. A time of NaN holds the place of an occurrence
+    /// the provider doesn't time.
     pub fn new(source: &str, liftoff: f64, events: &[(&str, f64)]) -> Self {
         let events = events
             .iter()
@@ -345,6 +443,7 @@ impl PublishedTimeline {
                 nth: events[..i].iter().filter(|(k, _)| *k == kind).count(),
                 t,
             })
+            .filter(|e| !e.t.is_nan())
             .collect();
         Self {
             source: source.into(),
@@ -356,4 +455,25 @@ impl PublishedTimeline {
 
 fn default_duration() -> f64 {
     3.0 * 3600.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_orbit_goal_is_written_in_camel_case_and_read_either_way() {
+        let goal = BurnGoal::Orbit {
+            perigee_km: 276.0,
+            apogee_km: 278.0,
+            inclination_deg: 30.5,
+        };
+        let json = serde_json::to_value(&goal).expect("serializes");
+        assert_eq!(
+            json,
+            serde_json::json!({"kind": "orbit", "perigeeKm": 276.0, "apogeeKm": 278.0, "inclinationDeg": 30.5})
+        );
+        let old = r#"{"kind": "orbit", "perigee_km": 276.0, "apogee_km": 278.0, "inclination_deg": 30.5}"#;
+        assert_eq!(serde_json::from_str::<BurnGoal>(old).expect("reads"), goal);
+    }
 }
