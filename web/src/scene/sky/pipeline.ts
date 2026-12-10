@@ -69,7 +69,7 @@ const FAST_FRAME = 1 / 50;
 /** The largest half float, near enough, and the most a pixel takes from the air and surfaces, which
  * leaves room for the exhaust drawn over it. */
 const HALF_MAX = 65_000;
-const CEILING = 3e4;
+export const CEILING = 3e4;
 /** Airglow seen at the zenith from below, cd/m² (about half the natural night sky's V ≈ 21.8 mag/arcsec²), and its colour (mostly oxygen's 557.7 nm line, linear sRGB of unit luminance). */
 const AIRGLOW_ZENITH = 1.2e-4;
 const AIRGLOW_COLOR = [0.35, 1, 0.45].map((c) => c / 0.822);
