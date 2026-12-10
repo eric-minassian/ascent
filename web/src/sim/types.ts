@@ -346,12 +346,18 @@ export interface CloudInfo {
   lumps: number;
   fields: string[];
   times: number[];
-  /**
-   * How far behind the stack's engines the exhaust is still a jet, m, at `jetTimes`: to where the
-   * column begins, or to the ground while it reaches it.
-   */
-  jetTimes: number[];
-  jet: number[];
+  /** The stack's exhaust jet at each firing. */
+  jet: JetSample[];
+}
+
+/** How far behind the engines' exits the exhaust is still a jet: to where the column begins, or to the ground while it reaches it. */
+export interface JetSample {
+  /** s from liftoff. */
+  t: number;
+  /** m behind the exits; 0 once it no longer feeds the column. */
+  reach: number;
+  /** Where it ends, east, north and up from the pad, m. */
+  end: number[];
 }
 
 export type PartKind = 'stage' | 'fairing' | 'payload' | 'sideBoosters' | 'fairingHalf' | 'satellite' | 'capsule';

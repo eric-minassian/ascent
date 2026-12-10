@@ -636,10 +636,20 @@ pub struct CloudInfo {
     pub lumps: usize,
     pub fields: Vec<&'static str>,
     pub times: Vec<f64>,
-    /// How far behind the engines' exits the exhaust is still a jet, m, at `jet_times` (s from
-    /// liftoff): to where it gives out and the column begins, or to the ground while it reaches it.
-    pub jet_times: Vec<f64>,
-    pub jet: Vec<f64>,
+    /// The stack's exhaust jet at each firing.
+    pub jet: Vec<JetSample>,
+}
+
+/// How far behind the engines' exits the exhaust is still a jet: to where it gives out and the
+/// column begins, or to the ground while it reaches it.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct JetSample {
+    /// s from liftoff.
+    pub t: f64,
+    /// m behind the exits; 0 once it no longer feeds the column.
+    pub reach: f64,
+    /// Where it ends, east, north and up from the pad, m.
+    pub end: [f64; 3],
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1002,8 +1012,17 @@ fn run(
             lumps: n,
             fields: CLOUD_FIELDS.to_vec(),
             times,
-            jet_times: firings.iter().map(|f| f.t).collect(),
-            jet: firings.iter().map(|f| source.reach(f)).collect(),
+            jet: firings
+                .iter()
+                .map(|f| {
+                    let reach = source.reach(f);
+                    JetSample {
+                        t: f.t,
+                        reach,
+                        end: (f.position - f.axis * reach).to_array(),
+                    }
+                })
+                .collect(),
         },
         data: flat,
     }
@@ -1471,25 +1490,23 @@ mod tests {
     fn the_jet_runs_into_the_ground_then_gives_out_in_the_air() {
         let (pad, firings, radiated) = shuttle();
         let record = run(&florida_afternoon(), &pad, 0.0, &firings, radiated, &mut |_, _, _| {});
-        let info = &record.info;
-        assert_eq!(info.jet_times.len(), firings.len());
-        assert_eq!(info.jet.len(), firings.len());
+        let jet = &record.info.jet;
+        assert_eq!(jet.len(), firings.len());
         // On the pad the exhaust runs into the ground just below the exits.
         let on_pad = firings.iter().position(|f| f.t >= 0.0).expect("lifts off");
         let height = firings[on_pad].position.z;
-        assert!(
-            (info.jet[on_pad] - height).abs() < 1e-9,
-            "{} m from {height} m up",
-            info.jet[on_pad]
-        );
+        let j = &jet[on_pad];
+        assert!((j.reach - height).abs() < 1e-9, "{} m from {height} m up", j.reach);
+        assert!(j.end[2].abs() < 1e-9, "ends {} m up", j.end[2]);
         // At the top it gives out in the air, where the column starts.
-        let (last, f) = (firings.len() - 1, &firings[firings.len() - 1]);
+        let (j, f) = (&jet[firings.len() - 1], &firings[firings.len() - 1]);
         let ground = f.position.z / f.axis.z;
         assert!(
-            info.jet[last] > 0.0 && info.jet[last] < ground,
+            j.reach > 0.0 && j.reach < ground,
             "{} m with the ground {ground} m off",
-            info.jet[last]
+            j.reach
         );
+        assert!((f.position.z - j.end[2] - j.reach * f.axis.z).abs() < 1e-6);
     }
 
     #[test]

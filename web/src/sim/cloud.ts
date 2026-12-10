@@ -1,6 +1,6 @@
 // The simulator's exhaust cloud (crates/sim/src/cloud.rs) read back at any moment: each lump a
 // capsule east, north and up from the pad, holding its share of its parcel.
-import type { CloudInfo } from './types.ts';
+import type { CloudInfo, JetSample } from './types.ts';
 
 /** The record's fields, in order; the simulator's must match. */
 export const CLOUD_FIELDS = [
@@ -38,6 +38,8 @@ export interface CloudFrame {
   temperature: Float32Array;
   /** Whether the lump is a slice of the column still, rather than part of the ground cloud. */
   column: Uint8Array;
+  /** How much of itself a lump released since the last sample has grown into; 1 for the rest. */
+  grown: Float32Array;
 }
 
 export function emptyFrame(lumps: number): CloudFrame {
@@ -53,6 +55,7 @@ export function emptyFrame(lumps: number): CloudFrame {
     soot: new Float32Array(lumps),
     temperature: new Float32Array(lumps),
     column: new Uint8Array(lumps),
+    grown: new Float32Array(lumps),
   };
 }
 
@@ -62,8 +65,7 @@ export class CloudTrack {
   readonly slices: Int32Array;
   private readonly times: number[];
   private readonly data: Float32Array;
-  private readonly jetTimes: number[];
-  private readonly jet: number[];
+  private readonly jet: JetSample[];
 
   constructor(info: CloudInfo, data: Float32Array) {
     if (info.fields.length !== STRIDE || info.fields.some((f, i) => f !== CLOUD_FIELDS[i]))
@@ -72,7 +74,6 @@ export class CloudTrack {
     this.lumps = info.lumps;
     this.times = info.times;
     this.data = data;
-    this.jetTimes = info.jetTimes;
     this.jet = info.jet;
     this.slices = new Int32Array(info.lumps).fill(-1);
     let slices = 0;
@@ -94,22 +95,27 @@ export class CloudTrack {
     return this.times.at(-1) ?? 0;
   }
 
-  /** How far behind the stack's engines its exhaust is still a jet at `t`, m; 0 outside the record. */
-  jetAt(t: number): number {
-    const times = this.jetTimes;
-    const last = times.length - 1;
-    if (last < 0 || t < (times[0] ?? 0) || t > (times[last] ?? 0)) return 0;
+  /**
+   * How far behind the stack's engines its exhaust is still a jet at `t`, m, between firings; 0
+   * outside the record. `end` gets where it ends, east, north and up from the pad.
+   */
+  jetAt(t: number, end?: number[]): number {
+    const jet = this.jet;
+    const last = jet.length - 1;
+    if (last < 0 || t < (jet[0]?.t ?? 0) || t > (jet[last]?.t ?? 0)) return 0;
     let lo = 0;
     let hi = last;
     while (hi - lo > 1) {
       const mid = (lo + hi) >> 1;
-      if ((times[mid] ?? 0) <= t) lo = mid;
+      if ((jet[mid]?.t ?? 0) <= t) lo = mid;
       else hi = mid;
     }
-    const t0 = times[lo] ?? 0;
-    const t1 = times[hi] ?? t0;
-    const f = t1 > t0 ? (t - t0) / (t1 - t0) : 0;
-    return (this.jet[lo] ?? 0) + ((this.jet[hi] ?? 0) - (this.jet[lo] ?? 0)) * f;
+    const a = jet[lo];
+    const b = jet[hi];
+    if (!a || !b) return 0;
+    const f = b.t > a.t ? (t - a.t) / (b.t - a.t) : 0;
+    if (end) for (let j = 0; j < 3; j++) end[j] = (a.end[j] ?? 0) + ((b.end[j] ?? 0) - (a.end[j] ?? 0)) * f;
+    return a.reach + (b.reach - a.reach) * f;
   }
 
   /**
@@ -164,6 +170,7 @@ export class CloudTrack {
       out.soot[c] = lerp(10) * grow;
       out.temperature[c] = lerp(11);
       out.column[c] = (w < 0.5 ? d[from + 12] : d[to + 12]) === 1 ? 1 : 0;
+      out.grown[c] = grow;
     }
     return out;
   }

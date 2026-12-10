@@ -666,6 +666,7 @@ export class ExhaustCloud {
     inverse: new THREE.Quaternion(),
     sections: [0, 0, 0] as [number, number, number],
     color: new THREE.Color(),
+    jetEnd: [0, 0, 0],
   };
 
   constructor(renderer: THREE.WebGLRenderer, depth: DepthUniforms) {
@@ -975,8 +976,14 @@ export class ExhaustCloud {
    */
   private updateColumn(frame: CloudFrame, input: CloudInput): boolean {
     const s = this.scratch;
-    const chain: number[] = [];
-    for (let i = 0; i < frame.count; i++) if (frame.column[i] && (frame.radius[i] ?? 0) > 0) chain.push(i);
+    const slices: number[] = [];
+    for (let i = 0; i < frame.count; i++) if (frame.column[i] && (frame.radius[i] ?? 0) > 0) slices.push(i);
+    // While the stack still feeds it, the column runs on to where its jet gives out now. Slices
+    // released since the last sample would only be growing in there, so the newest grown one
+    // stretches to meet the jet instead.
+    const grown = slices.filter((i) => (frame.grown[i] ?? 1) >= 1);
+    const bridged = grown.length > 0 && (this.track?.jetAt(input.time, s.jetEnd) ?? 0) > 0;
+    const chain = bridged ? grown : slices;
     const n = chain.length;
     if (n === 0) return false;
     const middle = (i: number, out: THREE.Vector3) => {
@@ -989,6 +996,8 @@ export class ExhaustCloud {
     const points: THREE.Vector3[] = [local(frame.tail, chain[0] ?? 0, new THREE.Vector3())];
     for (const i of chain) points.push(middle(i, new THREE.Vector3()));
     points.push(local(frame.head, chain[n - 1] ?? 0, new THREE.Vector3()));
+    const [east, north, up] = s.jetEnd;
+    if (bridged) points.push(new THREE.Vector3(east, up, -(north ?? 0)));
     const carried = chain.map((i, k) => {
       const own = length(i);
       const before = k > 0 ? (points[k + 1]?.distanceTo(points[k] ?? s.a) ?? own) : 0.5 * own;
@@ -998,8 +1007,14 @@ export class ExhaustCloud {
       return [sc / spacing, ab / spacing, so / spacing, frame.temperature[i] ?? 0] as const;
     });
     const end = (k: number) => Math.min(Math.max(k - 1, 0), n - 1);
-    const slices = this.track?.slices;
-    const label = (k: number) => slices?.[frame.index[chain[k] ?? 0] ?? 0] ?? 0;
+    const ordinals = this.track?.slices;
+    // The billows' place along the chain, in slices; on along the stretch to the jet as though
+    // the slices to come were already there.
+    const stretch = bridged ? (points.at(-1)?.distanceTo(points.at(-2) ?? s.a) ?? 0) / length(chain[n - 1] ?? 0) : 0;
+    const label = (k: number) => {
+      const own = ordinals?.[frame.index[chain[end(k)] ?? 0] ?? 0] ?? 0;
+      return bridged && k === points.length - 1 ? own + 0.5 + stretch : own;
+    };
     const faint = (k: number) => {
       const c = carried[end(k)];
       const r = frame.radius[chain[end(k)] ?? 0] ?? 1;
@@ -1033,7 +1048,7 @@ export class ExhaustCloud {
       }
       c.carriedA.data.set(carried[end(k)] ?? [0, 0, 0, 0], slot * 4);
       c.carriedB.data.set(carried[end(k + 1)] ?? [0, 0, 0, 0], slot * 4);
-      c.labels.data.set([label(end(k)), label(end(k + 1))], slot * 2);
+      c.labels.data.set([label(k), label(k + 1)], slot * 2);
       const mid = s.b
         .copy(points[k] ?? s.a)
         .add(points[k + 1] ?? s.a)
