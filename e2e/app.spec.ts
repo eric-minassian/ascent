@@ -292,7 +292,7 @@ test('flies Falcon Heavy to Roman’s escape orbit and lands both side boosters'
   await expect(page.getByText('LZ-2', { exact: true })).toBeVisible();
   await expect(page.getByText('LZ-40', { exact: true })).toBeVisible();
   await expect(page.getByText('Landed', { exact: true })).toHaveCount(2);
-  await expect(page.getByText('-0.66 km²/s²')).toBeVisible();
+  await expect(page.getByText('-0.66 km²/s²', { exact: true })).toBeVisible();
   expect(errors).toEqual([]);
 });
 
