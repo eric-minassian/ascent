@@ -196,7 +196,10 @@ function StageFields({
               size="compact"
               value={vacuum ? (knownVacuum >= 0 ? String(knownVacuum) : 'own') : 'none'}
               onChange={(e) => {
-                if (e.target.value === 'none') return set({ vacuumEngines: null });
+                if (e.target.value === 'none') {
+                  set({ vacuumEngines: null });
+                  return;
+                }
                 const engine = vacuumChoices[Number(e.target.value)];
                 if (engine) set({ vacuumEngines: { engine: structuredClone(engine), count: vacuum?.count ?? 3 } });
               }}
@@ -353,7 +356,10 @@ function StrapOnFields({
               size="compact"
               value={current ? (known >= 0 ? String(known) : 'own') : 'none'}
               onChange={(e) => {
-                if (e.target.value === 'none') return onChange(null);
+                if (e.target.value === 'none') {
+                  onChange(null);
+                  return;
+                }
                 const motor = motors[Number(e.target.value)];
                 if (motor) onChange({ ...structuredClone(motor), count: current?.count ?? 2 });
               }}

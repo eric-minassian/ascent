@@ -12,6 +12,6 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 ascent-sim = { path = "../sim" }
 serde_json.workspace = true
-wasm-bindgen = "=0.2.130"
+wasm-bindgen = "=0.2.131"
 js-sys = "0.3"
 console_error_panic_hook = "0.1"
