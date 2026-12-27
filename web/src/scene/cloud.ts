@@ -745,19 +745,15 @@ export class ExhaustCloud {
     const tiled = this.noise.texture;
     tiled.wrapS = tiled.wrapT = THREE.RepeatWrapping;
     if (tiled instanceof THREE.Data3DTexture) tiled.wrapR = THREE.RepeatWrapping;
-    this.grid = new THREE.WebGL3DRenderTarget(GRID.x, GRID.z, GRID.y, {
-      count: 2,
+    const texels = {
       type: THREE.HalfFloatType,
       depthBuffer: false,
       minFilter: THREE.LinearFilter,
       magFilter: THREE.LinearFilter,
-    });
-    // The second attachment is made as a plain texture; it is a 3D one like the first.
-    const shape = new THREE.Data3DTexture(null, GRID.x, GRID.z, GRID.y);
-    shape.type = THREE.HalfFloatType;
-    shape.minFilter = shape.magFilter = THREE.LinearFilter;
-    shape.generateMipmaps = false;
-    shape.isRenderTargetTexture = true;
+    };
+    this.grid = new THREE.WebGL3DRenderTarget(GRID.x, GRID.z, GRID.y, { ...texels, count: 2 });
+    // The second attachment is made as a plain texture; a target of its own makes a 3D one like the first.
+    const shape = new THREE.WebGL3DRenderTarget(GRID.x, GRID.z, GRID.y, texels).texture;
     shape.renderTarget = this.grid;
     this.grid.textures[1] = shape;
 
